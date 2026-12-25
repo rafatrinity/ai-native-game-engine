@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "test": {
+    "id": "t",
+    "scene": "s"
+  },
+  "ticks": 10,
+  "assertions": [
+    {
+      "kind": "no_nan"
+    }
+  ]
+}

@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/ir/v1/material.schema.json",
+  "title": "IR v1 — *.material.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "material",
+    "shading_model"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/stableId"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "shading_model": {
+      "enum": [
+        "pbr_metallic_roughness",
+        "unlit"
+      ]
+    },
+    "base_color": {
+      "$ref": "common.schema.json#/$defs/colorRgba"
+    },
+    "metallic": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "roughness": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "emissive": {
+      "$ref": "common.schema.json#/$defs/colorRgba"
+    },
+    "emissive_intensity": {
+      "type": "number",
+      "minimum": 0
+    },
+    "alpha_mode": {
+      "enum": [
+        "opaque",
+        "mask",
+        "blend"
+      ]
+    },
+    "alpha_cutoff": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "double_sided": {
+      "type": "boolean"
+    },
+    "textures": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base_color": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "$ref": "common.schema.json#/$defs/relativePath"
+            },
+            "color_space": {
+              "enum": [
+                "srgb",
+                "linear"
+              ]
+            },
+            "wrap": {
+              "enum": [
+                "repeat",
+                "clamp",
+                "mirror"
+              ]
+            },
+            "filter": {
+              "enum": [
+                "linear",
+                "nearest"
+              ]
+            }
+          }
+        },
+        "normal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "$ref": "common.schema.json#/$defs/relativePath"
+            },
+            "color_space": {
+              "enum": [
+                "srgb",
+                "linear"
+              ]
+            },
+            "wrap": {
+              "enum": [
+                "repeat",
+                "clamp",
+                "mirror"
+              ]
+            },
+            "filter": {
+              "enum": [
+                "linear",
+                "nearest"
+              ]
+            }
+          }
+        },
+        "metallic_roughness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "$ref": "common.schema.json#/$defs/relativePath"
+            },
+            "color_space": {
+              "enum": [
+                "srgb",
+                "linear"
+              ]
+            },
+            "wrap": {
+              "enum": [
+                "repeat",
+                "clamp",
+                "mirror"
+              ]
+            },
+            "filter": {
+              "enum": [
+                "linear",
+                "nearest"
+              ]
+            }
+          }
+        },
+        "emissive": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "$ref": "common.schema.json#/$defs/relativePath"
+            },
+            "color_space": {
+              "enum": [
+                "srgb",
+                "linear"
+              ]
+            },
+            "wrap": {
+              "enum": [
+                "repeat",
+                "clamp",
+                "mirror"
+              ]
+            },
+            "filter": {
+              "enum": [
+                "linear",
+                "nearest"
+              ]
+            }
+          }
+        },
+        "occlusion": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "$ref": "common.schema.json#/$defs/relativePath"
+            },
+            "color_space": {
+              "enum": [
+                "srgb",
+                "linear"
+              ]
+            },
+            "wrap": {
+              "enum": [
+                "repeat",
+                "clamp",
+                "mirror"
+              ]
+            },
+            "filter": {
+              "enum": [
+                "linear",
+                "nearest"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "shader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "allOf": [
+            {
+              "$ref": "common.schema.json#/$defs/relativePath"
+            },
+            {
+              "pattern": "\\.slang$"
+            }
+          ]
+        },
+        "defines": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          }
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/vec3"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/colorRgba"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "extensions": {
+      "$ref": "common.schema.json#/$defs/extensions"
+    }
+  }
+}

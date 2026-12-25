@@ -1,0 +1,32 @@
+schema_version = 1
+entry_scene = "main_hall"
+
+[project]
+id = "demo_project"
+name = "Demo Project"
+version = "0.1.0"
+
+[[scenes]]
+id = "main_hall"
+path = "scenes/main_hall.scene.json"
+
+[[scenes.chunks]]
+id = "main_hall_west"
+path = "scenes/chunks/main_hall_west.scene.json"
+
+[scenes.chunks.bounds]
+min = [-50.0, 0.0, -50.0]
+max = [0.0, 20.0, 50.0]
+
+[determinism]
+tick_rate_hz = 60
+default_seed = 42
+
+[export]
+targets = ["windows-x64", "linux-x64"]
+default_target = "linux-x64"
+
+[budget]
+max_build_cost_usd = 5.0
+max_gpu_minutes_per_job = 30.0
+job_timeout_seconds = 1800

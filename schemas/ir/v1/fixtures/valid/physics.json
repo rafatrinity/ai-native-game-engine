@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "world": {
+    "id": "default_world",
+    "gravity": [
+      0,
+      -9.81,
+      0
+    ]
+  },
+  "tick": {
+    "rate_hz": 60,
+    "substeps": 2,
+    "solver_iterations": 8
+  },
+  "materials": [
+    {
+      "id": "default",
+      "friction": 0.6,
+      "restitution": 0.1,
+      "density_kg_m3": 1000
+    },
+    {
+      "id": "ice",
+      "friction": 0.05,
+      "restitution": 0.0
+    }
+  ],
+  "layers": [
+    {
+      "id": "characters",
+      "collides_with": [
+        "characters",
+        "world"
+      ]
+    },
+    {
+      "id": "world",
+      "collides_with": [
+        "characters",
+        "world"
+      ]
+    }
+  ],
+  "constraints": []
+}

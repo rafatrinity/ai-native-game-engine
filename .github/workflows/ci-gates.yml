@@ -235,3 +235,12 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
+
+  schema-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate versioned schemas and fixtures
+        run: |
+          python3 -m pip install --disable-pip-version-check --break-system-packages --quiet -r schemas/requirements.txt
+          python3 schemas/validate_fixtures.py

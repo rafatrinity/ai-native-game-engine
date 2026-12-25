@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "test": {
+    "id": "t",
+    "scene": "s"
+  },
+  "camera_entity": "cam",
+  "resolution": {
+    "width": 640,
+    "height": 480
+  },
+  "passes": [
+    "xray"
+  ],
+  "golden": {
+    "path": "tests/golden/t.png",
+    "sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

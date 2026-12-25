@@ -1,0 +1,410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/ir/v1/scene.schema.json",
+  "title": "IR v1 — *.scene.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "scene",
+    "entities"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/stableId"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sky": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "color",
+                "hdri"
+              ]
+            },
+            "color": {
+              "$ref": "common.schema.json#/$defs/colorRgba"
+            },
+            "hdri": {
+              "$ref": "common.schema.json#/$defs/assetRef"
+            }
+          }
+        },
+        "ambient_color": {
+          "$ref": "common.schema.json#/$defs/colorRgba"
+        },
+        "fog": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "color",
+            "density"
+          ],
+          "properties": {
+            "color": {
+              "$ref": "common.schema.json#/$defs/colorRgba"
+            },
+            "density": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "components"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/stableId"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "common.schema.json#/$defs/stableId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transform": {
+            "$ref": "common.schema.json#/$defs/transform"
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/component"
+            }
+          },
+          "extensions": {
+            "$ref": "common.schema.json#/$defs/extensions"
+          }
+        }
+      }
+    },
+    "extensions": {
+      "$ref": "common.schema.json#/$defs/extensions"
+    }
+  },
+  "$defs": {
+    "component": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "mesh",
+            "material"
+          ],
+          "properties": {
+            "type": {
+              "const": "mesh_renderer"
+            },
+            "mesh": {
+              "$ref": "common.schema.json#/$defs/assetRef"
+            },
+            "material": {
+              "allOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/relativePath"
+                },
+                {
+                  "pattern": "\\.material\\.json$"
+                }
+              ]
+            },
+            "cast_shadow": {
+              "type": "boolean"
+            },
+            "receive_shadow": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "projection",
+            "near",
+            "far"
+          ],
+          "properties": {
+            "type": {
+              "const": "camera"
+            },
+            "projection": {
+              "enum": [
+                "perspective",
+                "orthographic"
+              ]
+            },
+            "fov_deg": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 179
+            },
+            "ortho_size": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "near": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "far": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "main": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "kind",
+            "color",
+            "intensity"
+          ],
+          "properties": {
+            "type": {
+              "const": "light"
+            },
+            "kind": {
+              "enum": [
+                "directional",
+                "point",
+                "spot"
+              ]
+            },
+            "color": {
+              "$ref": "common.schema.json#/$defs/colorRgba"
+            },
+            "intensity": {
+              "type": "number",
+              "minimum": 0
+            },
+            "range": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "angle_deg": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 180
+            },
+            "cast_shadow": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "body_type",
+            "shape"
+          ],
+          "properties": {
+            "type": {
+              "const": "rigid_body"
+            },
+            "body_type": {
+              "enum": [
+                "dynamic",
+                "static",
+                "kinematic"
+              ]
+            },
+            "mass_kg": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "physics_material": {
+              "$ref": "common.schema.json#/$defs/stableId"
+            },
+            "shape": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "size"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "box"
+                    },
+                    "size": {
+                      "$ref": "common.schema.json#/$defs/vec3"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "radius"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "sphere"
+                    },
+                    "radius": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "radius",
+                    "height"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "capsule"
+                    },
+                    "radius": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "height": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "mesh"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "mesh"
+                    },
+                    "mesh": {
+                      "$ref": "common.schema.json#/$defs/assetRef"
+                    }
+                  }
+                }
+              ]
+            },
+            "collision_layer": {
+              "$ref": "common.schema.json#/$defs/stableId"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "clip"
+          ],
+          "properties": {
+            "type": {
+              "const": "audio_source"
+            },
+            "clip": {
+              "$ref": "common.schema.json#/$defs/assetRef"
+            },
+            "volume": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "loop": {
+              "type": "boolean"
+            },
+            "spatial": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "module"
+          ],
+          "properties": {
+            "type": {
+              "const": "script"
+            },
+            "module": {
+              "allOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/relativePath"
+                },
+                {
+                  "pattern": "\\.wasm$"
+                }
+              ]
+            },
+            "entry": {
+              "type": "string",
+              "minLength": 1
+            },
+            "properties": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
