@@ -7,7 +7,7 @@
 - `materials/*.material.json`: parâmetros PBR, texturas e grafo procedural.
 - `shaders/*.slang`: fonte única de shaders com reflexão automática de bindings.
 - `physics/*.physics.json`: materiais físicos, colisores, constraints e gravidade.
-- `logic/*`: gameplay isolado em WASM/script (hot-reload).
+- `logic/*`: gameplay isolado em módulo WASM sandboxed (`wasmtime`, hot-reload; ADR 0009).
 - `assets/models/*.gltf`: malhas, rigs e animações.
 - `assets/textures/*` e `assets/audio/*`: fontes de mídia.
 - `tests/cameras/*.json` e `tests/scenarios/*.json`: regressão visual e física.
