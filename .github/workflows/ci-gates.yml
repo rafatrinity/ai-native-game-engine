@@ -9,11 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-gates-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   policy-and-scope:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -24,6 +28,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           python3 - <<'EOF'
           import fnmatch
@@ -123,7 +128,9 @@ jobs:
 
           # 5. Verificacao de in_scope (se declarado no corpo do PR)
           m_yaml = re.search(r"\x60\x60\x60yaml\s*(.*?)\x60\x60\x60", body, re.S | re.I)
-          if m_yaml:
+          if os.environ.get("PR_AUTHOR") == "dependabot[bot]":
+              print("PR do Dependabot: escopo declarado dispensado (demais gates valem).")
+          elif m_yaml:
               in_scope = []
               capture = False
               for yline in m_yaml.group(1).splitlines():
@@ -138,12 +145,43 @@ jobs:
                               in_scope.append(val)
                       elif s and not s.startswith("#"):
                           capture = False
+              layer_match = re.search(r"^layer:\s*(\S+)\s*$", m_yaml.group(1), re.M)
+              declared_layer = layer_match.group(1) if layer_match else None
+              layer_labels = {x for x in labels if x.startswith("layer:")}
+              if not declared_layer:
+                  errors.append("[ESCOPO] bloco yaml sem `layer:` declarado.")
+              elif declared_layer not in layer_labels:
+                  errors.append(f"[ESCOPO] layer declarada `{declared_layer}` nao bate com as labels layer:* do PR: {sorted(layer_labels) or 'nenhuma'}.")
+              if len(layer_labels) != 1 and "allow-cross-layer" not in labels:
+                  errors.append(f"[ESCOPO] PR precisa de exatamente uma label layer:* (encontradas: {sorted(layer_labels) or 'nenhuma'}; excecao: label `allow-cross-layer`).")
+              if not in_scope:
+                  errors.append("[ESCOPO] bloco yaml sem `in_scope` declarado.")
               if in_scope:
                   for path in changed_files:
                       if not any(fnmatch.fnmatch(path, pat) for pat in in_scope):
                           errors.append(f"[ESCOPO] `{path}` está fora de `in_scope`: {in_scope}")
           else:
-              print("::warning::PR sem bloco yaml de in_scope estruturado.")
+              errors.append("[ESCOPO] PR sem bloco yaml de escopo estruturado (layer + in_scope sao obrigatorios).")
+
+
+          # 6. Direcao das dependencias entre crates (fronteiras de dominio)
+          forbidden_edges = {
+              "ir": {"core", "physics", "scene", "render", "runtime", "mcp", "export"},
+              "core": {"physics", "scene", "render", "runtime", "mcp", "export"},
+              "physics": {"scene", "render", "runtime", "mcp", "export"},
+              "scene": {"physics", "render", "runtime", "mcp", "export"},
+              "render": {"physics", "runtime", "mcp", "export"},
+              "runtime": {"mcp", "export"},
+              "mcp": {"export"},
+              "export": {"mcp"},
+          }
+          for crate, forbidden in forbidden_edges.items():
+              toml_path = f"crates/{crate}/Cargo.toml"
+              if os.path.isfile(toml_path):
+                  content = open(toml_path, encoding="utf-8").read()
+                  for dep in re.findall(r"engine-(\w+)\s*=\s*\{[^}]*path\s*=", content):
+                      if dep in forbidden:
+                          errors.append(f"[FRONTEIRA] `engine-{crate}` nao pode depender de `engine-{dep}`.")
 
           if errors:
               print("Violações mecânicas detectadas:")
@@ -157,7 +195,7 @@ jobs:
   rust-checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check Rust workspace
         run: |
           if [ ! -f Cargo.toml ]; then
@@ -166,19 +204,19 @@ jobs:
           fi
           rustup component add rustfmt clippy
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
 
   opentofu-validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check if .tf files exist
         id: check_tf
         run: |
           COUNT=$(find infra -name "*.tf" 2>/dev/null | wc -l)
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         if: steps.check_tf.outputs.count != '0'
       - name: Format and validate OpenTofu
         if: steps.check_tf.outputs.count != '0'
@@ -189,3 +227,11 @@ jobs:
               (cd "$dir" && tofu init -backend=false && tofu validate)
             fi
           done
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check

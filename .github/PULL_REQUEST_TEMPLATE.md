@@ -3,6 +3,7 @@ Closes #
 
 ## Escopo declarado (usado pelo CI)
 ```yaml
+# Troque pela layer:* real do PR: precisa bater com a label do PR (o CI valida).
 layer: layer:architecture
 in_scope:
   - "crates/example/**"

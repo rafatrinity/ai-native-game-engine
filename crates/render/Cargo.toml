@@ -3,6 +3,7 @@ name = "engine-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Shaders/Slang, PBR, Vulkan RT e debug passes."
 
 [dependencies]
