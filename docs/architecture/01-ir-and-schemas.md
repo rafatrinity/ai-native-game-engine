@@ -57,7 +57,7 @@ extensões) vivem em `schemas/ir/v1/common.schema.json`.
 
 ## Validação semântica (além do schema)
 
-JSON Schema não expressa tudo. O validador (`engine-ir`, M1) também impõe:
+JSON Schema não expressa tudo. O validador (`engine-ir`, implementado no M1: `validate_project`, zero I/O, diagnósticos no formato do erro MCP v1) também impõe:
 
 - IDs únicos por escopo (entidades na cena, materiais, camadas, cenas/chunks
   no manifesto) e `entry_scene` existente.
