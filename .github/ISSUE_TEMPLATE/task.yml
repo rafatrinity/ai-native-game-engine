@@ -1,0 +1,49 @@
+name: "Task"
+description: "Infra (OpenTofu/CI), docs ou ADR."
+labels: []
+body:
+  - type: "dropdown"
+    id: "layer"
+    attributes:
+      label: "Camada (layer:*)"
+      description: "Exatamente uma camada autorizada."
+      options:
+        - "layer:ai-mcp"
+        - "layer:assets"
+        - "layer:audio"
+        - "layer:ci"
+        - "layer:cli"
+        - "layer:cloud"
+        - "layer:core"
+        - "layer:export"
+        - "layer:ir"
+        - "layer:render"
+        - "layer:script"
+        - "layer:shaders"
+        - "layer:stream"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "objective"
+    attributes:
+      label: "Objetivo"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "in_scope"
+    attributes:
+      label: "Dentro de escopo"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "out_of_scope"
+    attributes:
+      label: "Fora de escopo"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "dod"
+    attributes:
+      label: "Critério verificável (DoD)"
+    validations:
+      required: true

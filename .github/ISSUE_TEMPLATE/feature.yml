@@ -1,0 +1,61 @@
+name: "Feature"
+description: "Nova capacidade em uma camada com contrato e catraca."
+labels: []
+body:
+  - type: "dropdown"
+    id: "layer"
+    attributes:
+      label: "Camada (layer:*)"
+      description: "Exatamente uma camada autorizada."
+      options:
+        - "layer:ai-mcp"
+        - "layer:assets"
+        - "layer:audio"
+        - "layer:ci"
+        - "layer:cli"
+        - "layer:cloud"
+        - "layer:core"
+        - "layer:export"
+        - "layer:ir"
+        - "layer:render"
+        - "layer:script"
+        - "layer:shaders"
+        - "layer:stream"
+    validations:
+      required: true
+  - type: "input"
+    id: "milestone"
+    attributes:
+      label: "Milestone (M0-M6)"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "objective"
+    attributes:
+      label: "Objetivo e contrato esperado"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "in_scope"
+    attributes:
+      label: "Dentro de escopo (arquivos/módulos)"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "out_of_scope"
+    attributes:
+      label: "Explicitamente fora de escopo"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "adrs"
+    attributes:
+      label: "ADRs/contratos relacionados"
+    validations:
+      required: false
+  - type: "textarea"
+    id: "dod"
+    attributes:
+      label: "DoD e nova catraca"
+    validations:
+      required: true

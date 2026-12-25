@@ -1,0 +1,49 @@
+name: "Bug"
+description: "Correção com prova dupla."
+labels: []
+body:
+  - type: "dropdown"
+    id: "layer"
+    attributes:
+      label: "Camada (layer:*)"
+      description: "Exatamente uma camada autorizada."
+      options:
+        - "layer:ai-mcp"
+        - "layer:assets"
+        - "layer:audio"
+        - "layer:ci"
+        - "layer:cli"
+        - "layer:cloud"
+        - "layer:core"
+        - "layer:export"
+        - "layer:ir"
+        - "layer:render"
+        - "layer:script"
+        - "layer:shaders"
+        - "layer:stream"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "symptoms"
+    attributes:
+      label: "Atual vs. esperado"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "repro"
+    attributes:
+      label: "Reprodução mínima"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "scope"
+    attributes:
+      label: "Dentro e fora de escopo"
+    validations:
+      required: true
+  - type: "textarea"
+    id: "dod"
+    attributes:
+      label: "Teste que falha antes e passa depois"
+    validations:
+      required: true
