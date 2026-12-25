@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "test": {
+    "id": "main_hall_hero",
+    "scene": "main_hall"
+  },
+  "camera_entity": "main_camera",
+  "resolution": {
+    "width": 1920,
+    "height": 1080
+  },
+  "passes": [
+    "color",
+    "albedo",
+    "normal",
+    "depth"
+  ],
+  "seed": 42,
+  "frame": 0,
+  "golden": {
+    "path": "tests/golden/main_hall_hero.png",
+    "sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "ssim_min": 0.98,
+    "lpips_max": 0.02
+  }
+}

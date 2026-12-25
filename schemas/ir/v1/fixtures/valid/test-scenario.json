@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "test": {
+    "id": "hero_fall",
+    "scene": "main_hall"
+  },
+  "seed": 42,
+  "ticks": 600,
+  "inputs": [
+    {
+      "tick": 10,
+      "action": "jump",
+      "value": true
+    }
+  ],
+  "assertions": [
+    {
+      "kind": "state_hash",
+      "expected_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "kind": "no_nan"
+    },
+    {
+      "kind": "entity_position",
+      "entity": "hero",
+      "expected_position": [
+        0,
+        1,
+        0
+      ],
+      "tolerance": 0.001
+    }
+  ]
+}

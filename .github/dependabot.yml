@@ -16,3 +16,11 @@ updates:
     labels: ["layer:core", "type:task"]
     commit-message:
       prefix: "chore(deps)"
+  - package-ecosystem: "pip"
+    directory: "/schemas"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    labels: ["layer:ci", "type:task"]
+    commit-message:
+      prefix: "chore(deps)"

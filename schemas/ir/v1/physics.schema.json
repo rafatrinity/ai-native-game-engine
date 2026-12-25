@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/ir/v1/physics.schema.json",
+  "title": "IR v1 — *.physics.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "world",
+    "tick"
+  ],
+  "properties": {
+    "schema_version": {
+      "$ref": "common.schema.json#/$defs/schemaVersion"
+    },
+    "world": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "gravity"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/stableId"
+        },
+        "gravity": {
+          "$ref": "common.schema.json#/$defs/vec3"
+        }
+      }
+    },
+    "tick": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rate_hz"
+      ],
+      "properties": {
+        "rate_hz": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "substeps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "solver_iterations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        }
+      }
+    },
+    "materials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "friction",
+          "restitution"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/stableId"
+          },
+          "friction": {
+            "type": "number",
+            "minimum": 0
+          },
+          "restitution": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "density_kg_m3": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      }
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "collides_with"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/stableId"
+          },
+          "collides_with": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "$ref": "common.schema.json#/$defs/stableId"
+            }
+          }
+        }
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "body_a",
+          "body_b"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/stableId"
+          },
+          "kind": {
+            "enum": [
+              "fixed",
+              "hinge",
+              "slider",
+              "spring"
+            ]
+          },
+          "body_a": {
+            "$ref": "common.schema.json#/$defs/stableId"
+          },
+          "body_b": {
+            "$ref": "common.schema.json#/$defs/stableId"
+          },
+          "anchor": {
+            "$ref": "common.schema.json#/$defs/vec3"
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "min": {
+                "type": "number"
+              },
+              "max": {
+                "type": "number"
+              }
+            }
+          },
+          "stiffness": {
+            "type": "number",
+            "minimum": 0
+          },
+          "damping": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "extensions": {
+      "$ref": "common.schema.json#/$defs/extensions"
+    }
+  }
+}

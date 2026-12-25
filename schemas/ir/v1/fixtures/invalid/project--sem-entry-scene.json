@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "p",
+    "name": "P",
+    "version": "0.1.0"
+  },
+  "scenes": [
+    {
+      "id": "s",
+      "path": "scenes/s.scene.json"
+    }
+  ],
+  "determinism": {
+    "tick_rate_hz": 60
+  }
+}

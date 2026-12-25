@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json",
+  "title": "IR v1 — definições comuns",
+  "$defs": {
+    "schemaVersion": {
+      "const": 1,
+      "description": "Versão maior do IR. Mudança incompatível exige novo schema_version e ADR."
+    },
+    "stableId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+      "description": "ID estável, legível e imutável após publicado. Renomear exige migração."
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "vec3": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Vetor [x, y, z], sistema right-handed Y-up, metros."
+    },
+    "quat": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "Quaternion [x, y, z, w] normalizado."
+    },
+    "colorRgba": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "Cor linear [r, g, b, a] em 0..1."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "relativePath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$))[A-Za-z0-9._/-]+$",
+      "description": "Caminho relativo à raiz do projeto, sem '..' e sem barra inicial."
+    },
+    "transform": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "position": {
+          "$ref": "common.schema.json#/$defs/vec3"
+        },
+        "rotation": {
+          "$ref": "common.schema.json#/$defs/quat"
+        },
+        "scale": {
+          "$ref": "common.schema.json#/$defs/vec3"
+        }
+      },
+      "description": "Defaults: position [0,0,0], rotation identidade, scale [1,1,1]."
+    },
+    "assetRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "common.schema.json#/$defs/relativePath"
+        },
+        "sha256": {
+          "$ref": "common.schema.json#/$defs/sha256"
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]*:[a-z][a-z0-9_-]*$"
+      },
+      "description": "Extensões namespaced (ex.: 'vendor:feature'). Fora daqui, campo desconhecido é erro."
+    }
+  }
+}

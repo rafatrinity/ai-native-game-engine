@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "scene": {
+    "id": "hall",
+    "name": "Hall"
+  },
+  "entities": [
+    {
+      "id": "e1",
+      "components": [
+        {
+          "type": "teleporter"
+        }
+      ]
+    }
+  ]
+}

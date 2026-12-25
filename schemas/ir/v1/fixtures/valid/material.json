@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "material": {
+    "id": "hero_armor",
+    "name": "Hero Armor"
+  },
+  "shading_model": "pbr_metallic_roughness",
+  "base_color": [
+    0.8,
+    0.8,
+    0.85,
+    1
+  ],
+  "metallic": 0.9,
+  "roughness": 0.35,
+  "alpha_mode": "opaque",
+  "double_sided": false,
+  "textures": {
+    "base_color": {
+      "path": "assets/textures/hero_armor_albedo.png",
+      "color_space": "srgb"
+    },
+    "normal": {
+      "path": "assets/textures/hero_armor_normal.png",
+      "color_space": "linear"
+    }
+  }
+}
