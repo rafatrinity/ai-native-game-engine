@@ -1,0 +1,13 @@
+[package]
+name = "engine-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Empacotamento standalone independente da nuvem."
+
+[dependencies]
+engine-ir = { path = "../ir" }
+engine-runtime = { path = "../runtime" }
+
+[lints]
+workspace = true
