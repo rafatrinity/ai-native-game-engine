@@ -1,6 +1,6 @@
 # AI-Native Cloud Game Engine
 
-> **Status:** Fase de arquitetura e contratos (sem código de produção até congelamento dos schemas e ADRs base).
+> **Status:** Fase de arquitetura e contratos. Workspace Rust com fronteiras entre crates e gates mecânicos de CI; sem código de produção até o congelamento dos schemas e contratos base.
 
 Motor de jogos próprio de alta fidelidade gráfica (**ray tracing, física determinística, shaders via IR único e assets PBR/glTF**), projetado desde o início para a arquitetura final: **operado por agentes de IA na nuvem**, dirigido por interface web leve (inclusive no celular) e capaz de exportar **jogos nativos standalone** sem dependência de streaming no produto final.
 
@@ -19,3 +19,8 @@ Motor de jogos próprio de alta fidelidade gráfica (**ray tracing, física dete
 - `docs/architecture/02-future-scale-and-readiness.md` — Projeção de maturidade e prevenção de retrabalho.
 - `docs/adr/` — Registros de Decisão Arquitetural (ADRs).
 - `docs/process/scrum-and-github-workflow.md` — Scrum, Milestones, Labels, Projects e DoD.
+
+## Licença
+
+MIT — veja [LICENSE](LICENSE). Para reportar vulnerabilidades, veja
+[SECURITY.md](SECURITY.md).
