@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/export-build.response.schema.json",
+  "title": "MCP v1 — export_build (response)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "artifact",
+    "diagnostics"
+  ],
+  "properties": {
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "size_bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/relativePath"
+        },
+        "sha256": {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/sha256"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "build_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "diagnostics": {
+      "$ref": "common.schema.json#/$defs/diagnostics"
+    }
+  }
+}

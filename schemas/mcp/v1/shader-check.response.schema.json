@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/shader-check.response.schema.json",
+  "title": "MCP v1 — shader_check (response)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "valid",
+    "bindings",
+    "diagnostics"
+  ],
+  "properties": {
+    "valid": {
+      "type": "boolean"
+    },
+    "bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "set",
+          "binding"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "uniform_buffer",
+              "storage_buffer",
+              "texture",
+              "sampler",
+              "acceleration_structure"
+            ]
+          },
+          "set": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "binding": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "compiled_hashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "spirv": {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/sha256"
+        },
+        "dxil": {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/sha256"
+        },
+        "msl": {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/sha256"
+        }
+      }
+    },
+    "diagnostics": {
+      "$ref": "common.schema.json#/$defs/diagnostics"
+    }
+  }
+}

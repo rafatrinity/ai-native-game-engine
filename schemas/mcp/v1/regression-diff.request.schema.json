@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/regression-diff.request.schema.json",
+  "title": "MCP v1 — regression_diff (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path",
+    "baseline_ref"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "baseline_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Ref Git ou ir_hash da baseline (golden)."
+    },
+    "candidate_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tests": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+      },
+      "description": "IDs de testes; vazio/ausente = todos."
+    },
+    "budget": {
+      "$ref": "common.schema.json#/$defs/budget"
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}

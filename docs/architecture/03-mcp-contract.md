@@ -1,0 +1,70 @@
+# Contrato MCP v1 — Ferramentas e Erros Estruturados
+
+Contrato congelado das ferramentas que agentes usam para operar a engine
+(issue #3). Os payloads são JSON Schema (Draft 2020-12) em `schemas/mcp/v1/`,
+com fixtures válidas/inválidas validadas no CI pelo job `schema-fixtures`.
+IDs, caminhos e hashes seguem o IR v1 (`schemas/ir/v1/`,
+`docs/architecture/01-ir-and-schemas.md`) — nenhum schema paralelo.
+
+Toda request carrega `contract_version: 1`. Mudança incompatível exige nova
+versão maior + ADR, como no IR.
+
+## Ferramentas
+
+| Ferramenta | Request | Response | Natureza |
+| :--- | :--- | :--- | :--- |
+| `project_validate` | `project-validate.request` | `project-validate.response` | Leitura: valida schemas + regras semânticas, devolve `revision`/`ir_hash` atuais. |
+| `scene_patch` | `scene-patch.request` | `scene-patch.response` | Escrita atômica com controle otimista e idempotência. |
+| `shader_check` | `shader-check.request` | `shader-check.response` | Leitura: compila Slang para os targets e devolve bindings/hashes. |
+| `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `state_hash`. |
+| `render_capture` | `render-capture.request` | `render-capture.response` | Render headless com passes de debug; detecta black-frame. |
+| `regression_diff` | `regression-diff.request` | `regression-diff.response` | Compara baseline (golden) × candidato: SSIM/LPIPS e state hash. |
+| `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
+
+## Atomicidade, idempotência e concorrência
+
+- **`scene_patch` é tudo-ou-nada:** todas as `operations` aplicam sobre a
+  revisão esperada ou nenhuma aplica. Falha de validação não grava arquivo.
+- **Controle otimista:** `base_ir_hash` + `expected_revision` são
+  obrigatórios. Divergência retorna `SCENE_REVISION_CONFLICT`
+  (`retryable: true`) sem aplicar nada — o agente relê e reaplica.
+- **Idempotência:** `scene_patch` e `export_build` exigem
+  `idempotency_key`. Repetir a mesma chave com o mesmo payload devolve o
+  resultado original sem reaplicar; mesma chave com payload diferente é
+  `INTERNAL_IDEMPOTENCY_KEY_REUSE` (`retryable: false`).
+- **Leituras** (`project_validate`, `shader_check`, `physics_step`,
+  `render_capture`, `regression_diff`) não mutam o projeto e podem rodar em
+  paralelo. Escritas no mesmo projeto são serializadas pelo servidor.
+- **Determinismo:** `physics_step` e `render_capture` exigem seed explícita
+  quando há simulação/amostragem; `dt` é fixo por request, nunca variável.
+- **Orçamento e timeout:** requests caras aceitam `budget`
+  (`max_cost_usd`, `max_gpu_minutes`) e `timeout_ms`. Estourar orçamento é
+  `BUDGET_EXCEEDED` antes de gastar; timeout é `INTERNAL_TIMEOUT`
+  (`retryable: true` para leituras, `false` para escritas sem chave
+  confirmada).
+
+## Erros estruturados
+
+Toda falha e todo diagnóstico usam `schemas/mcp/v1/error.schema.json`:
+`code`, `severity`, `file`, `line`, `json_pointer`, `message`, `suggestion`,
+`retryable` (e `details` opcional). `file`/`line`/`json_pointer` são
+`null` quando não se aplicam — nunca omitidos.
+
+Namespaces de código (prefixo obrigatório):
+
+| Namespace | Significado | Exemplos |
+| :--- | :--- | :--- |
+| `IR_` | Schema/semântica do IR | `IR_SCHEMA_VIOLATION`, `IR_UNSUPPORTED_VERSION`, `IR_DUPLICATE_ID`, `IR_UNRESOLVED_REFERENCE` |
+| `SCENE_` | Patch e concorrência de cena | `SCENE_REVISION_CONFLICT`, `SCENE_ENTITY_NOT_FOUND`, `SCENE_INVALID_OPERATION` |
+| `SHADER_` | Compilação/reflexão Slang | `SHADER_COMPILE_ERROR`, `SHADER_BINDING_MISMATCH` |
+| `PHYSICS_` | Simulação | `PHYSICS_NAN_DETECTED`, `PHYSICS_INVALID_DT` |
+| `RENDER_` | Render/captura | `RENDER_BLACK_FRAME`, `RENDER_DEVICE_LOST` |
+| `REGRESSION_` | Golden/diff | `REGRESSION_SSIM_BELOW_THRESHOLD`, `REGRESSION_STATE_HASH_MISMATCH` |
+| `EXPORT_` | Build standalone | `EXPORT_TARGET_UNSUPPORTED`, `EXPORT_LINK_ERROR` |
+| `BUDGET_` | Custo/tempo | `BUDGET_EXCEEDED` |
+| `AUTH_` | Permissão | `AUTH_FORBIDDEN` |
+| `INTERNAL_` | Servidor | `INTERNAL_TIMEOUT`, `INTERNAL_IDEMPOTENCY_KEY_REUSE` |
+
+Regras: código é estável (nunca reutilizar com outro significado),
+`message` explica o fato, `suggestion` traz a correção mínima acionável e
+`retryable` diz se repetir a mesma request pode funcionar.

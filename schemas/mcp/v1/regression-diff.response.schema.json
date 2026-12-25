@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/regression-diff.response.schema.json",
+  "title": "MCP v1 — regression_diff (response)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "passed",
+    "results",
+    "diagnostics"
+  ],
+  "properties": {
+    "passed": {
+      "type": "boolean"
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "test_id",
+          "status"
+        ],
+        "properties": {
+          "test_id": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "error",
+              "skipped"
+            ]
+          },
+          "ssim": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "lpips": {
+            "type": "number",
+            "minimum": 0
+          },
+          "state_hash_match": {
+            "type": "boolean"
+          },
+          "diagnostics": {
+            "$ref": "common.schema.json#/$defs/diagnostics"
+          }
+        }
+      }
+    },
+    "diagnostics": {
+      "$ref": "common.schema.json#/$defs/diagnostics"
+    }
+  }
+}

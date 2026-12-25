@@ -1,0 +1,11 @@
+{
+  "contract_version": 1,
+  "project_path": "projects/demo",
+  "scene_id": "main_hall",
+  "operations": [
+    {
+      "op": "remove_entity",
+      "entity_id": "hero"
+    }
+  ]
+}

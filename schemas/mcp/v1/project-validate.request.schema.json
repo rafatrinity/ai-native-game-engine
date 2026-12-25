@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/project-validate.request.schema.json",
+  "title": "MCP v1 — project_validate (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "strict": {
+      "type": "boolean",
+      "description": "true: warnings viram erros."
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}

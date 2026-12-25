@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/scene-patch.request.schema.json",
+  "title": "MCP v1 — scene_patch (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path",
+    "scene_id",
+    "base_ir_hash",
+    "expected_revision",
+    "idempotency_key",
+    "operations"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "scene_id": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+    },
+    "base_ir_hash": {
+      "$ref": "common.schema.json#/$defs/irHash"
+    },
+    "expected_revision": {
+      "$ref": "common.schema.json#/$defs/revision"
+    },
+    "idempotency_key": {
+      "$ref": "common.schema.json#/$defs/idempotencyKey"
+    },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op",
+          "entity_id"
+        ],
+        "properties": {
+          "op": {
+            "enum": [
+              "add_entity",
+              "remove_entity",
+              "set_transform",
+              "upsert_component",
+              "remove_component",
+              "set_parent"
+            ]
+          },
+          "entity_id": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transform": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/transform"
+          },
+          "component_type": {
+            "enum": [
+              "mesh_renderer",
+              "camera",
+              "light",
+              "rigid_body",
+              "audio_source",
+              "script"
+            ]
+          },
+          "component": {
+            "type": "object",
+            "description": "Componente completo conforme scene.schema.json do IR v1."
+          },
+          "entity": {
+            "type": "object",
+            "description": "Entidade completa conforme scene.schema.json do IR v1 (add_entity)."
+          }
+        }
+      }
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}

@@ -24,21 +24,23 @@ def load_fixture(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def check_dir(schema_dir: Path) -> list[str]:
-    failures: list[str] = []
+def load_schemas(schema_dir: Path) -> dict[str, dict]:
     schemas: dict[str, dict] = {}
     for path in sorted(schema_dir.glob("*.schema.json")):
         schema = json.loads(path.read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
         schemas[path.name.removesuffix(".schema.json")] = schema
+    return schemas
+
+
+def check_dir(schema_dir: Path, registry: Registry) -> list[str]:
+    failures: list[str] = []
+    schemas = load_schemas(schema_dir)
     if not schemas:
         return [f"{schema_dir}: nenhum schema encontrado"]
-    registry = Registry().with_resources(
-        [(s["$id"], Resource.from_contents(s)) for s in schemas.values() if "$id" in s]
-    )
 
     def validator_for(fixture: Path) -> Draft202012Validator | None:
-        name = fixture.name.split("--")[0].rsplit(".", 1)[0]
+        name = fixture.name.rsplit(".", 1)[0].split("--")[0]
         schema = schemas.get(name)
         if schema is None:
             failures.append(f"{fixture}: schema '{name}' nao encontrado em {schema_dir}")
@@ -66,9 +68,16 @@ def check_dir(schema_dir: Path) -> list[str]:
 def main() -> int:
     root = Path(__file__).resolve().parent
     dirs = [Path(a) for a in sys.argv[1:]] or sorted(root.glob("*/v1"))
+    # Registry compartilhado: mcp/v1 referencia definicoes de ir/v1 pelo $id.
+    resources = []
+    for d in dirs:
+        for s in load_schemas(d).values():
+            if "$id" in s:
+                resources.append((s["$id"], Resource.from_contents(s)))
+    registry = Registry().with_resources(resources)
     failures: list[str] = []
     for d in dirs:
-        failures += check_dir(d)
+        failures += check_dir(d, registry)
     if failures:
         print("FALHAS de schema/fixtures:")
         for f in failures:

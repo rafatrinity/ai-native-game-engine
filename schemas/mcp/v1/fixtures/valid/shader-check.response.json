@@ -1,0 +1,15 @@
+{
+  "valid": true,
+  "bindings": [
+    {
+      "name": "camera",
+      "kind": "uniform_buffer",
+      "set": 0,
+      "binding": 0
+    }
+  ],
+  "compiled_hashes": {
+    "spirv": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "diagnostics": []
+}

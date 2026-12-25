@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/project-validate.response.schema.json",
+  "title": "MCP v1 — project_validate (response)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "valid",
+    "revision",
+    "ir_hash",
+    "diagnostics"
+  ],
+  "properties": {
+    "valid": {
+      "type": "boolean"
+    },
+    "revision": {
+      "$ref": "common.schema.json#/$defs/revision"
+    },
+    "ir_hash": {
+      "$ref": "common.schema.json#/$defs/irHash"
+    },
+    "diagnostics": {
+      "$ref": "common.schema.json#/$defs/diagnostics"
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scenes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entities": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "materials": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assets": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "contract_version": 1,
+  "project_path": "projects/demo",
+  "shader_path": "shaders/hero.slang",
+  "targets": [
+    "spirv",
+    "dxil"
+  ]
+}

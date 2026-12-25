@@ -1,0 +1,9 @@
+{
+  "applied": true,
+  "new_revision": 8,
+  "new_ir_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "changed_files": [
+    "scenes/main_hall.scene.json"
+  ],
+  "diagnostics": []
+}

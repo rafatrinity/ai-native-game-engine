@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/shader-check.request.schema.json",
+  "title": "MCP v1 — shader_check (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path",
+    "shader_path",
+    "targets"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "shader_path": {
+      "allOf": [
+        {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/relativePath"
+        },
+        {
+          "pattern": "\\.slang$"
+        }
+      ]
+    },
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "spirv",
+          "dxil",
+          "msl"
+        ]
+      }
+    },
+    "defines": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}

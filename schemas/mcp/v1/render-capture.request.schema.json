@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/render-capture.request.schema.json",
+  "title": "MCP v1 — render_capture (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path",
+    "scene_id",
+    "camera_entity",
+    "resolution",
+    "passes"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "scene_id": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+    },
+    "camera_entity": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+    },
+    "resolution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width",
+        "height"
+      ],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "passes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "color",
+          "albedo",
+          "normal",
+          "depth",
+          "roughness",
+          "metallic",
+          "motion"
+        ]
+      }
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "frame": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "budget": {
+      "$ref": "common.schema.json#/$defs/budget"
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}

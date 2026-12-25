@@ -1,0 +1,8 @@
+{
+  "contract_version": 1,
+  "project_path": "projects/demo",
+  "target": "web",
+  "profile": "release",
+  "output_path": "dist/web",
+  "idempotency_key": "export-2026-0002"
+}

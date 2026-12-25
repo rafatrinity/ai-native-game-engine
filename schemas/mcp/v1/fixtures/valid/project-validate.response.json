@@ -1,0 +1,10 @@
+{
+  "valid": true,
+  "revision": 7,
+  "ir_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "diagnostics": [],
+  "stats": {
+    "scenes": 1,
+    "entities": 3
+  }
+}

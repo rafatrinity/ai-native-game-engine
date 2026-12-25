@@ -1,0 +1,10 @@
+{
+  "code": "SCENE_REVISION_CONFLICT",
+  "severity": "error",
+  "file": "scenes/main_hall.scene.json",
+  "line": null,
+  "json_pointer": "/entities/0",
+  "message": "expected_revision 7, atual 8",
+  "suggestion": "Releia a cena e reaplique o patch sobre a revisao 8.",
+  "retryable": true
+}

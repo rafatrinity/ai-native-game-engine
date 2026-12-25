@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/error.schema.json",
+  "title": "MCP v1 — erro estruturado acionável",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "code",
+    "severity",
+    "file",
+    "line",
+    "json_pointer",
+    "message",
+    "suggestion",
+    "retryable"
+  ],
+  "properties": {
+    "code": {
+      "type": "string",
+      "pattern": "^(IR|SCENE|SHADER|PHYSICS|RENDER|REGRESSION|EXPORT|BUDGET|AUTH|INTERNAL)_[A-Z0-9_]+$",
+      "description": "Código estável com namespace (ver docs/architecture/03-mcp-contract.md)."
+    },
+    "severity": {
+      "enum": [
+        "error",
+        "warning",
+        "info"
+      ]
+    },
+    "file": {
+      "anyOf": [
+        {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/relativePath"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "line": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "json_pointer": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^(/([^~/]|~[01])*)*$"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "JSON Pointer (RFC 6901) para o ponto exato do problema, quando aplicável."
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1
+    },
+    "suggestion": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Correção mínima sugerida, legível por agente e humano."
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "details": {
+      "type": "object"
+    }
+  }
+}
