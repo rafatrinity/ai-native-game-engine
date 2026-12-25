@@ -892,10 +892,30 @@ fn semantic_checks(project: &ProjectDocuments) -> Vec<Diagnostic> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn must<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(e) => unreachable!("esperado Ok, veio Err: {e:?}"),
+        }
+    }
+
+    fn must_err<T: std::fmt::Debug, E>(result: Result<T, E>) -> E {
+        match result {
+            Ok(value) => unreachable!("esperado Err, veio Ok: {value:?}"),
+            Err(e) => e,
+        }
+    }
+
+    fn must_some<T>(option: Option<T>) -> T {
+        match option {
+            Some(value) => value,
+            None => unreachable!("esperado Some, veio None"),
+        }
+    }
 
     fn valid_scene() -> Value {
         json!({
@@ -948,8 +968,8 @@ tick_rate_hz = 60
 targets = ["linux-x64"]
 default_target = "linux-x64"
 "#,
-        )
-        .unwrap();
+        );
+        let manifest = must(manifest);
         let mut documents = BTreeMap::new();
         documents.insert("scenes/main_hall.scene.json".to_string(), valid_scene());
         documents.insert(
@@ -1022,7 +1042,11 @@ default_target = "linux-x64"
 
     #[test]
     fn parse_error_reports_line() {
-        let err = parse_document(DocumentKind::Scene, "s.scene.json", "{\n  \"a\": }").unwrap_err();
+        let err = must_err(parse_document(
+            DocumentKind::Scene,
+            "s.scene.json",
+            "{\n  \"a\": }",
+        ));
         assert_eq!(err[0].code, "IR_PARSE_ERROR");
         assert_eq!(err[0].line, Some(2));
     }
@@ -1030,17 +1054,14 @@ default_target = "linux-x64"
     #[test]
     fn duplicate_entity_and_parent_cycle_are_semantic_errors() {
         let mut project = valid_project();
-        let scene = project
-            .documents
-            .get_mut("scenes/main_hall.scene.json")
-            .unwrap();
-        scene["entities"].as_array_mut().unwrap().push(json!({
+        let scene = must_some(project.documents.get_mut("scenes/main_hall.scene.json"));
+        must_some(scene["entities"].as_array_mut()).push(json!({
             "id": "hero", "parent": "loop_a", "components": []
         }));
-        scene["entities"].as_array_mut().unwrap().push(json!({
+        must_some(scene["entities"].as_array_mut()).push(json!({
             "id": "loop_a", "parent": "loop_b", "components": []
         }));
-        scene["entities"].as_array_mut().unwrap().push(json!({
+        must_some(scene["entities"].as_array_mut()).push(json!({
             "id": "loop_b", "parent": "loop_a", "components": []
         }));
         let diagnostics = validate_project(&project);
@@ -1072,7 +1093,7 @@ default_target = "linux-x64"
         let a = validate_project(&project);
         let b = validate_project(&project);
         assert_eq!(a, b);
-        let serialized = serde_json::to_value(&a[0]).unwrap();
+        let serialized = must(serde_json::to_value(&a[0]));
         for key in [
             "code",
             "severity",
@@ -1097,23 +1118,35 @@ default_target = "linux-x64"
     fn migration_current_version_passes_and_future_fails() {
         let doc = valid_scene();
         assert_eq!(
-            migrate_document(DocumentKind::Scene, "s.scene.json", doc.clone()).unwrap(),
+            must(migrate_document(
+                DocumentKind::Scene,
+                "s.scene.json",
+                doc.clone()
+            )),
             doc
         );
         let future = json!({"schema_version": 99});
-        let err = migrate_document(DocumentKind::Scene, "s.scene.json", future).unwrap_err();
+        let err = must_err(migrate_document(
+            DocumentKind::Scene,
+            "s.scene.json",
+            future,
+        ));
         assert_eq!(err[0].code, "IR_UNSUPPORTED_VERSION");
     }
 
     #[test]
     fn migration_chain_applies_steps_forward_only() {
         let doc = json!({"schema_version": 0, "scene": {"id": "s", "name": "S"}, "entities": []});
-        let migrated = migrate_with_steps("s.scene.json", doc, &[(0, step_v0_to_v1)]).unwrap();
+        let migrated = must(migrate_with_steps(
+            "s.scene.json",
+            doc,
+            &[(0, step_v0_to_v1)],
+        ));
         assert_eq!(migrated["schema_version"], json!(1));
         assert_eq!(migrated["migrated"], json!(true));
 
         let doc = json!({"schema_version": 0});
-        let err = migrate_with_steps("s.scene.json", doc, &[]).unwrap_err();
+        let err = must_err(migrate_with_steps("s.scene.json", doc, &[]));
         assert_eq!(err[0].code, "IR_UNSUPPORTED_VERSION");
     }
 }
