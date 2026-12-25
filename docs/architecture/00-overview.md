@@ -8,17 +8,124 @@
    - **CPU Build Workers:** schemas, compilação Rust/WASM, Slang, KTX2/BC7 e `.pak`.
    - **GPU Render Workers:** RT Cores, ray/path tracing + denoiser, NVENC + WebRTC opcional.
 
+```mermaid
+flowchart TB
+    subgraph Client ["1. Client — Web Mobile-First"]
+        UI["Interface Web Leve<br/>(Desktop / Celular)"]
+        REVIEW["Revisão Assíncrona<br/>PNG / MP4 / Passes de Debug"]
+        PLAYER["Player WebRTC (opcional)"]
+    end
+
+    subgraph Control ["2. Control Plane"]
+        API["API Leve + Fila de Jobs"]
+        BUDGET["Budget Guard<br/>Scale-to-Zero"]
+        GIT[("Git — Fonte da Verdade<br/>IR v1 + Schemas + ADRs")]
+    end
+
+    subgraph Data ["3. Data Plane"]
+        AI["Agentes de IA<br/>MCP / gRPC (engine-mcp)"]
+        CPU["CPU Build Workers<br/>Schemas, Rust/WASM, Slang,<br/>KTX2/BC7, .pak"]
+        GPU["GPU Render Workers<br/>RT Cores, Ray/Path Tracing<br/>+ Denoiser, NVENC"]
+    end
+
+    subgraph Local ["Produto Final — Local"]
+        BIN["Jogo Nativo Standalone<br/>engine-runtime + engine-export<br/>Latência zero • Sem streaming"]
+    end
+
+    UI --> API
+    API --> BUDGET
+    API <--> GIT
+    API --> AI
+    AI <--> GIT
+    GIT --> CPU
+    GIT --> GPU
+    CPU --> BIN
+    GPU -. "Telemetria e Regression Gates<br/>(Albedo, Normal, Depth, Heatmap)" .-> AI
+    GPU -.-> REVIEW
+    GPU -.-> PLAYER
+    REVIEW --> UI
+```
+
+Regra permanente: a nuvem existe só na **autoria**. O jogo exportado roda
+localmente, sem streaming e sem custo contínuo de servidor; streaming
+(NVENC/WebRTC) é módulo opcional de revisão, fora do runtime final.
+
 ## Fronteiras Permanentes (Crates)
 
-- `crates/engine-ir`: parser, validador e migrações do IR (sem GPU).
-- `crates/engine-core`: ECS, scene graph, ciclo de ticks determinístico.
-- `crates/engine-physics`: abstração headless determinística (Rapier3D / Jolt).
-- `crates/engine-script`: runtime sandboxed com hot-reload (WASM / Luau / Rhai).
-- `crates/engine-assets`: glTF 2.0, KTX2/BC7/ASTC, cache por hash e `.pak`.
-- `crates/engine-shaders`: Slang -> SPIR-V/DXIL/MSL e reflexão de bindings.
-- `crates/engine-render`: Vulkan RT (`VK_KHR_ray_tracing_pipeline`) + passes de debug + denoiser.
-- `crates/engine-audio`: interface de áudio espacial.
-- `crates/engine-mcp`: servidor MCP / gRPC.
-- `crates/engine-export`: pipeline IR -> binário nativo standalone.
-- `crates/engine-stream`: módulo opcional NVENC + WebRTC (fora do runtime final).
-- `crates/engine-cli`: entrada headless única (CI, agentes e humanos).
+Workspace Rust atual — 8 crates. A seta `A --> B` significa **A depende de
+B**. A direção das dependências é imposta mecanicamente pelo gate
+`policy-and-scope` no CI: o núcleo (`ir`, `core`, `physics`, `scene`) não
+conhece nuvem, renderização nem MCP, e `runtime`/`export` não dependem de
+MCP — é o que garante o jogo final standalone.
+
+```mermaid
+flowchart TB
+    subgraph Fundacao ["Fundação — zero I/O, zero nuvem"]
+        IR["engine-ir<br/>crates/ir<br/>Parser, validador e migrações do IR v1 ✓"]
+        CORE["engine-core<br/>crates/core<br/>Tipos base, matemática determinística, RNG"]
+    end
+
+    subgraph Dominio ["Domínio determinístico"]
+        PHYSICS["engine-physics<br/>crates/physics<br/>Física headless determinística"]
+        SCENE["engine-scene<br/>crates/scene<br/>Scene graph e componentes declarativos"]
+    end
+
+    subgraph Apresentacao ["Apresentação"]
+        RENDER["engine-render<br/>crates/render<br/>Slang, PBR, Vulkan RT, passes de debug"]
+    end
+
+    subgraph Entrega ["Entrega"]
+        RUNTIME["engine-runtime<br/>crates/runtime<br/>Runtime nativo standalone"]
+        MCP["engine-mcp<br/>crates/mcp<br/>Servidor MCP/gRPC p/ agentes"]
+        EXPORT["engine-export<br/>crates/export<br/>Empacotamento standalone"]
+    end
+
+    PHYSICS --> CORE
+    PHYSICS --> IR
+    SCENE --> CORE
+    SCENE --> IR
+    RENDER --> CORE
+    RENDER --> IR
+    RENDER --> SCENE
+    RUNTIME --> CORE
+    RUNTIME --> IR
+    RUNTIME --> PHYSICS
+    RUNTIME --> SCENE
+    RUNTIME --> RENDER
+    MCP --> IR
+    MCP --> RUNTIME
+    EXPORT --> IR
+    EXPORT --> RUNTIME
+```
+
+Estado: `engine-ir` implementado no M1 (parser JSON/TOML, validação contra
+os schemas congelados do IR v1, regras semânticas multi-cena e migrações
+forward-only). As demais crates existem como fronteiras declaradas no
+workspace (stubs), a serem implementadas milestone a milestone.
+
+### Módulos planejados (ainda fora do workspace)
+
+```mermaid
+flowchart LR
+    subgraph Planejados ["Planejados — fronteiras reservadas"]
+        SCRIPT["engine-script<br/>Runtime sandboxed + hot-reload<br/>(Wasmtime, ADR 0009) — M2"]
+        ASSETS["engine-assets<br/>glTF 2.0, KTX2/BC7/ASTC,<br/>cache por hash e .pak — M3"]
+        SHADERS["engine-shaders<br/>Slang → SPIR-V/DXIL/MSL<br/>+ reflexão de bindings — M3"]
+        AUDIO["engine-audio<br/>Áudio espacial — M6"]
+        STREAM["engine-stream<br/>NVENC + WebRTC opcional<br/>(fora do runtime final) — M6"]
+        CLI["engine-cli<br/>Entrada headless única<br/>(CI, agentes e humanos) — M1"]
+    end
+
+    classDef planned stroke-dasharray: 5 5
+    class SCRIPT,ASSETS,SHADERS,AUDIO,STREAM,CLI planned
+```
+
+- `crates/ir` (`engine-ir`): parser, validador e migrações do IR (sem GPU, zero I/O). ✓ implementado
+- `crates/core` (`engine-core`): tipos base, matemática determinística e RNG com seed explícita.
+- `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização.
+- `crates/scene` (`engine-scene`): scene graph e componentes declarativos.
+- `crates/render` (`engine-render`): shaders/Slang, PBR, Vulkan RT (`VK_KHR_ray_tracing_pipeline`), passes de debug e denoiser.
+- `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP.
+- `crates/mcp` (`engine-mcp`): servidor MCP/gRPC para autoria por agentes na nuvem.
+- `crates/export` (`engine-export`): pipeline IR → binário nativo standalone.
+- Planejados: `engine-script` (Wasmtime, ADR 0009), `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-shaders` (Slang → SPIR-V/DXIL/MSL), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).

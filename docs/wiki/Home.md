@@ -1,35 +1,138 @@
-# AI-Native Cloud Game Engine
+# AI-Native Cloud Game Engine — Wiki
 
-Motor de jogos próprio de alta fidelidade gráfica (ray tracing, física
-determinística, shaders via IR único e assets PBR/glTF), projetado para ser
-operado por agentes de IA na nuvem, dirigido por interface web leve e capaz
-de exportar jogos nativos standalone sem dependência de streaming no produto
-final.
+![status](https://img.shields.io/badge/status-M1_em_andamento-orange)
+![core](https://img.shields.io/badge/core-Rust-000000?logo=rust)
+![IR](https://img.shields.io/badge/IR-v1_(JSON%2FTOML)-blue)
+![shaders](https://img.shields.io/badge/shaders-Slang-6f42c1)
+![render](https://img.shields.io/badge/render-Vulkan_RT-ac162c?logo=vulkan)
+![AI](https://img.shields.io/badge/AI-MCP_%2F_gRPC-0e7490)
 
-> Status: fase de arquitetura e contratos. Workspace Rust com fronteiras
-> entre crates, gates mecânicos de CI e ADRs; sem código de produção até o
-> congelamento dos schemas e contratos base.
+> [!IMPORTANT]
+> **Status atual:** M0 concluído — schemas do IR v1 e contrato MCP v1
+> congelados, ADRs 0001–0009 e gates mecânicos de CI ativos. M1 em andamento:
+> `engine-ir` já implementado (parser, validação e migrações, zero I/O); as
+> demais crates do workspace ainda são fronteiras/stubs.
+> **Fonte da verdade:** esta Wiki é sincronizada automaticamente a partir de
+> `docs/` na branch `main`. Não edite páginas diretamente pela interface web
+> da Wiki — a próxima sincronização sobrescreve. (Foi assim que os diagramas
+> desta página sumiram uma vez; agora eles vivem em `docs/wiki/Home.md`.)
 
-## Documentação
+Motor de jogos em **Rust** de alta fidelidade gráfica — **ray tracing, física
+determinística, shaders via IR único e assets PBR/glTF** — projetado para ser
+operado por **agentes de IA na nuvem**, dirigido por uma **interface web leve
+(inclusive no celular)** e capaz de exportar **jogos nativos standalone** sem
+dependência de streaming no produto final.
 
-- [[Visão geral da arquitetura|architecture-00-overview]]
-- [[IR e schemas|architecture-01-ir-and-schemas]]
-- [[Escala futura e prontidão|architecture-02-future-scale-and-readiness]]
-- [[Processo Scrum e fluxo no GitHub|process-scrum-and-github-workflow]]
+---
 
-Os ADRs ficam em `docs/adr/` no repositório e são espelhados nesta wiki com
-o prefixo `adr-`.
+## Visão Geral e Stack Base
 
-## Princípios
+O projeto separa claramente o ambiente de **autoria** (na nuvem, orientado por
+IA e web) do **runtime final** (execução local nativa).
 
-1. **Base definitiva (sem retrabalho):** fronteiras entre IR declarativo,
-   core, scripts, build workers e GPU workers nascem isoladas e versionadas.
-2. **Text-first e declarativa:** cenas, materiais, física e metadados em
-   JSON/TOML validados por schema e versionados em Git.
-3. **Criação vs. runtime:** a nuvem existe apenas na autoria; o jogo
-   exportado roda localmente, sem custo contínuo de servidor.
-4. **Loop AI-native verificável:** ferramentas estruturadas (MCP/gRPC),
-   telemetria determinística e regression gates mecânicos no CI.
+| Camada / Domínio | Tecnologia / Abordagem | Papel no Projeto |
+| --- | --- | --- |
+| **Core do Motor** | Rust | Base nativa com fronteiras isoladas e versionadas entre subsistemas |
+| **Representação Intermediária** | IR v1 (JSON / TOML) | Descrição declarativa de cenas, materiais, física e metadados validados por schema |
+| **Shaders** | Slang | Pipeline de shaders via IR único |
+| **Renderização** | Vulkan RT | Ray tracing em GPUs com RT Cores sob demanda |
+| **Física** | Física determinística | Simulação reproduzível e telemetria determinística |
+| **Assets** | PBR / glTF | Pipeline de materiais fisicamente baseados e ativos padronizados |
+| **Orquestração AI-Native** | MCP / gRPC | Exposição de ferramentas estruturadas para agentes de IA na nuvem |
+| **Validação Visual e Testes** | Passes de debug + Regression gates | Inspeção via `Albedo`, `Normal`, `Depth` e `Heatmap` |
+| **Interface de Direção** | Web leve (Desktop / Celular) | Controle de criação acessível remotamente |
+| **Distribuição** | Exportação nativa standalone | Execução local com latência zero e sem custo contínuo de servidor |
+
+---
+
+## Princípios de Engenharia
+
+1. **Base definitiva (sem retrabalho):** fronteiras entre IR declarativo, core, scripts, build workers e GPU workers nascem isoladas e versionadas.
+2. **Text-first e declarativa:** cenas, materiais, física e metadados vivem em JSON/TOML validados por schema e versionados em Git.
+3. **Criação vs. Runtime:** a nuvem existe apenas na autoria. O jogo exportado roda localmente com latência zero e sem custo contínuo de servidor.
+4. **Loop AI-Native verificável:** ferramentas estruturadas (MCP/gRPC) com telemetria determinística, passes de debug (`Albedo`, `Normal`, `Depth`, `Heatmap`) e regression gates.
+5. **CPU Build vs. GPU Render:** compilação, shaders e compressão de texturas rodam em CPU barata; GPUs com RT Cores entram sob demanda apenas para rendering e previews.
+
+---
+
+## Arquitetura Conceitual
+
+```mermaid
+flowchart TB
+    subgraph Autoria ["Autoria na Nuvem"]
+        UI["Interface Web Leve (Desktop / Celular)"]
+        AI["Agentes de IA (MCP / gRPC)"]
+        IR["IR v1 Declarativo (JSON / TOML + Schemas em Git)"]
+        CPU["Build Workers (CPU)<br/>Compilação, Slang, Compressão"]
+        GPU["GPU Workers (RT Cores / Vulkan RT)<br/>Rendering, Previews e Passes de Debug"]
+
+        UI --> AI
+        AI <--> IR
+        IR --> CPU
+        IR --> GPU
+        GPU -. "Telemetria e Regression Gates<br/>(Albedo, Normal, Depth, Heatmap)" .-> AI
+    end
+
+    subgraph Runtime ["Produto Final (Local)"]
+        BIN["Jogo Nativo Standalone<br/>Latência zero • Sem streaming"]
+    end
+
+    CPU --> BIN
+```
+
+O detalhamento por camadas (client, control plane, data plane) e o grafo de
+dependências entre as crates estão em
+[[Visão geral da arquitetura|architecture-00-overview]].
+
+---
+
+## Ciclo de Maturação da Base
+
+```mermaid
+flowchart LR
+    M0["M0 ✓<br/>Governança, Arquitetura<br/>& Contratos (IR v1, MCP v1)"] --> M1["M1 (atual)<br/>Fundação do Motor &<br/>Simulação Headless"]
+    M1 --> M2["M2<br/>Interface Nativa de IA<br/>(MCP, Hot-Reload, Gates)"]
+    M2 --> M3["M3<br/>Pipeline Gráfico<br/>(Slang, Vulkan RT, PBR/glTF)"]
+    M3 --> M4["M4<br/>Exportador Nativo<br/>Multiplataforma"]
+    M4 --> M5["M5<br/>Orquestração Cloud<br/>& Web Mobile-First"]
+    M5 --> M6["M6<br/>Streaming Interativo<br/>& Escala"]
+```
+
+---
+
+## Mapa de Documentação
+
+Cada arquivo de `docs/` na branch `main` é espelhado como página própria na
+Wiki:
+
+| Página na Wiki | Fonte na `main` | Descrição |
+| --- | --- | --- |
+| [[Visão geral da arquitetura\|architecture-00-overview]] | `docs/architecture/00-overview.md` | Arquitetura alvo, camadas, diagramas e fronteiras entre crates |
+| [[IR e schemas\|architecture-01-ir-and-schemas]] | `docs/architecture/01-ir-and-schemas.md` | IR v1 versionado e validação |
+| [[Escala futura e prontidão\|architecture-02-future-scale-and-readiness]] | `docs/architecture/02-future-scale-and-readiness.md` | Projeção de maturidade e prevenção de retrabalho |
+| [[Contrato MCP\|architecture-03-mcp-contract]] | `docs/architecture/03-mcp-contract.md` | Contrato MCP v1: 7 ferramentas e erros estruturados |
+| ADRs (na barra lateral, prefixo `adr-`) | `docs/adr/` | Registros de Decisão Arquitetural 0001–0009 |
+| [[Processo Scrum e fluxo no GitHub\|process-scrum-and-github-workflow]] | `docs/process/scrum-and-github-workflow.md` | Scrum, Milestones, Labels, Projects e DoD |
+
+---
+
+## Glossário Rápido
+
+- **IR v1 (Intermediate Representation):** formato declarativo versionado (JSON/TOML) que descreve cenas, materiais, física e metadados, validado por schema.
+- **MCP (Model Context Protocol):** protocolo usado para expor ferramentas estruturadas aos agentes de IA na nuvem.
+- **Slang:** linguagem/pipeline de shaders adotado via IR único.
+- **Vulkan RT:** backend gráfico voltado a ray tracing em GPUs com RT Cores.
+- **PBR / glTF:** padrão de materiais fisicamente baseados e formato de intercâmbio de assets 3D.
+- **Passes de Debug:** saídas intermediárias (`Albedo`, `Normal`, `Depth`, `Heatmap`) usadas para inspeção e verificação automatizada.
+- **Regression Gates:** portões de verificação apoiados em telemetria determinística e passes de debug no loop operado por IA.
+
+---
+
+## Links do Projeto
+
+- **Repositório:** [rafatrinity/ai-native-game-engine](https://github.com/rafatrinity/ai-native-game-engine)
+- **Planejamento:** [Issues](https://github.com/rafatrinity/ai-native-game-engine/issues) · [Projects](https://github.com/rafatrinity/ai-native-game-engine/projects) · [Pull Requests](https://github.com/rafatrinity/ai-native-game-engine/pulls)
+- **Visão rápida:** `README.md` na branch `main`
 
 ## Licença
 
