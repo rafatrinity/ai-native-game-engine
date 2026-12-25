@@ -1,0 +1,22 @@
+{
+  "state_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "ticks_simulated": 600,
+  "nan_detected": false,
+  "entities": [
+    {
+      "entity_id": "hero",
+      "position": [
+        0,
+        1,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "diagnostics": []
+}

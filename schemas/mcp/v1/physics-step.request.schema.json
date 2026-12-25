@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/physics-step.request.schema.json",
+  "title": "MCP v1 — physics_step (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path",
+    "scene_id",
+    "seed",
+    "dt",
+    "ticks"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "scene_id": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "dt": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Passo fixo em segundos (ex.: 1/60). Sem dt variável."
+    },
+    "ticks": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tick",
+          "action"
+        ],
+        "properties": {
+          "tick": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+          },
+          "value": {
+            "type": [
+              "number",
+              "boolean",
+              "string"
+            ]
+          }
+        }
+      }
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}

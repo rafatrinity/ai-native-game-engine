@@ -1,0 +1,8 @@
+{
+  "contract_version": 1,
+  "project_path": "projects/demo",
+  "target": "linux-x64",
+  "profile": "release",
+  "output_path": "dist/demo-linux-x64",
+  "idempotency_key": "export-2026-0001"
+}

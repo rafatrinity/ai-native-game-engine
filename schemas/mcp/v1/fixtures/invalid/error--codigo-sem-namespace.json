@@ -1,0 +1,10 @@
+{
+  "code": "algo_quebrou",
+  "severity": "error",
+  "file": null,
+  "line": null,
+  "json_pointer": null,
+  "message": "quebrou",
+  "suggestion": null,
+  "retryable": false
+}

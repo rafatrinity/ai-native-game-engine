@@ -1,0 +1,17 @@
+{
+  "contract_version": 1,
+  "project_path": "projects/demo",
+  "scene_id": "main_hall",
+  "camera_entity": "main_camera",
+  "resolution": {
+    "width": 1920,
+    "height": 1080
+  },
+  "passes": [
+    "color",
+    "normal",
+    "depth"
+  ],
+  "seed": 42,
+  "frame": 0
+}

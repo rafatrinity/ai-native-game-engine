@@ -1,0 +1,14 @@
+{
+  "images": [
+    {
+      "pass": "color",
+      "path": "captures/color.png",
+      "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "width": 1920,
+      "height": 1080
+    }
+  ],
+  "render_ms": 123.4,
+  "black_frame": false,
+  "diagnostics": []
+}

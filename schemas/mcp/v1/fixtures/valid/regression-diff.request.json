@@ -1,0 +1,9 @@
+{
+  "contract_version": 1,
+  "project_path": "projects/demo",
+  "baseline_ref": "main",
+  "tests": [
+    "main_hall_hero",
+    "hero_fall"
+  ]
+}

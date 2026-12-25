@@ -1,0 +1,9 @@
+{
+  "artifact": {
+    "path": "dist/demo-linux-x64/demo",
+    "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "size_bytes": 1048576
+  },
+  "build_ms": 42000,
+  "diagnostics": []
+}

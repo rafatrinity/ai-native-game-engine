@@ -1,0 +1,17 @@
+{
+  "passed": true,
+  "results": [
+    {
+      "test_id": "main_hall_hero",
+      "status": "passed",
+      "ssim": 0.99,
+      "lpips": 0.01
+    },
+    {
+      "test_id": "hero_fall",
+      "status": "passed",
+      "state_hash_match": true
+    }
+  ],
+  "diagnostics": []
+}

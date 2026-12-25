@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/export-build.request.schema.json",
+  "title": "MCP v1 — export_build (request)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "project_path",
+    "target",
+    "profile",
+    "output_path",
+    "idempotency_key"
+  ],
+  "properties": {
+    "contract_version": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "project_path": {
+      "$ref": "common.schema.json#/$defs/projectPath"
+    },
+    "target": {
+      "enum": [
+        "windows-x64",
+        "linux-x64",
+        "macos-arm64",
+        "steamdeck"
+      ]
+    },
+    "profile": {
+      "enum": [
+        "release",
+        "debug"
+      ]
+    },
+    "output_path": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/relativePath"
+    },
+    "idempotency_key": {
+      "$ref": "common.schema.json#/$defs/idempotencyKey"
+    },
+    "budget": {
+      "$ref": "common.schema.json#/$defs/budget"
+    },
+    "timeout_ms": {
+      "$ref": "common.schema.json#/$defs/timeoutMs"
+    }
+  }
+}
