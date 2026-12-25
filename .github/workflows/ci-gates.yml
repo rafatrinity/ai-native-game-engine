@@ -1,0 +1,191 @@
+name: CI Gates
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  policy-and-scope:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce AGENTS.md mechanical gates
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'EOF'
+          import fnmatch
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def run(cmd):
+              return subprocess.run(cmd, shell=True, text=True, capture_output=True)
+
+          if os.environ.get("EVENT_NAME") != "pull_request":
+              print("Push na main: pulando checks exclusivos de PR.")
+              sys.exit(0)
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          body = os.environ.get("PR_BODY") or ""
+          labels = {x.strip() for x in (os.environ.get("PR_LABELS") or "").split(",") if x.strip()}
+
+          changed_out = run(f"git diff --name-status {base}...{head}").stdout.splitlines()
+          diff_text = run(f"git diff {base}...{head}").stdout
+
+          changed_files = []
+          modified_or_deleted = []
+          for line in changed_out:
+              parts = line.split("\t")
+              if len(parts) < 2:
+                  continue
+              status, path = parts[0], parts[-1]
+              changed_files.append(path)
+              if status.startswith(("M", "D", "R")):
+                  modified_or_deleted.append((status, path))
+
+          errors = []
+
+          # 1. Imutabilidade de testes existentes e golden/
+          test_re = re.compile(r"(^|/)(tests?|golden)/|_test\.|\.test\.|\.spec\.", re.I)
+          if "allow-test-change" not in labels:
+              for status, path in modified_or_deleted:
+                  if test_re.search(path) and path != "golden/README.md":
+                      errors.append(f"[GOLDEN/TEST] `{path}` ({status}) alterado sem label `allow-test-change`.")
+
+          # 2. Sem codigo novo sem teste no mesmo crate
+          skip_test_req = bool(labels & {"docs-only", "refactor-no-behavior"})
+          if not skip_test_req:
+              touched_src_crates = set()
+              touched_test_crates = set()
+              for path in changed_files:
+                  m_src = re.match(r"^crates/([^/]+)/src/.+\.rs$", path)
+                  if m_src:
+                      touched_src_crates.add(m_src.group(1))
+                  m_tst = re.match(r"^crates/([^/]+)/(tests/.+|src/.+_test\.rs)$", path)
+                  if m_tst:
+                      touched_test_crates.add(m_tst.group(1))
+              for crate in sorted(touched_src_crates):
+                  if crate not in touched_test_crates:
+                      has_inline_test = bool(re.search(
+                          rf"\+\+\+ b/crates/{re.escape(crate)}/src/.*?(?:\n(?:\+| |-).*?)*\n\+.*#\[(?:cfg\(test\)|test)\]",
+                          diff_text
+                      ))
+                      if not has_inline_test:
+                          errors.append(
+                              f"[SEM-TESTE] `crates/{crate}/src/` foi alterado sem teste novo/atualizado no mesmo crate "
+                              "(ou adicione label `docs-only` / `refactor-no-behavior`)."
+                          )
+
+          # 3. Isolamento do nucleo da engine (Cargo.toml)
+          core_crates = {"ir", "core", "physics", "scene"}
+          forbidden_deps = re.compile(
+              r"\b(tokio|reqwest|hyper|tonic|prost|webrtc|nvenc|aws[-_]|gcp[-_]|azure[-_]|axum|actix)\b",
+              re.I,
+          )
+          for crate in sorted(core_crates):
+              toml_path = f"crates/{crate}/Cargo.toml"
+              if os.path.isfile(toml_path):
+                  content = open(toml_path, encoding="utf-8").read()
+                  for m in forbidden_deps.finditer(content):
+                      errors.append(
+                          f"[ISOLAMENTO] `{toml_path}` contém dependência proibida no núcleo: `{m.group(0)}`."
+                      )
+
+          # 4. Bypasses proibidos nas linhas adicionadas (+)
+          bypass_re = re.compile(
+              r"(#\[allow\(|#\[ignore\]|\bnoqa\b|\bnolint\b|pragma\s+disable|\btodo!\(|\bunimplemented!\(|\bTODO\s*:)",
+              re.I,
+          )
+          current_file = ""
+          for line in diff_text.splitlines():
+              if line.startswith("+++ b/"):
+                  current_file = line[6:]
+              elif line.startswith("+") and not line.startswith("+++"):
+                  if current_file.startswith(".github/workflows/"):
+                      continue
+                  if bypass_re.search(line[1:]):
+                      errors.append(f"[BYPASS] `{current_file}` → `{line[1:].strip()[:100]}`")
+
+          # 5. Verificacao de in_scope (se declarado no corpo do PR)
+          m_yaml = re.search(r"\x60\x60\x60yaml\s*(.*?)\x60\x60\x60", body, re.S | re.I)
+          if m_yaml:
+              in_scope = []
+              capture = False
+              for yline in m_yaml.group(1).splitlines():
+                  s = yline.strip()
+                  if s.startswith("in_scope:"):
+                      capture = True
+                      continue
+                  if capture:
+                      if s.startswith("-"):
+                          val = s[1:].strip().strip('"').strip("'")
+                          if val:
+                              in_scope.append(val)
+                      elif s and not s.startswith("#"):
+                          capture = False
+              if in_scope:
+                  for path in changed_files:
+                      if not any(fnmatch.fnmatch(path, pat) for pat in in_scope):
+                          errors.append(f"[ESCOPO] `{path}` está fora de `in_scope`: {in_scope}")
+          else:
+              print("::warning::PR sem bloco yaml de in_scope estruturado.")
+
+          if errors:
+              print("Violações mecânicas detectadas:")
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+
+          print("Todos os gates mecânicos passaram.")
+          EOF
+
+  rust-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Rust workspace
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            echo "Sem Cargo.toml ainda. Pulando checks Rust."
+            exit 0
+          fi
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+  opentofu-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check if .tf files exist
+        id: check_tf
+        run: |
+          COUNT=$(find infra -name "*.tf" 2>/dev/null | wc -l)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@v1
+        if: steps.check_tf.outputs.count != '0'
+      - name: Format and validate OpenTofu
+        if: steps.check_tf.outputs.count != '0'
+        run: |
+          tofu fmt -check -recursive infra/opentofu
+          for dir in infra/opentofu/modules/*; do
+            if ls "$dir"/*.tf >/dev/null 2>&1; then
+              (cd "$dir" && tofu init -backend=false && tofu validate)
+            fi
+          done

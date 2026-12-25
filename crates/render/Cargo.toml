@@ -1,0 +1,14 @@
+[package]
+name = "engine-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shaders/Slang, PBR, Vulkan RT e debug passes."
+
+[dependencies]
+engine-core = { path = "../core" }
+engine-ir = { path = "../ir" }
+engine-scene = { path = "../scene" }
+
+[lints]
+workspace = true

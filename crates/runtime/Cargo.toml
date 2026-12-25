@@ -1,0 +1,16 @@
+[package]
+name = "engine-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runtime nativo standalone sem dependência de nuvem/MCP."
+
+[dependencies]
+engine-core = { path = "../core" }
+engine-ir = { path = "../ir" }
+engine-physics = { path = "../physics" }
+engine-scene = { path = "../scene" }
+engine-render = { path = "../render" }
+
+[lints]
+workspace = true
