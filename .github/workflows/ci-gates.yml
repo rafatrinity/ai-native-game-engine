@@ -84,13 +84,20 @@ jobs:
                   m_tst = re.match(r"^crates/([^/]+)/(tests/.+|src/.+_test\.rs)$", path)
                   if m_tst:
                       touched_test_crates.add(m_tst.group(1))
+              # Teste inline: linha adicionada com #[cfg(test)]/#[test] no src do crate.
+              # (Regex multilinha anterior nao casava em diff grande - issue #38.)
+              inline_test_crates = set()
+              current_file = ""
+              for line in diff_text.splitlines():
+                  if line.startswith("+++ b/"):
+                      current_file = line[6:]
+                  elif line.startswith("+") and not line.startswith("+++"):
+                      m_inline = re.match(r"^crates/([^/]+)/src/.+\.rs$", current_file)
+                      if m_inline and ("#[cfg(test)]" in line or "#[test]" in line):
+                          inline_test_crates.add(m_inline.group(1))
               for crate in sorted(touched_src_crates):
                   if crate not in touched_test_crates:
-                      has_inline_test = bool(re.search(
-                          rf"\+\+\+ b/crates/{re.escape(crate)}/src/.*?(?:\n(?:\+| |-).*?)*\n\+.*#\[(?:cfg\(test\)|test)\]",
-                          diff_text
-                      ))
-                      if not has_inline_test:
+                      if crate not in inline_test_crates:
                           errors.append(
                               f"[SEM-TESTE] `crates/{crate}/src/` foi alterado sem teste novo/atualizado no mesmo crate "
                               "(ou adicione label `docs-only` / `refactor-no-behavior`)."
