@@ -1,0 +1,10 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap ou hasher determinístico para preservar determinismo." },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet ou hasher determinístico para preservar determinismo." },
+    { path = "std::time::SystemTime", reason = "Relógio do sistema quebra determinismo; injete tempo pela camada de runtime." },
+    { path = "std::time::Instant", reason = "Tempo real quebra determinismo no núcleo da engine." },
+]
+
+disallowed-methods = [
+    { path = "rand::thread_rng", reason = "RNG sem seed explícita quebra determinismo." },
+]
