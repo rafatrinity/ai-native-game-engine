@@ -3,6 +3,7 @@ name = "engine-export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Empacotamento standalone independente da nuvem."
 
 [dependencies]

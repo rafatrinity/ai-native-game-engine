@@ -3,6 +3,7 @@ name = "engine-ir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "IR v1 declarativo e validação de contratos (zero I/O, zero nuvem)."
 
 [dependencies]
