@@ -1,6 +1,6 @@
 name: "Bug"
 description: "Correção com prova dupla."
-labels: []
+labels: ["type:bug"]
 body:
   - type: "dropdown"
     id: "layer"
@@ -9,6 +9,7 @@ body:
       description: "Exatamente uma camada autorizada."
       options:
         - "layer:ai-mcp"
+        - "layer:architecture"
         - "layer:assets"
         - "layer:audio"
         - "layer:ci"
@@ -17,7 +18,10 @@ body:
         - "layer:core"
         - "layer:export"
         - "layer:ir"
+        - "layer:physics"
         - "layer:render"
+        - "layer:runtime"
+        - "layer:scene"
         - "layer:script"
         - "layer:shaders"
         - "layer:stream"

@@ -69,9 +69,10 @@ def main() -> int:
         elif TEST_RE.search(p) and st == "D" and not allow_test: errs.append(f"Teste deletado sem `allow-test-change`: `{p}`.")
 
     has_ref = bool(ISSUE_RE.search(body))
-    if not has_ref: (errs if non_doc else warns).append("PR sem vínculo de issue (`Closes`/`Fixes`/`Refs #N`).")
+    is_dependabot = os.environ.get("PR_AUTHOR", "") == "dependabot[bot]"
+    if not has_ref and not is_dependabot: (errs if non_doc else warns).append("PR sem vínculo de issue (`Closes`/`Fixes`/`Refs #N`).")
     if len(layers) > 1 and not allow_cross: errs.append(f"Múltiplas `layer:*` ({', '.join(layers)}) sem `allow-cross-layer`.")
-    elif not layers: (errs if non_doc else warns).append("PR sem label `layer:*`.")
+    elif not layers and not is_dependabot: (errs if non_doc else warns).append("PR sem label `layer:*`.")
 
     for p, lines in rem.items():
         if TEST_RE.search(p) and not allow_test:

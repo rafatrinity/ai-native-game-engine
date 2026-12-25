@@ -2,7 +2,7 @@ name: Adversarial PR Review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
   workflow_dispatch:
 
 concurrency:
@@ -21,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -104,7 +104,7 @@ jobs:
               for model in MODELS:
                   url = (
                       f"https://generativelanguage.googleapis.com/v1beta/models/"
-                      f"{model}:generateContent?key={api_key}"
+                      f"{model}:generateContent"
                   )
                   body = json.dumps({
                       "contents": [{"parts": [{"text": prompt}]}],
@@ -113,7 +113,7 @@ jobs:
                   req = urllib.request.Request(
                       url,
                       data=body,
-                      headers={"Content-Type": "application/json"},
+                      headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                       method="POST",
                   )
                   try:
@@ -199,7 +199,7 @@ jobs:
               )
               print("::warning::GEMINI_API_KEY ausente. Revisão ignorada; PR não bloqueado.")
               post_or_update_comment(msg)
-              sys.exit(0)
+              sys.exit(1 if static_findings else 0)
 
           agents_md = ""
           if os.path.isfile("AGENTS.md"):
@@ -258,7 +258,7 @@ jobs:
               )
               print(f"::warning::Revisão Gemini ignorada ({status}): {detail} — PR não bloqueado.")
               post_or_update_comment(msg)
-              sys.exit(0)
+              sys.exit(1 if static_findings else 0)
 
           comment = (
               f"### Revisão Adversarial de PR (`{used_model}`)\n\n"
@@ -268,7 +268,8 @@ jobs:
           )
           post_or_update_comment(comment)
 
-          if re.search(r"VEREDITO:\s*BLOQUEADO", review_text, re.I):
-              print("::warning::O revisor adversarial indicou VEREDITO: BLOQUEADO. Confira o comentário no PR.")
-          sys.exit(0)
+          blocked = bool(static_findings) or bool(re.search(r"VEREDITO:\s*BLOQUEADO", review_text, re.I))
+          if blocked:
+              print("::error::Revisor adversarial bloqueou o PR (veredito ou violacao estatica). Confira o comentário no PR.")
+          sys.exit(1 if blocked else 0)
           EOF
