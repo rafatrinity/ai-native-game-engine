@@ -1,0 +1,92 @@
+name: Sync Docs to Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - '.github/workflows/sync-wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-wiki
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone Wiki repository
+        run: |
+          git clone "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.wiki.git" wiki_repo
+
+      - name: Mirror docs into Wiki
+        run: |
+          python3 - << 'PY_EOF'
+          import shutil
+          from pathlib import Path
+
+          repo_docs = Path("docs")
+          wiki_dir = Path("wiki_repo")
+          wiki_src = repo_docs / "wiki"
+
+          for item in wiki_dir.iterdir():
+              if item.name == ".git":
+                  continue
+              if item.is_dir():
+                  shutil.rmtree(item)
+              else:
+                  item.unlink()
+
+          # 1. Copia Home.md, _Sidebar.md e _Footer.md de docs/wiki/
+          if wiki_src.exists():
+              for f in wiki_src.glob("*.md"):
+                  shutil.copy2(f, wiki_dir / f.name)
+
+          # 2. Espelha docs/**/*.md na raiz da Wiki com prefixo de pasta
+          #    Ex: docs/architecture/00-overview.md -> architecture-00-overview.md
+          generated = []
+          for md_file in sorted(repo_docs.rglob("*.md")):
+              if wiki_src in md_file.parents:
+                  continue
+              rel = md_file.relative_to(repo_docs)
+              target_name = "-".join(rel.parts) if len(rel.parts) > 1 else rel.name
+              shutil.copy2(md_file, wiki_dir / target_name)
+              generated.append((rel, target_name))
+
+          # 3. Gera _Sidebar.md automaticamente se não houver um customizado
+          sidebar_path = wiki_dir / "_Sidebar.md"
+          if not sidebar_path.exists():
+              lines = ["### AI-Native Game Engine", "", "- [[Home]]", ""]
+              current_group = None
+              for rel, target_name in generated:
+                  group = rel.parts[0] if len(rel.parts) > 1 else "Geral"
+                  if group != current_group:
+                      current_group = group
+                      lines.append(f"**{group.upper()}**")
+                  page_slug = target_name[:-3]
+                  lines.append(f"- [[{rel.stem}|{page_slug}]]")
+              sidebar_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          print(f"Synced {len(generated)} doc files to wiki.")
+          PY_EOF
+
+      - name: Commit and push Wiki changes
+        working-directory: wiki_repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to sync."
+            exit 0
+          fi
+          git commit -m "docs: sync wiki from main (${{ github.sha }})"
+          git push origin HEAD
