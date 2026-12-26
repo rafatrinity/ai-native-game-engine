@@ -314,7 +314,7 @@ fn visit_node(
     done: &mut BTreeSet<String>,
 ) -> Option<Vec<String>> {
     if let Some(position) = stack.iter().position(|item| item == node) {
-        let mut cycle: Vec<String> = stack.iter().skip(position).cloned().collect();
+        let mut cycle: Vec<String> = stack[position..].to_vec();
         cycle.push(node.to_owned());
         return Some(cycle);
     }
