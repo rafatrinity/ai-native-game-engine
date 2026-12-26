@@ -108,7 +108,15 @@ impl Body {
             });
         }
         if self.inv_mass > 0.0 {
-            self.velocity = self.velocity + impulse.scale(self.inv_mass);
+            // Transacional: overflow não muta a velocidade.
+            let candidate = self.velocity + impulse.scale(self.inv_mass);
+            if !candidate.is_finite() {
+                return Err(PhysicsError::NonFiniteVector {
+                    field: "velocity",
+                    value: candidate.to_array(),
+                });
+            }
+            self.velocity = candidate;
         }
         Ok(())
     }

@@ -477,3 +477,15 @@ fn body_id_length_boundaries() {
     assert!(BodyId::new(&"a".repeat(65)).is_err());
     assert!(BodyId::new("").is_err());
 }
+
+#[test]
+fn apply_impulse_overflow_is_transactional() -> Result<(), PhysicsError> {
+    let id = BodyId::new("box")?;
+    let mut body = Body::from_inv_mass(id, Vec3::ZERO, Vec3::new(f64::MAX, 0.0, 0.0), 1.0)?;
+    assert!(matches!(
+        body.apply_impulse(Vec3::new(f64::MAX, 0.0, 0.0)),
+        Err(PhysicsError::NonFiniteVector { .. })
+    ));
+    assert_eq!(body.velocity(), Vec3::new(f64::MAX, 0.0, 0.0));
+    Ok(())
+}
