@@ -4,11 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Servidor MCP/gRPC para autoria por agentes na nuvem."
+description = "Servidor MCP stdio local para ferramentas de autoria da engine."
 
 [dependencies]
 engine-ir = { path = "../ir" }
+engine-physics = { path = "../physics" }
 engine-runtime = { path = "../runtime" }
+jsonschema = { version = "0.67.0", default-features = false }
+serde_json = "1.0.157"
 
 [lints]
 workspace = true

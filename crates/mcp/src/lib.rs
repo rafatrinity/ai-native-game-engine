@@ -1,3 +1,1262 @@
-//! Servidor MCP/gRPC para autoria por agentes na nuvem.
-//!
-//! Módulo estrutural da fase de arquitetura e contratos.
+//! Núcleo MCP v1 local: despacho validado e transporte JSON-RPC 2.0 por stdio.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+
+use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
+use engine_physics::{sha256_prefixed, Body, BodyId, Vec3, World};
+use serde_json::{json, Value};
+
+const MCP_COMMON: &str = include_str!("../../../schemas/mcp/v1/common.schema.json");
+const MCP_ERROR: &str = include_str!("../../../schemas/mcp/v1/error.schema.json");
+const PROJECT_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/project-validate.request.schema.json");
+const PROJECT_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/project-validate.response.schema.json");
+const PHYSICS_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/physics-step.request.schema.json");
+const PHYSICS_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/physics-step.response.schema.json");
+const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
+
+/// Erro MCP estruturado, com todos os campos obrigatórios do contrato.
+#[derive(Debug, Clone)]
+pub struct ToolError {
+    /// Código estável com namespace.
+    pub code: Box<str>,
+    /// Mensagem factual.
+    pub message: Box<str>,
+    /// Sugestão acionável.
+    pub suggestion: Option<Box<str>>,
+    /// Arquivo relativo, quando aplicável.
+    pub file: Option<Box<str>>,
+    /// Linha 1-based, quando aplicável.
+    pub line: Option<u32>,
+    /// JSON Pointer, quando aplicável.
+    pub json_pointer: Option<Box<str>>,
+    /// Se repetir a chamada pode funcionar.
+    pub retryable: bool,
+}
+
+impl ToolError {
+    fn new(code: &str, message: impl Into<String>, suggestion: Option<&str>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into().into_boxed_str(),
+            suggestion: suggestion.map(|value| value.to_owned().into_boxed_str()),
+            file: None,
+            line: None,
+            json_pointer: None,
+            retryable: false,
+        }
+    }
+    fn file(mut self, value: impl Into<String>) -> Self {
+        self.file = Some(value.into().into_boxed_str());
+        self
+    }
+    fn pointer(mut self, value: impl Into<String>) -> Self {
+        self.json_pointer = Some(value.into().into_boxed_str());
+        self
+    }
+    fn value(&self) -> Value {
+        json!({"code":self.code,"severity":"error","file":self.file,"line":self.line,"json_pointer":self.json_pointer,"message":self.message,"suggestion":self.suggestion,"retryable":self.retryable})
+    }
+}
+
+fn error_value(error: ToolError) -> Value {
+    let value = error.value();
+    if validate_schema(MCP_ERROR, &value).is_ok() {
+        value
+    } else {
+        ToolError::new(
+            "INTERNAL_ERROR_SCHEMA_INVALID",
+            "O erro interno não satisfez error.schema.json.",
+            None,
+        )
+        .value()
+    }
+}
+
+fn io_error(error: impl std::fmt::Display) -> ToolError {
+    ToolError::new(
+        "INTERNAL_IO_ERROR",
+        error.to_string(),
+        Some("Verifique o caminho do projeto e as permissões de leitura."),
+    )
+}
+
+fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
+    let mut result = jsonschema::Registry::new();
+    for text in [
+        MCP_COMMON,
+        MCP_ERROR,
+        PROJECT_REQUEST,
+        PROJECT_RESPONSE,
+        PHYSICS_REQUEST,
+        PHYSICS_RESPONSE,
+        IR_COMMON,
+    ] {
+        let schema: Value = serde_json::from_str(text)
+            .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
+        let id = schema
+            .get("$id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| ToolError::new("INTERNAL_SCHEMA_INVALID", "Schema sem $id.", None))?;
+        result = result
+            .add(&id, schema)
+            .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
+    }
+    result
+        .prepare()
+        .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))
+}
+
+fn registry_result<'a>(
+    result: &'a Result<jsonschema::Registry<'static>, String>,
+) -> Result<&'a jsonschema::Registry<'static>, ToolError> {
+    match result {
+        Ok(registry) => Ok(registry),
+        Err(message) => Err(ToolError::new(
+            "INTERNAL_SCHEMA_INVALID",
+            message.clone(),
+            None,
+        )),
+    }
+}
+
+fn registry() -> Result<&'static jsonschema::Registry<'static>, ToolError> {
+    static REGISTRY: OnceLock<Result<jsonschema::Registry<'static>, String>> = OnceLock::new();
+    registry_result(
+        REGISTRY.get_or_init(|| build_registry().map_err(|error| error.message.to_string())),
+    )
+}
+
+fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
+    let schema: Value = serde_json::from_str(text)
+        .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
+    let registry = registry()?;
+    let validator = jsonschema::options()
+        .with_registry(registry)
+        .offline()
+        .build(&schema)
+        .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
+    let mut errors: Vec<String> = validator
+        .iter_errors(value)
+        .map(|e| format!("{}: {}", e.instance_path(), e))
+        .collect();
+    errors.sort();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ToolError::new(
+            "IR_SCHEMA_VIOLATION",
+            errors.join("; "),
+            Some("Corrija a request conforme o schema MCP v1 correspondente."),
+        ))
+    }
+}
+
+/// Lista exclusivamente as ferramentas implementadas.
+pub fn list_tools() -> Value {
+    json!({"tools":[
+        {"name":"project_validate","description":"Carrega e valida os documentos IR v1 de um projeto local.","inputSchema":serde_json::from_str::<Value>(PROJECT_REQUEST).unwrap_or(Value::Null)},
+        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)}
+    ]})
+}
+
+/// Despacha uma ferramenta, validando versão, request e response pelos schemas congelados.
+pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
+    let (request_schema, response_schema) = match name {
+        "project_validate" => (PROJECT_REQUEST, PROJECT_RESPONSE),
+        "physics_step" => (PHYSICS_REQUEST, PHYSICS_RESPONSE),
+        "scene_patch" | "shader_check" | "render_capture" | "regression_diff" | "export_build" => {
+            let code = match name {
+                "scene_patch" => "SCENE_NOT_IMPLEMENTED",
+                "shader_check" => "SHADER_NOT_IMPLEMENTED",
+                "render_capture" => "RENDER_NOT_IMPLEMENTED",
+                "regression_diff" => "REGRESSION_NOT_IMPLEMENTED",
+                _ => "EXPORT_NOT_IMPLEMENTED",
+            };
+            return Err(error_value(ToolError::new(
+                code,
+                format!("Ferramenta {name} ainda nao implementada nesta fatia."),
+                Some("Use tools/list para as ferramentas disponiveis."),
+            )));
+        }
+        _ => {
+            return Err(error_value(ToolError::new(
+                "INTERNAL_UNKNOWN_TOOL",
+                format!("Ferramenta desconhecida: {name}."),
+                Some("Consulte tools/list."),
+            )))
+        }
+    };
+    if request.get("contract_version").and_then(Value::as_u64) != Some(1) {
+        return Err(error_value(
+            ToolError::new(
+                "IR_UNSUPPORTED_VERSION",
+                "contract_version deve ser exatamente 1.",
+                Some("Envie contract_version: 1."),
+            )
+            .pointer("/contract_version"),
+        ));
+    }
+    validate_schema(request_schema, &request).map_err(error_value)?;
+    let response = match name {
+        "project_validate" => project_validate(&request),
+        "physics_step" => physics_step(&request),
+        _ => Err(ToolError::new(
+            "INTERNAL_UNKNOWN_TOOL",
+            "Ferramenta desconhecida.",
+            None,
+        )),
+    }
+    .map_err(error_value)?;
+    validate_schema(response_schema, &response).map_err(|e| {
+        error_value(ToolError::new(
+            "INTERNAL_RESPONSE_INVALID",
+            format!("Resposta não satisfaz o schema: {}", e.message),
+            Some("Reporte como bug do servidor MCP."),
+        ))
+    })?;
+    Ok(response)
+}
+
+struct Loaded {
+    project: ProjectDocuments,
+    raw: BTreeMap<String, Vec<u8>>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn project_root(value: &str) -> Result<PathBuf, ToolError> {
+    let relative = Path::new(value);
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(ToolError::new(
+            "IR_INVALID_PROJECT_PATH",
+            "project_path deve ser relativo e não pode conter '..'.",
+            Some("Use um diretório relativo dentro do workspace."),
+        )
+        .pointer("/project_path"));
+    }
+    let cwd = std::env::current_dir().map_err(io_error)?;
+    let root = cwd.join(relative).canonicalize().map_err(|e| {
+        ToolError::new(
+            "IR_PROJECT_NOT_FOUND",
+            e.to_string(),
+            Some("Verifique project_path e project.toml."),
+        )
+    })?;
+    let canonical_cwd = cwd.canonicalize().map_err(io_error)?;
+    if !root.starts_with(canonical_cwd) {
+        return Err(ToolError::new(
+            "IR_INVALID_PROJECT_PATH",
+            "O projeto resolve para fora do workspace.",
+            Some("Use um diretório contido no workspace atual."),
+        ));
+    }
+    Ok(root)
+}
+
+fn scan(root: &Path, dir: &Path, raw: &mut BTreeMap<String, Vec<u8>>) -> Result<(), ToolError> {
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            scan(root, &path, raw)?;
+        } else if metadata.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(io_error)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "project.toml" || DocumentKind::from_path(&rel).is_some() {
+                raw.insert(rel, fs::read(path).map_err(io_error)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_project(path: &str) -> Result<Loaded, ToolError> {
+    let root = project_root(path)?;
+    let mut raw = BTreeMap::new();
+    scan(&root, &root, &mut raw)?;
+    let manifest_bytes = raw.get("project.toml").ok_or_else(|| {
+        ToolError::new(
+            "IR_PROJECT_MANIFEST_MISSING",
+            "project.toml ausente.",
+            Some("Inclua project.toml na raiz do projeto."),
+        )
+        .file("project.toml")
+    })?;
+    let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|e| {
+        ToolError::new(
+            "IR_PARSE_ERROR",
+            e.to_string(),
+            Some("Salve project.toml em UTF-8."),
+        )
+        .file("project.toml")
+    })?;
+    let manifest =
+        parse_document(DocumentKind::Project, "project.toml", manifest_text).map_err(|ds| {
+            ToolError::new(
+                "IR_PARSE_ERROR",
+                ds.iter()
+                    .map(|d| d.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                Some("Corrija a sintaxe do manifesto."),
+            )
+        })?;
+    let mut documents = BTreeMap::new();
+    for (file, bytes) in &raw {
+        if file == "project.toml" {
+            continue;
+        }
+        if let Some(kind) = DocumentKind::from_path(file) {
+            let content = std::str::from_utf8(bytes).map_err(|e| {
+                ToolError::new(
+                    "IR_PARSE_ERROR",
+                    e.to_string(),
+                    Some("Salve o documento em UTF-8."),
+                )
+                .file(file.clone())
+            })?;
+            let parsed = parse_document(kind, file, content).map_err(|ds| {
+                let mut error = ToolError::new(
+                    "IR_PARSE_ERROR",
+                    ds.iter()
+                        .map(|d| d.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    Some("Corrija a sintaxe do documento."),
+                );
+                error.file = Some(file.clone().into_boxed_str());
+                if let Some(first) = ds.first() {
+                    error.line = first.line;
+                    error.json_pointer = first.json_pointer.clone().map(String::into_boxed_str);
+                }
+                error
+            })?;
+            documents.insert(file.clone(), parsed);
+        }
+    }
+    let project = ProjectDocuments {
+        manifest_path: "project.toml".to_owned(),
+        manifest,
+        documents,
+    };
+    let diagnostics = validate_project(&project);
+    Ok(Loaded {
+        project,
+        raw,
+        diagnostics,
+    })
+}
+
+fn hash_project(raw: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut bytes = Vec::new();
+    for (path, content) in raw {
+        bytes.extend_from_slice(&(path.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(path.as_bytes());
+        bytes.extend_from_slice(&(content.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(content);
+    }
+    sha256_prefixed(&bytes)
+}
+
+fn project_validate(request: &Value) -> Result<Value, ToolError> {
+    let path = request
+        .get("project_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("IR_INVALID_PROJECT_PATH", "project_path ausente.", None))?;
+    let loaded = load_project(path)?;
+    let mut diagnostics = loaded.diagnostics.clone();
+    if request.get("strict").and_then(Value::as_bool) == Some(true) {
+        for d in &mut diagnostics {
+            if d.severity == engine_ir::Severity::Warning {
+                d.severity = engine_ir::Severity::Error;
+            }
+        }
+    }
+    let valid = !diagnostics
+        .iter()
+        .any(|d| d.severity == engine_ir::Severity::Error);
+    let scenes = loaded
+        .project
+        .manifest
+        .get("scenes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let entities = loaded
+        .project
+        .documents
+        .values()
+        .map(|doc| {
+            doc.get("entities")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        })
+        .sum::<usize>();
+    let diagnostics: Vec<Value> = diagnostics
+        .iter()
+        .map(|d: &Diagnostic| serde_json::to_value(d).unwrap_or(Value::Null))
+        .collect();
+    Ok(
+        json!({"valid":valid,"revision":0,"ir_hash":hash_project(&loaded.raw),"diagnostics":diagnostics,"stats":{"scenes":scenes,"entities":entities}}),
+    )
+}
+
+fn vec3(
+    value: Option<&Value>,
+    default: [f64; 3],
+    file: &str,
+    pointer: &str,
+) -> Result<Vec3, ToolError> {
+    let Some(a) = value.and_then(Value::as_array) else {
+        return Ok(Vec3::new(default[0], default[1], default[2]));
+    };
+    if a.len() != 3 {
+        return Err(ToolError::new(
+            "PHYSICS_INVALID_TRANSFORM",
+            "Vector3 exige três componentes.",
+            Some("Informe exatamente três componentes numéricas."),
+        )
+        .file(file)
+        .pointer(pointer));
+    }
+    let mut v = [0.0; 3];
+    for (index, component) in a.iter().enumerate() {
+        v[index] = component.as_f64().ok_or_else(|| {
+            ToolError::new(
+                "PHYSICS_INVALID_TRANSFORM",
+                "Componente de Vector3 inválida.",
+                Some("Informe um número finito para cada componente."),
+            )
+            .file(file)
+            .pointer(pointer)
+        })?;
+        if !v[index].is_finite() {
+            return Err(ToolError::new(
+                "PHYSICS_INVALID_TRANSFORM",
+                "Transform não finito.",
+                Some("Substitua NaN ou infinito por um número finito."),
+            )
+            .file(file)
+            .pointer(pointer));
+        }
+    }
+    Ok(Vec3::new(v[0], v[1], v[2]))
+}
+
+fn physics_step(request: &Value) -> Result<Value, ToolError> {
+    let path = request
+        .get("project_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("IR_INVALID_PROJECT_PATH", "project_path ausente.", None))?;
+    let scene_id = request
+        .get("scene_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("PHYSICS_SCENE_NOT_FOUND", "scene_id ausente.", None))?;
+    let seed = request.get("seed").and_then(Value::as_u64).ok_or_else(|| {
+        ToolError::new(
+            "PHYSICS_INVALID_SEED",
+            "seed deve ser inteiro não negativo.",
+            None,
+        )
+    })?;
+    let dt = request.get("dt").and_then(Value::as_f64).ok_or_else(|| {
+        ToolError::new(
+            "PHYSICS_INVALID_DT",
+            "dt deve ser numérico e positivo.",
+            None,
+        )
+    })?;
+    let ticks = request
+        .get("ticks")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            ToolError::new(
+                "PHYSICS_INVALID_TICKS",
+                "ticks deve ser inteiro positivo.",
+                None,
+            )
+        })?;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err(ToolError::new(
+            "PHYSICS_INVALID_DT",
+            "dt deve ser finito e positivo.",
+            Some("Use um dt fixo, por exemplo 1/60."),
+        ));
+    }
+    if ticks == 0 {
+        return Err(ToolError::new(
+            "PHYSICS_INVALID_TICKS",
+            "ticks deve ser maior que zero.",
+            None,
+        ));
+    }
+    if request
+        .get("inputs")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(ToolError::new(
+            "PHYSICS_UNSUPPORTED_INPUT",
+            "A fatia 1 não executa ações de gameplay.",
+            Some("Omita inputs ou envie array vazio."),
+        ));
+    }
+    let loaded = load_project(path)?;
+    if let Some(d) = loaded
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == engine_ir::Severity::Error)
+    {
+        let mut error = ToolError::new(&d.code, &d.message, d.suggestion.as_deref());
+        error.file = d.file.clone().map(String::into_boxed_str);
+        error.line = d.line;
+        error.json_pointer = d.json_pointer.clone().map(String::into_boxed_str);
+        return Err(error);
+    }
+    let scene_entry = loaded
+        .project
+        .manifest
+        .get("scenes")
+        .and_then(Value::as_array)
+        .and_then(|a| {
+            a.iter()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(scene_id))
+        })
+        .ok_or_else(|| {
+            ToolError::new(
+                "PHYSICS_SCENE_NOT_FOUND",
+                format!("Cena '{scene_id}' não declarada no manifesto."),
+                Some("Use um scene_id declarado em project.toml."),
+            )
+        })?;
+    let scene_path = scene_entry
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("IR_PROJECT_INVALID", "Cena sem path no manifesto.", None))?;
+    let scene = loaded.project.documents.get(scene_path).ok_or_else(|| {
+        ToolError::new(
+            "IR_SCENE_NOT_FOUND",
+            format!("Documento de cena ausente: {scene_path}."),
+            None,
+        )
+    })?;
+    let physics_documents: Vec<(&str, &Value)> = loaded
+        .project
+        .documents
+        .iter()
+        .filter(|(file, _)| DocumentKind::from_path(file) == Some(DocumentKind::Physics))
+        .map(|(file, document)| (file.as_str(), document))
+        .collect();
+    if physics_documents.len() > 1 {
+        return Err(ToolError::new(
+            "PHYSICS_AMBIGUOUS_WORLD",
+            "O projeto contém mais de um documento de física; não há seleção de mundo definida.",
+            Some("Mantenha um único documento .physics.json nesta fatia."),
+        ));
+    }
+    let mut gravity = Vec3::ZERO;
+    let mut substeps = 1_u32;
+    if let Some((physics_file, document)) = physics_documents.first() {
+        if let Some(world_config) = document.get("world") {
+            gravity = vec3(
+                world_config.get("gravity"),
+                [0.0, 0.0, 0.0],
+                physics_file,
+                "/world/gravity",
+            )?;
+        }
+        if let Some(value) = document.pointer("/tick/substeps").and_then(Value::as_u64) {
+            substeps = u32::try_from(value).map_err(|_| {
+                ToolError::new("PHYSICS_INVALID_SUBSTEPS", "substeps excede u32.", None)
+            })?;
+        }
+    }
+    let mut world = World::new(gravity, dt, substeps, seed)
+        .map_err(|e| ToolError::new("PHYSICS_INVALID_WORLD", e.to_string(), None))?;
+    let mut rotations: BTreeMap<String, Value> = BTreeMap::new();
+    let entities = scene
+        .get("entities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::new("IR_SCENE_INVALID", "Cena sem entities.", None))?;
+    for (entity_index, entity) in entities.iter().enumerate() {
+        let Some(id) = entity.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let components = entity
+            .get("components")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for component in components {
+            if component.get("type").and_then(Value::as_str) != Some("rigid_body") {
+                continue;
+            }
+            let body_type = component
+                .get("body_type")
+                .and_then(Value::as_str)
+                .unwrap_or("dynamic");
+            if body_type == "kinematic" {
+                return Err(ToolError::new(
+                    "PHYSICS_UNSUPPORTED_BODY_TYPE",
+                    format!(
+                        "Corpo '{id}' é kinematic e não pode ser representado pelo World atual."
+                    ),
+                    Some("Use dynamic ou static nesta fatia."),
+                ));
+            }
+            let mass = component
+                .get("mass_kg")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let inv_mass = if body_type == "static" {
+                0.0
+            } else {
+                if !mass.is_finite() || mass <= 0.0 {
+                    return Err(ToolError::new(
+                        "PHYSICS_INVALID_MASS",
+                        format!("Corpo '{id}' requer mass_kg positivo."),
+                        None,
+                    ));
+                }
+                1.0 / mass
+            };
+            let transform = entity.get("transform");
+            let position = vec3(
+                transform.and_then(|v| v.get("position")),
+                [0.0, 0.0, 0.0],
+                scene_path,
+                &format!("/entities/{entity_index}/transform/position"),
+            )?;
+            let rotation = transform
+                .and_then(|v| v.get("rotation"))
+                .cloned()
+                .unwrap_or(json!([0.0, 0.0, 0.0, 1.0]));
+            let rotation_valid = rotation.as_array().is_some_and(|a| {
+                a.len() == 4 && a.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
+            });
+            if !rotation_valid {
+                return Err(ToolError::new(
+                    "PHYSICS_INVALID_TRANSFORM",
+                    format!("Quaternion inválido na entidade '{id}'."),
+                    Some("Informe um quaternion unitário com quatro componentes finitas."),
+                )
+                .file(scene_path)
+                .pointer(format!("/entities/{entity_index}/transform/rotation")));
+            }
+            let body = Body::from_inv_mass(
+                BodyId::new(id)
+                    .map_err(|e| ToolError::new("PHYSICS_INVALID_BODY_ID", e.to_string(), None))?,
+                position,
+                Vec3::ZERO,
+                inv_mass,
+            )
+            .map_err(|e| ToolError::new("PHYSICS_INVALID_BODY", e.to_string(), None))?;
+            world
+                .insert_body(body)
+                .map_err(|e| ToolError::new("PHYSICS_INVALID_BODY", e.to_string(), None))?;
+            rotations.insert(id.to_owned(), rotation);
+        }
+    }
+    if world.body_count() == 0 {
+        return Err(ToolError::new(
+            "PHYSICS_NO_BODIES",
+            format!("Cena '{scene_id}' não contém rigid_body."),
+            Some("Adicione ao menos uma entidade com componente rigid_body."),
+        ));
+    }
+    let report = world
+        .step(ticks)
+        .map_err(|e| ToolError::new("PHYSICS_STEP_FAILED", e.to_string(), None))?;
+    let entities: Vec<Value> = world
+        .bodies()
+        .iter()
+        .map(|(id, body)| {
+            json!({
+                "entity_id":id.as_str(),"position":body.position().to_array(),
+                "rotation":rotations.get(id.as_str()).cloned().unwrap_or(json!([0.0,0.0,0.0,1.0]))
+            })
+        })
+        .collect();
+    let mut hash_input = world.canonical_bytes();
+    hash_input.extend_from_slice(hash_project(&loaded.raw).as_bytes());
+    hash_input.extend_from_slice(scene_id.as_bytes());
+    for (id, rotation) in &rotations {
+        hash_input.extend_from_slice(id.as_bytes());
+        hash_input.extend_from_slice(rotation.to_string().as_bytes());
+    }
+    let state_hash = sha256_prefixed(&hash_input);
+    let diagnostics:Vec<Value>=report.diagnostics.iter().map(|d|json!({
+        "code":d.code,"severity":"error","file":null,"line":null,"json_pointer":null,
+        "message":d.message,"suggestion":"Reduza dt ou corrija o estado inicial do corpo.","retryable":false
+    })).collect();
+    let mut response = json!({"state_hash":state_hash,"ticks_simulated":report.ticks_simulated,"nan_detected":report.nan_detected,"diagnostics":diagnostics});
+    if !report.nan_detected {
+        response["entities"] = json!(entities);
+    }
+    Ok(response)
+}
+
+/// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio, rede ou persistência.
+pub fn serve_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> std::io::Result<()> {
+    loop {
+        let mut buf = Vec::new();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(text) => text,
+            Err(_) => {
+                let value = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid UTF-8"}});
+                serde_json::to_writer(&mut writer, &value)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(line) {
+            Ok(message) => rpc(message),
+            Err(error) => Some(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {error}")}}),
+            ),
+        };
+        if let Some(value) = response {
+            serde_json::to_writer(&mut writer, &value)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn rpc(message: Value) -> Option<Value> {
+    let id = message.get("id").cloned();
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || message.get("method").and_then(Value::as_str).is_none()
+    {
+        return Some(
+            json!({"jsonrpc":"2.0","id":id.unwrap_or(Value::Null),"error":{"code":-32600,"message":"Invalid Request"}}),
+        );
+    }
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+    let result: Result<Value, (i64, String)> = match method {
+        "initialize" => Ok(
+            json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"ai-native-game-engine","version":env!("CARGO_PKG_VERSION")}}),
+        ),
+        "notifications/initialized" => return None,
+        "tools/list" => Ok(list_tools()),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return id.map(|id| {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid Params: name must be a string"}})
+                });
+            };
+            if params.get("arguments").is_some_and(|a| !a.is_object()) {
+                return id.map(|id| {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid Params: arguments must be an object"}})
+                });
+            }
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match dispatch_tool(name, args) {
+                Ok(value) => Ok(
+                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false}),
+                ),
+                Err(error) => Ok(
+                    json!({"content":[{"type":"text","text":error.to_string()}],"structuredContent":error,"isError":true}),
+                ),
+            }
+        }
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    };
+    id.map(|id| match result {
+        Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+        Err((code, message)) => {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn registry_initialization_failure_is_structured() {
+        let failed: Result<jsonschema::Registry<'static>, String> =
+            Err("invalid embedded registry".to_owned());
+        let error = registry_result(&failed).err();
+        assert_eq!(
+            error.as_ref().map(|value| value.code.as_ref()),
+            Some("INTERNAL_SCHEMA_INVALID")
+        );
+    }
+
+    #[test]
+    fn schema_registry_is_initialized_once() {
+        assert!(matches!(
+            (registry(), registry()),
+            (Ok(first), Ok(second)) if std::ptr::eq(first, second)
+        ));
+    }
+
+    #[test]
+    fn valid_request_fixtures_match_frozen_schemas() {
+        let project: Value = serde_json::from_str(include_str!(
+            "../../../schemas/mcp/v1/fixtures/valid/project-validate.request.json"
+        ))
+        .unwrap_or(Value::Null);
+        let physics: Value = serde_json::from_str(include_str!(
+            "../../../schemas/mcp/v1/fixtures/valid/physics-step.request.json"
+        ))
+        .unwrap_or(Value::Null);
+        assert!(validate_schema(PROJECT_REQUEST, &project).is_ok());
+        assert!(validate_schema(PHYSICS_REQUEST, &physics).is_ok());
+    }
+
+    #[test]
+    fn invalid_physics_fixtures_fail_schema() {
+        let zero: Value = serde_json::from_str(include_str!(
+            "../../../schemas/mcp/v1/fixtures/invalid/physics-step.request--dt-zero.json"
+        ))
+        .unwrap_or(Value::Null);
+        let no_seed: Value = serde_json::from_str(include_str!(
+            "../../../schemas/mcp/v1/fixtures/invalid/physics-step.request--sem-seed.json"
+        ))
+        .unwrap_or(Value::Null);
+        assert!(validate_schema(PHYSICS_REQUEST, &zero).is_err());
+        assert!(validate_schema(PHYSICS_REQUEST, &no_seed).is_err());
+    }
+
+    #[test]
+    fn version_and_request_errors_are_structured() {
+        let result = dispatch_tool(
+            "physics_step",
+            json!({"contract_version":2,"project_path":"demo","scene_id":"main_hall","seed":1,"dt":0.01,"ticks":1}),
+        );
+        assert_eq!(
+            result.err().and_then(|v| v.get("code").cloned()),
+            Some(json!("IR_UNSUPPORTED_VERSION"))
+        );
+        let missing = dispatch_tool(
+            "physics_step",
+            json!({"contract_version":1,"project_path":"demo","scene_id":"main_hall","dt":0.01,"ticks":1}),
+        );
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn only_implemented_tools_are_discovered() {
+        let tools = list_tools()["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["project_validate", "physics_step"]);
+        for name in [
+            "scene_patch",
+            "shader_check",
+            "render_capture",
+            "regression_diff",
+            "export_build",
+        ] {
+            let error = dispatch_tool(name, json!({})).err().unwrap_or(Value::Null);
+            assert!(error["code"]
+                .as_str()
+                .is_some_and(|c| c.ends_with("_NOT_IMPLEMENTED")));
+            assert_eq!(error["retryable"], false);
+        }
+    }
+
+    struct TestProjectCleanup(std::path::PathBuf);
+
+    impl Drop for TestProjectCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn physics_step_retry_is_idempotent_and_does_not_persist() {
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = format!(".mcp-idempotency-test-{}-{nonce}", std::process::id());
+        let root = std::path::Path::new(&dir);
+        assert!(fs::create_dir(root).is_ok());
+        let _cleanup = TestProjectCleanup(root.to_path_buf());
+        let scene_dir = root.join("scenes");
+        assert!(fs::create_dir(&scene_dir).is_ok());
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        let physics = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60}}"#;
+        assert!(fs::write(root.join("project.toml"), manifest).is_ok());
+        assert!(fs::write(scene_dir.join("main.scene.json"), scene).is_ok());
+        assert!(fs::write(root.join("world.physics.json"), physics).is_ok());
+        let request = json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":42,"dt":0.0166667,"ticks":60});
+        let validation = dispatch_tool(
+            "project_validate",
+            json!({"contract_version":1,"project_path":dir,"strict":true}),
+        );
+        assert_eq!(
+            validation
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("valid")),
+            Some(&Value::Bool(true))
+        );
+        let first = dispatch_tool("physics_step", request.clone());
+        let second = dispatch_tool("physics_step", request);
+        assert_eq!(
+            first
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("state_hash")),
+            second
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("state_hash"))
+        );
+        assert_eq!(first, second);
+        assert_eq!(
+            fs::read_to_string(scene_dir.join("main.scene.json"))
+                .ok()
+                .as_deref(),
+            Some(scene)
+        );
+    }
+
+    fn test_project() -> (String, std::path::PathBuf, TestProjectCleanup) {
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = format!(".mcp-test-project-{}-{nonce}", std::process::id());
+        let root = std::path::PathBuf::from(&dir);
+        assert!(fs::create_dir(&root).is_ok());
+        let cleanup = TestProjectCleanup(root.clone());
+        let scene_dir = root.join("scenes");
+        assert!(fs::create_dir(&scene_dir).is_ok());
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        let physics = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60}}"#;
+        assert!(fs::write(root.join("project.toml"), manifest).is_ok());
+        assert!(fs::write(scene_dir.join("main.scene.json"), scene).is_ok());
+        assert!(fs::write(root.join("world.physics.json"), physics).is_ok());
+        (dir, root, cleanup)
+    }
+
+    #[test]
+    fn invalid_projects_scenes_and_inputs_fail_with_structured_errors() {
+        let (dir, root, _cleanup) = test_project();
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall",
+            "seed": 42,
+            "dt": 0.0166667,
+            "ticks": 4
+        });
+
+        let unsupported_input = dispatch_tool(
+            "physics_step",
+            json!({
+                "contract_version": 1,
+                "project_path": dir,
+                "scene_id": "main_hall",
+                "seed": 42,
+                "dt": 0.0166667,
+                "ticks": 4,
+                "inputs": [{"tick": 0, "action": "jump"}]
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(unsupported_input["code"], "PHYSICS_UNSUPPORTED_INPUT");
+
+        let missing_scene = dispatch_tool(
+            "physics_step",
+            json!({
+                "contract_version": 1,
+                "project_path": dir,
+                "scene_id": "missing_scene",
+                "seed": 42,
+                "dt": 0.0166667,
+                "ticks": 4
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(missing_scene["code"], "PHYSICS_SCENE_NOT_FOUND");
+
+        let empty_scene =
+            r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), empty_scene).is_ok());
+        let no_bodies = dispatch_tool("physics_step", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(no_bodies["code"], "PHYSICS_NO_BODIES");
+        assert!(validate_schema(MCP_ERROR, &no_bodies).is_ok());
+
+        assert!(fs::write(root.join("project.toml"), "schema_version = 1\n").is_ok());
+        let validation = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .unwrap_or(Value::Null);
+        assert_eq!(validation["valid"], false);
+        assert!(!validation["diagnostics"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty());
+
+        let invalid_project = dispatch_tool("physics_step", request)
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(invalid_project["code"], "IR_SCHEMA_VIOLATION");
+        assert!(validate_schema(MCP_ERROR, &invalid_project).is_ok());
+    }
+
+    #[test]
+    fn unsafe_and_missing_project_paths_are_rejected() {
+        for path in ["/etc", "../outside-project"] {
+            let error = dispatch_tool(
+                "project_validate",
+                json!({"contract_version": 1, "project_path": path, "strict": false}),
+            )
+            .err()
+            .unwrap_or(Value::Null);
+            assert_eq!(error["code"], "IR_INVALID_PROJECT_PATH");
+            assert!(validate_schema(MCP_ERROR, &error).is_ok());
+        }
+
+        let missing = dispatch_tool(
+            "project_validate",
+            json!({
+                "contract_version": 1,
+                "project_path": ".mcp-no-such-project",
+                "strict": false
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(missing["code"], "IR_PROJECT_NOT_FOUND");
+        assert!(validate_schema(MCP_ERROR, &missing).is_ok());
+    }
+
+    #[test]
+    fn rpc_reports_parse_invalid_request_and_unknown_method() {
+        let input = concat!(
+            "not-json\n",
+            "{}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"not/a/method\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        );
+        let mut output = Vec::new();
+        assert!(serve_stdio(Cursor::new(input), &mut output).is_ok());
+        let text = String::from_utf8(output).unwrap_or_default();
+        let values: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0]["error"]["code"], -32700);
+        assert_eq!(values[1]["error"]["code"], -32600);
+        assert_eq!(values[2]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn project_hash_is_stable_and_content_sensitive() {
+        let mut first = BTreeMap::new();
+        first.insert("project.toml".to_owned(), b"version=1".to_vec());
+        first.insert("scenes/main.scene.json".to_owned(), b"{}".to_vec());
+        let second = first.clone();
+        assert_eq!(hash_project(&first), hash_project(&second));
+        first.insert(
+            "scenes/main.scene.json".to_owned(),
+            b"{\"changed\":true}".to_vec(),
+        );
+        assert_ne!(hash_project(&first), hash_project(&second));
+    }
+
+    #[test]
+    fn physics_world_selection_and_body_types_fail_closed() {
+        let (dir, root, _cleanup) = test_project();
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall",
+            "seed": 42,
+            "dt": 0.0166667,
+            "ticks": 4
+        });
+        let kinematic_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0]},"components":[{"type":"rigid_body","body_type":"kinematic","shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), kinematic_scene).is_ok());
+        let kinematic = dispatch_tool("physics_step", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(kinematic["code"], "PHYSICS_UNSUPPORTED_BODY_TYPE");
+
+        let dynamic_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), dynamic_scene).is_ok());
+        let second_physics = r#"{"schema_version":1,"world":{"id":"other","gravity":[0.0,0.0,0.0]},"tick":{"rate_hz":60}}"#;
+        assert!(fs::write(root.join("other.physics.json"), second_physics).is_ok());
+        let ambiguous = dispatch_tool("physics_step", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(ambiguous["code"], "PHYSICS_AMBIGUOUS_WORLD");
+
+        assert!(fs::remove_file(root.join("other.physics.json")).is_ok());
+        assert!(fs::remove_file(root.join("world.physics.json")).is_ok());
+        let no_physics_document = dispatch_tool("physics_step", request);
+        assert!(no_physics_document.is_ok());
+    }
+
+    #[test]
+    fn project_loading_parse_failures_are_structured() {
+        let (dir, root, _cleanup) = test_project();
+        assert!(fs::remove_file(root.join("project.toml")).is_ok());
+        let missing = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(missing["code"], "IR_PROJECT_MANIFEST_MISSING");
+
+        assert!(fs::write(root.join("project.toml"), "[broken\n").is_ok());
+        let invalid_toml = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(invalid_toml["code"], "IR_PARSE_ERROR");
+
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        assert!(fs::write(root.join("project.toml"), manifest).is_ok());
+        assert!(fs::write(root.join("scenes/main.scene.json"), "{").is_ok());
+        let invalid_json = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(invalid_json["code"], "IR_PARSE_ERROR");
+        assert!(validate_schema(MCP_ERROR, &invalid_json).is_ok());
+    }
+
+    #[test]
+    fn vector3_defaults_and_errors_include_context() {
+        assert!(vec3(None, [1.0, 2.0, 3.0], "scene.json", "/position").is_ok());
+        let wrong_length = vec3(
+            Some(&json!([1.0, 2.0])),
+            [0.0, 0.0, 0.0],
+            "scenes/main.scene.json",
+            "/entities/0/transform/position",
+        )
+        .err();
+        assert_eq!(
+            wrong_length.as_ref().map(|error| error.code.as_ref()),
+            Some("PHYSICS_INVALID_TRANSFORM")
+        );
+        assert_eq!(
+            wrong_length
+                .as_ref()
+                .and_then(|error| error.file.as_deref()),
+            Some("scenes/main.scene.json")
+        );
+        assert_eq!(
+            wrong_length
+                .as_ref()
+                .and_then(|error| error.json_pointer.as_deref()),
+            Some("/entities/0/transform/position")
+        );
+        let wrong_type = vec3(
+            Some(&json!([1.0, "bad", 3.0])),
+            [0.0, 0.0, 0.0],
+            "world.physics.json",
+            "/world/gravity",
+        );
+        assert!(wrong_type.is_err());
+    }
+
+    #[test]
+    fn stdio_supports_initialize_tools_and_graceful_eof() {
+        let input=concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n","{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n","{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{}}}\n");
+        let mut output = Vec::new();
+        assert!(serve_stdio(Cursor::new(input), &mut output).is_ok());
+        let text = String::from_utf8(output).unwrap_or_default();
+        let values: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0]["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(
+            values[1]["result"]["tools"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(values[2]["result"]["isError"], true);
+    }
+    #[test]
+    fn unimplemented_tools_use_their_namespace() {
+        for (name, code) in [
+            ("scene_patch", "SCENE_NOT_IMPLEMENTED"),
+            ("shader_check", "SHADER_NOT_IMPLEMENTED"),
+            ("render_capture", "RENDER_NOT_IMPLEMENTED"),
+            ("regression_diff", "REGRESSION_NOT_IMPLEMENTED"),
+            ("export_build", "EXPORT_NOT_IMPLEMENTED"),
+        ] {
+            let err = dispatch_tool(name, json!({"contract_version": 1}))
+                .err()
+                .unwrap_or(Value::Null);
+            assert_eq!(err["code"], code, "{name}");
+            assert_eq!(err["retryable"], false, "{name}");
+        }
+    }
+
+    #[test]
+    fn stdio_survives_non_utf8_and_invalid_params() {
+        let mut input = vec![0xff, 0xfe, b'\n'];
+        input.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}\n",
+        );
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n");
+        let mut output = Vec::new();
+        assert!(serve_stdio(Cursor::new(input), &mut output).is_ok());
+        let text = String::from_utf8(output).unwrap_or_default();
+        let lines: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["error"]["code"], -32602);
+        assert!(lines[2]["result"]["tools"].is_array());
+    }
+}
