@@ -232,10 +232,10 @@ fn physics_step(request: &Value) -> Result<Value,ToolError> {
         .ok_or_else(||ToolError::new("PHYSICS_SCENE_NOT_FOUND",format!("Cena '{scene_id}' não declarada no manifesto."),Some("Use um scene_id declarado em project.toml.")))?;
     let scene_path=scene_entry.get("path").and_then(Value::as_str).ok_or_else(||ToolError::new("IR_PROJECT_INVALID","Cena sem path no manifesto.",None))?;
     let scene=loaded.project.documents.get(scene_path).ok_or_else(||ToolError::new("IR_SCENE_NOT_FOUND",format!("Documento de cena ausente: {scene_path}."),None))?;
-    let mut gravity=Vec3::new(0.0,-9.81,0.0);
+    let mut gravity=Vec3::ZERO;
     for (file,doc) in &loaded.project.documents {
         if DocumentKind::from_path(file)==Some(DocumentKind::Physics) {
-            if let Some(world)=doc.get("world") { gravity=vec3(world.get("gravity"),[0.0,-9.81,0.0])?; break; }
+            if let Some(world)=doc.get("world") { gravity=vec3(world.get("gravity"),[0.0,0.0,0.0])?; break; }
         }
     }
     let mut world=World::new(gravity,dt,1,seed).map_err(|e|ToolError::new("PHYSICS_INVALID_WORLD",e.to_string(),None))?;
@@ -274,7 +274,9 @@ fn physics_step(request: &Value) -> Result<Value,ToolError> {
         "code":d.code,"severity":"error","file":null,"line":null,"json_pointer":null,
         "message":d.message,"suggestion":"Reduza dt ou corrija o estado inicial do corpo.","retryable":false
     })).collect();
-    Ok(json!({"state_hash":report.state_hash,"ticks_simulated":report.ticks_simulated,"nan_detected":report.nan_detected,"entities":entities,"diagnostics":diagnostics}))
+    let mut response=json!({"state_hash":state_hash,"ticks_simulated":report.ticks_simulated,"nan_detected":report.nan_detected,"diagnostics":diagnostics});
+    if !report.nan_detected { response["entities"]=json!(entities); }
+    Ok(response)
 }
 
 /// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio, rede ou persistência.
