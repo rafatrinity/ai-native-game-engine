@@ -421,7 +421,12 @@ fn project_validate(request: &Value) -> Result<Value, ToolError> {
     )
 }
 
-fn vec3(value: Option<&Value>, default: [f64; 3]) -> Result<Vec3, ToolError> {
+fn vec3(
+    value: Option<&Value>,
+    default: [f64; 3],
+    file: &str,
+    pointer: &str,
+) -> Result<Vec3, ToolError> {
     let Some(a) = value.and_then(Value::as_array) else {
         return Ok(Vec3::new(default[0], default[1], default[2]));
     };
@@ -429,8 +434,10 @@ fn vec3(value: Option<&Value>, default: [f64; 3]) -> Result<Vec3, ToolError> {
         return Err(ToolError::new(
             "PHYSICS_INVALID_TRANSFORM",
             "Vector3 exige três componentes.",
-            None,
-        ));
+            Some("Informe exatamente três componentes numéricas."),
+        )
+        .file(file)
+        .pointer(pointer));
     }
     let mut v = [0.0; 3];
     for (index, component) in a.iter().enumerate() {
@@ -438,15 +445,19 @@ fn vec3(value: Option<&Value>, default: [f64; 3]) -> Result<Vec3, ToolError> {
             ToolError::new(
                 "PHYSICS_INVALID_TRANSFORM",
                 "Componente de Vector3 inválida.",
-                None,
+                Some("Informe um número finito para cada componente."),
             )
+            .file(file)
+            .pointer(pointer)
         })?;
         if !v[index].is_finite() {
             return Err(ToolError::new(
                 "PHYSICS_INVALID_TRANSFORM",
                 "Transform não finito.",
-                None,
-            ));
+                Some("Substitua NaN ou infinito por um número finito."),
+            )
+            .file(file)
+            .pointer(pointer));
         }
     }
     Ok(Vec3::new(v[0], v[1], v[2]))
@@ -549,12 +560,12 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
             None,
         )
     })?;
-    let physics_documents: Vec<&Value> = loaded
+    let physics_documents: Vec<(&str, &Value)> = loaded
         .project
         .documents
         .iter()
         .filter(|(file, _)| DocumentKind::from_path(file) == Some(DocumentKind::Physics))
-        .map(|(_, document)| document)
+        .map(|(file, document)| (file.as_str(), document))
         .collect();
     if physics_documents.len() > 1 {
         return Err(ToolError::new(
@@ -565,9 +576,14 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
     }
     let mut gravity = Vec3::ZERO;
     let mut substeps = 1_u32;
-    if let Some(document) = physics_documents.first() {
+    if let Some((physics_file, document)) = physics_documents.first() {
         if let Some(world_config) = document.get("world") {
-            gravity = vec3(world_config.get("gravity"), [0.0, 0.0, 0.0])?;
+            gravity = vec3(
+                world_config.get("gravity"),
+                [0.0, 0.0, 0.0],
+                physics_file,
+                "/world/gravity",
+            )?;
         }
         if let Some(value) = document.pointer("/tick/substeps").and_then(Value::as_u64) {
             substeps = u32::try_from(value).map_err(|_| {
@@ -582,7 +598,7 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
         .get("entities")
         .and_then(Value::as_array)
         .ok_or_else(|| ToolError::new("IR_SCENE_INVALID", "Cena sem entities.", None))?;
-    for entity in entities {
+    for (entity_index, entity) in entities.iter().enumerate() {
         let Some(id) = entity.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -624,7 +640,12 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
                 1.0 / mass
             };
             let transform = entity.get("transform");
-            let position = vec3(transform.and_then(|v| v.get("position")), [0.0, 0.0, 0.0])?;
+            let position = vec3(
+                transform.and_then(|v| v.get("position")),
+                [0.0, 0.0, 0.0],
+                scene_path,
+                &format!("/entities/{entity_index}/transform/position"),
+            )?;
             let rotation = transform
                 .and_then(|v| v.get("rotation"))
                 .cloned()
@@ -636,8 +657,10 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
                 return Err(ToolError::new(
                     "PHYSICS_INVALID_TRANSFORM",
                     format!("Quaternion inválido na entidade '{id}'."),
-                    None,
-                ));
+                    Some("Informe um quaternion unitário com quatro componentes finitas."),
+                )
+                .file(scene_path)
+                .pointer(format!("/entities/{entity_index}/transform/rotation")));
             }
             let body = Body::from_inv_mass(
                 BodyId::new(id)
@@ -829,12 +852,25 @@ mod tests {
         }
     }
 
+    struct TestProjectCleanup(std::path::PathBuf);
+
+    impl Drop for TestProjectCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn physics_step_retry_is_idempotent_and_does_not_persist() {
-        let dir = format!(".mcp-idempotency-test-{}", std::process::id());
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = format!(".mcp-idempotency-test-{}-{nonce}", std::process::id());
         let root = std::path::Path::new(&dir);
+        assert!(fs::create_dir(root).is_ok());
+        let _cleanup = TestProjectCleanup(root.to_path_buf());
         let scene_dir = root.join("scenes");
-        assert!(fs::create_dir_all(&scene_dir).is_ok());
+        assert!(fs::create_dir(&scene_dir).is_ok());
         let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
         let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
         let physics = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60}}"#;
@@ -842,8 +878,14 @@ mod tests {
         assert!(fs::write(scene_dir.join("main.scene.json"), scene).is_ok());
         assert!(fs::write(root.join("world.physics.json"), physics).is_ok());
         let request = json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":42,"dt":0.0166667,"ticks":60});
+        let validation = dispatch_tool(
+            "project_validate",
+            json!({"contract_version":1,"project_path":dir,"strict":true}),
+        );
+        assert_eq!(validation.as_ref().ok().and_then(|value| value.get("valid")), Some(&Value::Bool(true)));
         let first = dispatch_tool("physics_step", request.clone());
         let second = dispatch_tool("physics_step", request);
+        assert_eq!(first.as_ref().ok().and_then(|value| value.get("state_hash")), second.as_ref().ok().and_then(|value| value.get("state_hash")));
         assert_eq!(first, second);
         assert_eq!(
             fs::read_to_string(scene_dir.join("main.scene.json"))
@@ -851,7 +893,6 @@ mod tests {
                 .as_deref(),
             Some(scene)
         );
-        assert!(fs::remove_dir_all(root).is_ok());
     }
 
     #[test]
