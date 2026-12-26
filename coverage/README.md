@@ -15,7 +15,7 @@ de linhas, não de branches ou funções.
 Com a toolchain definida em `rust-toolchain.toml`:
 
 ```sh
-rustup component add llvm-tools-preview --toolchain 1.101.0
+rustup toolchain install 1.101.0 --profile minimal --component llvm-tools-preview
 cargo install cargo-llvm-cov --version 0.9.4 --locked
 cargo llvm-cov --workspace --locked --json --summary-only --output-path coverage-report.json
 python3 .github/scripts/coverage_ratchet.py --report coverage-report.json
