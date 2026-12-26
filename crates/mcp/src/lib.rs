@@ -172,6 +172,20 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let (request_schema, response_schema) = match name {
         "project_validate" => (PROJECT_REQUEST, PROJECT_RESPONSE),
         "physics_step" => (PHYSICS_REQUEST, PHYSICS_RESPONSE),
+        "scene_patch" | "shader_check" | "render_capture" | "regression_diff" | "export_build" => {
+            let code = match name {
+                "scene_patch" => "SCENE_NOT_IMPLEMENTED",
+                "shader_check" => "SHADER_NOT_IMPLEMENTED",
+                "render_capture" => "RENDER_NOT_IMPLEMENTED",
+                "regression_diff" => "REGRESSION_NOT_IMPLEMENTED",
+                _ => "EXPORT_NOT_IMPLEMENTED",
+            };
+            return Err(error_value(ToolError::new(
+                code,
+                format!("Ferramenta {name} ainda nao implementada nesta fatia."),
+                Some("Use tools/list para as ferramentas disponiveis."),
+            )));
+        }
         _ => {
             return Err(error_value(ToolError::new(
                 "INTERNAL_UNKNOWN_TOOL",
@@ -703,13 +717,26 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
 }
 
 /// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio, rede ou persistência.
-pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
-    for line in reader.lines() {
-        let line = line?;
+pub fn serve_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> std::io::Result<()> {
+    loop {
+        let mut buf = Vec::new();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(text) => text,
+            Err(_) => {
+                let value = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid UTF-8"}});
+                serde_json::to_writer(&mut writer, &value)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(&line) {
+        let response = match serde_json::from_str::<Value>(line) {
             Ok(message) => rpc(message),
             Err(error) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {error}")}}),
@@ -742,7 +769,16 @@ fn rpc(message: Value) -> Option<Value> {
         "notifications/initialized" => return None,
         "tools/list" => Ok(list_tools()),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return id.map(|id| {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid Params: name must be a string"}})
+                });
+            };
+            if params.get("arguments").is_some_and(|a| !a.is_object()) {
+                return id.map(|id| {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid Params: arguments must be an object"}})
+                });
+            }
             let args = params
                 .get("arguments")
                 .cloned()
@@ -854,7 +890,9 @@ mod tests {
             "export_build",
         ] {
             let error = dispatch_tool(name, json!({})).err().unwrap_or(Value::Null);
-            assert_eq!(error["code"], "INTERNAL_UNKNOWN_TOOL");
+            assert!(error["code"]
+                .as_str()
+                .is_some_and(|c| c.ends_with("_NOT_IMPLEMENTED")));
             assert_eq!(error["retryable"], false);
         }
     }
@@ -1184,5 +1222,41 @@ mod tests {
             Some(2)
         );
         assert_eq!(values[2]["result"]["isError"], true);
+    }
+    #[test]
+    fn unimplemented_tools_use_their_namespace() {
+        for (name, code) in [
+            ("scene_patch", "SCENE_NOT_IMPLEMENTED"),
+            ("shader_check", "SHADER_NOT_IMPLEMENTED"),
+            ("render_capture", "RENDER_NOT_IMPLEMENTED"),
+            ("regression_diff", "REGRESSION_NOT_IMPLEMENTED"),
+            ("export_build", "EXPORT_NOT_IMPLEMENTED"),
+        ] {
+            let err = dispatch_tool(name, json!({"contract_version": 1}))
+                .err()
+                .unwrap_or(Value::Null);
+            assert_eq!(err["code"], code, "{name}");
+            assert_eq!(err["retryable"], false, "{name}");
+        }
+    }
+
+    #[test]
+    fn stdio_survives_non_utf8_and_invalid_params() {
+        let mut input = vec![0xff, 0xfe, b'\n'];
+        input.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}\n",
+        );
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n");
+        let mut output = Vec::new();
+        assert!(serve_stdio(Cursor::new(input), &mut output).is_ok());
+        let text = String::from_utf8(output).unwrap_or_default();
+        let lines: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["error"]["code"], -32602);
+        assert!(lines[2]["result"]["tools"].is_array());
     }
 }
