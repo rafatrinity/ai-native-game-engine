@@ -7,27 +7,39 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-const CRATES: [&str; 8] = [
-    "ir", "core", "physics", "scene", "render", "runtime", "mcp", "export",
+const CRATES: [&str; 9] = [
+    "ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script",
 ];
 
-const FORBIDDEN_EDGES: [(&str, &[&str]); 8] = [
+const FORBIDDEN_EDGES: [(&str, &[&str]); 9] = [
     (
         "ir",
         &[
-            "core", "physics", "scene", "render", "runtime", "mcp", "export",
+            "core", "physics", "scene", "render", "runtime", "mcp", "export", "script",
         ],
     ),
     (
         "core",
-        &["physics", "scene", "render", "runtime", "mcp", "export"],
+        &[
+            "physics", "scene", "render", "runtime", "mcp", "export", "script",
+        ],
     ),
-    ("physics", &["scene", "render", "runtime", "mcp", "export"]),
-    ("scene", &["physics", "render", "runtime", "mcp", "export"]),
-    ("render", &["physics", "runtime", "mcp", "export"]),
+    (
+        "physics",
+        &["scene", "render", "runtime", "mcp", "export", "script"],
+    ),
+    (
+        "scene",
+        &["physics", "render", "runtime", "mcp", "export", "script"],
+    ),
+    ("render", &["physics", "runtime", "mcp", "export", "script"]),
     ("runtime", &["mcp", "export"]),
     ("mcp", &["export"]),
     ("export", &["mcp"]),
+    (
+        "script",
+        &["physics", "scene", "render", "runtime", "mcp", "export"],
+    ),
 ];
 
 const CORE_CRATES: [&str; 4] = ["ir", "core", "physics", "scene"];
@@ -340,7 +352,7 @@ fn find_cycle(graph: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>>
 }
 
 #[test]
-fn workspace_lists_exactly_the_eight_expected_crates() -> Result<(), String> {
+fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
     let root = workspace_root();
     for name in CRATES {
         assert!(
@@ -367,7 +379,7 @@ fn workspace_lists_exactly_the_eight_expected_crates() -> Result<(), String> {
     expected.sort();
     assert_eq!(
         members, expected,
-        "`[workspace] members` deve listar exatamente os 8 crates esperados"
+        "`[workspace] members` deve listar exatamente os 9 crates esperados"
     );
     Ok(())
 }
@@ -405,6 +417,21 @@ fn core_crates_stay_isolated_from_network_and_cloud() -> Result<(), String> {
         violations.is_empty(),
         "crates do núcleo com dependência proibida: {violations:?}"
     );
+    Ok(())
+}
+
+/// ADR 0009: o runtime WASM (e seu timer de parede) fica só em `engine-script`.
+#[test]
+fn wasmtime_is_restricted_to_the_script_crate() -> Result<(), String> {
+    let mut users = BTreeSet::new();
+    for name in CRATES {
+        for dep in dependencies(&crate_manifest(name)?)? {
+            if dep.package().starts_with("wasmtime") {
+                users.insert(name);
+            }
+        }
+    }
+    assert_eq!(users, BTreeSet::from(["script"]));
     Ok(())
 }
 

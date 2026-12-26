@@ -1,8 +1,9 @@
 {
-  "total": 79.95,
+  "total": 79.65,
   "crates": {
     "ir": 74.51,
     "physics": 82.85,
-    "mcp": 82.75
+    "mcp": 82.75,
+    "script": 76.25
   }
 }

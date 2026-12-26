@@ -108,7 +108,6 @@ workspace (stubs), a serem implementadas milestone a milestone.
 ```mermaid
 flowchart LR
     subgraph Planejados ["Planejados — fronteiras reservadas"]
-        SCRIPT["engine-script<br/>Runtime sandboxed + hot-reload<br/>(Wasmtime, ADR 0009) — M2"]
         ASSETS["engine-assets<br/>glTF 2.0, KTX2/BC7/ASTC,<br/>cache por hash e .pak — M3"]
         SHADERS["engine-shaders<br/>Slang → SPIR-V/DXIL/MSL<br/>+ reflexão de bindings — M3"]
         AUDIO["engine-audio<br/>Áudio espacial — M6"]
@@ -117,7 +116,7 @@ flowchart LR
     end
 
     classDef planned stroke-dasharray: 5 5
-    class SCRIPT,ASSETS,SHADERS,AUDIO,STREAM,CLI planned
+    class ASSETS,SHADERS,AUDIO,STREAM,CLI planned
 ```
 
 - `crates/ir` (`engine-ir`): parser, validador e migrações do IR (sem GPU, zero I/O). ✓ implementado
@@ -128,4 +127,5 @@ flowchart LR
 - `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP.
 - `crates/mcp` (`engine-mcp`): servidor MCP/gRPC para autoria por agentes na nuvem.
 - `crates/export` (`engine-export`): pipeline IR → binário nativo standalone.
-- Planejados: `engine-script` (Wasmtime, ADR 0009), `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-shaders` (Slang → SPIR-V/DXIL/MSL), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).
+- `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009); fatia 1 isolada, sem ABI de cena nem integração com o runtime. Ver [README](../../crates/script/README.md).
+- Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-shaders` (Slang → SPIR-V/DXIL/MSL), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).

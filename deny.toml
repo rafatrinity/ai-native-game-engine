@@ -11,7 +11,9 @@ allow-wildcard-paths = true
 # Allowlist prospectiva: licencas permitidas ainda nao encontradas nao geram aviso.
 unused-allowed-license = "allow"
 # MIT-0: MIT sem atribuicao (borrow-or-share, transitiva do jsonschema).
-allow = ["MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]
+allow = ["MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0",
+    # wasmtime e cranelift (ADR 0009) sao licenciados somente sob esta variante.
+    "Apache-2.0 WITH LLVM-exception"]
 
 [sources]
 unknown-registry = "deny"
