@@ -882,10 +882,25 @@ mod tests {
             "project_validate",
             json!({"contract_version":1,"project_path":dir,"strict":true}),
         );
-        assert_eq!(validation.as_ref().ok().and_then(|value| value.get("valid")), Some(&Value::Bool(true)));
+        assert_eq!(
+            validation
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("valid")),
+            Some(&Value::Bool(true))
+        );
         let first = dispatch_tool("physics_step", request.clone());
         let second = dispatch_tool("physics_step", request);
-        assert_eq!(first.as_ref().ok().and_then(|value| value.get("state_hash")), second.as_ref().ok().and_then(|value| value.get("state_hash")));
+        assert_eq!(
+            first
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("state_hash")),
+            second
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("state_hash"))
+        );
         assert_eq!(first, second);
         assert_eq!(
             fs::read_to_string(scene_dir.join("main.scene.json"))
