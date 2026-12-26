@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import posixpath
 import sys
 from pathlib import Path
 from typing import Any
@@ -76,9 +77,10 @@ def report_coverage(path: Path) -> dict[str, float]:
         lines = summary.get("lines") if isinstance(summary, dict) else None
         if not isinstance(filename, str) or not isinstance(lines, dict):
             raise GateError("arquivo sem filename/summary.lines no relatório")
-        if filename in seen_filenames:
+        normalized = posixpath.normpath(filename.replace("\\", "/"))
+        if normalized in seen_filenames:
             raise GateError(f"filename duplicado no relatório: {filename}")
-        seen_filenames.add(filename)
+        seen_filenames.add(normalized)
         covered, count = lines.get("covered"), lines.get("count")
         if (isinstance(covered, bool) or not isinstance(covered, int)
                 or isinstance(count, bool) or not isinstance(count, int)
