@@ -46,6 +46,9 @@ struct Dependency {
     /// Atributos: `path`, `version`, `package`, `workspace`...
     attrs: BTreeMap<String, String>,
     dev: bool,
+    /// Herdada de `[workspace.dependencies]` via `workspace = true`
+    /// (o `path`, se houver, é relativo à raiz do workspace).
+    inherited: bool,
 }
 
 impl Dependency {
@@ -182,7 +185,16 @@ fn parse(text: &str) -> Result<Vec<Entry>, String> {
         let logical = std::mem::take(&mut pending);
         let logical = logical.trim();
         if logical.starts_with('[') {
-            table = key_path(logical.trim_matches(|c| c == '[' || c == ']'));
+            let inner = logical
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .filter(|inner| !inner.contains(['[', ']']));
+            match inner {
+                Some(inner) => table = key_path(inner),
+                None => {
+                    return Err(format!("cabeçalho de tabela malformado: `{logical}`"));
+                }
+            }
         } else if !logical.is_empty() {
             insert(&table, logical, &mut entries)?;
         }
@@ -194,39 +206,90 @@ fn parse(text: &str) -> Result<Vec<Entry>, String> {
     }
 }
 
+/// Dependências declaradas em `[workspace.dependencies]` no `Cargo.toml`
+/// raiz, por chave, para resolver `workspace = true` nos crates.
+fn workspace_dependencies() -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let mut found: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (path, value) in read_manifest("Cargo.toml")? {
+        if path.first().map(String::as_str) != Some("workspace")
+            || path.get(1).map(String::as_str) != Some("dependencies")
+        {
+            continue;
+        }
+        let Some(key) = path.get(2) else {
+            continue;
+        };
+        let attr = path.get(3).map_or("version", String::as_str);
+        found
+            .entry(key.clone())
+            .or_default()
+            .insert(attr.to_owned(), value);
+    }
+    Ok(found)
+}
+
 /// Dependências de `[dependencies]`, `[dev-dependencies]`,
 /// `[build-dependencies]` e das variantes `[target.*]`.
-fn dependencies(entries: &[Entry]) -> Vec<Dependency> {
-    let mut found: BTreeMap<(bool, String), BTreeMap<String, String>> = BTreeMap::new();
+///
+/// Cada seção é uma ocorrência própria: o mesmo apelido em
+/// `[dependencies]` e em `[target.*.dependencies]` (ou
+/// `[build-dependencies]`) nunca se sobrescreve. `workspace = true` é
+/// resolvido contra `[workspace.dependencies]` da raiz; apelido sem
+/// entrada correspondente é erro explícito, nunca silêncio.
+fn dependencies(entries: &[Entry]) -> Result<Vec<Dependency>, String> {
+    let workspace = workspace_dependencies()?;
+    let mut found: BTreeMap<(Vec<String>, String), BTreeMap<String, String>> = BTreeMap::new();
     for (path, value) in entries {
         let start = if path.first().is_some_and(|s| s == "target") {
             2
         } else {
             0
         };
-        let dev = match path.get(start).map(String::as_str) {
-            Some("dependencies" | "build-dependencies") => false,
-            Some("dev-dependencies") => true,
+        match path.get(start).map(String::as_str) {
+            Some("dependencies" | "build-dependencies" | "dev-dependencies") => {}
             _ => continue,
-        };
+        }
         let Some(key) = path.get(start + 1) else {
             continue;
         };
-        let attrs = found.entry((dev, key.clone())).or_default();
+        // A seção completa (inclui o predicado target) faz parte da chave:
+        // ocorrências em seções distintas não colidem.
+        let section: Vec<String> = path[..=start].to_vec();
+        let attrs = found.entry((section, key.clone())).or_default();
         // `nome = "1.0"` é a forma curta de `version = "1.0"`.
         let attr = path.get(start + 2).map_or("version", String::as_str);
         attrs.insert(attr.to_owned(), value.clone());
     }
-    found
-        .into_iter()
-        .map(|((dev, key), attrs)| Dependency { key, attrs, dev })
-        .collect()
+    let mut result = Vec::new();
+    for ((section, key), mut attrs) in found {
+        let dev = section.last().map(String::as_str) == Some("dev-dependencies");
+        let mut inherited = false;
+        if attrs.get("workspace").map(String::as_str) == Some("true") {
+            let base = workspace.get(&key).ok_or_else(|| {
+                format!("`{key}.workspace = true` sem entrada em [workspace.dependencies]")
+            })?;
+            // Atributos locais (ex.: features) vencem; o resto é herdado.
+            for (attr, value) in base {
+                attrs.entry(attr.clone()).or_insert_with(|| value.clone());
+            }
+            attrs.remove("workspace");
+            inherited = true;
+        }
+        result.push(Dependency {
+            key,
+            attrs,
+            dev,
+            inherited,
+        });
+    }
+    Ok(result)
 }
 
 /// Compara por segmentos separados por `-` ou `_`: `hyper-util` e `aws-sdk-s3`
 /// são proibidos, `hypervisor-tools` não.
 fn is_banned(name: &str) -> bool {
-    name.split(['-', '_'])
+    name.to_ascii_lowercase()
+        .split(['-', '_'])
         .any(|segment| ISOLATION_BANNED.contains(&segment))
 }
 
@@ -234,7 +297,7 @@ fn is_banned(name: &str) -> bool {
 fn internal_graph() -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut graph = BTreeMap::new();
     for name in CRATES {
-        let targets = dependencies(&crate_manifest(name)?)
+        let targets = dependencies(&crate_manifest(name)?)?
             .iter()
             .filter(|dep| !dep.dev)
             .filter_map(|dep| dep.internal_target().map(str::to_owned))
@@ -328,7 +391,7 @@ fn internal_dependencies_respect_the_allowed_direction() -> Result<(), String> {
 fn core_crates_stay_isolated_from_network_and_cloud() -> Result<(), String> {
     let mut violations = Vec::new();
     for name in CORE_CRATES {
-        for dep in dependencies(&crate_manifest(name)?) {
+        for dep in dependencies(&crate_manifest(name)?)? {
             if is_banned(&dep.key) || is_banned(dep.package()) {
                 violations.push(format!(
                     "engine-{name} -> {} (pacote {})",
@@ -348,6 +411,13 @@ fn core_crates_stay_isolated_from_network_and_cloud() -> Result<(), String> {
 #[test]
 fn every_crate_inherits_workspace_metadata_and_lints() -> Result<(), String> {
     let mut violations = Vec::new();
+    let root_entries = read_manifest("Cargo.toml")?;
+    let publish_false = root_entries
+        .iter()
+        .any(|(path, value)| path.join(".") == "workspace.package.publish" && value == "false");
+    if !publish_false {
+        violations.push("raiz: falta `publish = false` em [workspace.package]".to_owned());
+    }
     for name in CRATES {
         let entries = crate_manifest(name)?;
         let required = [
@@ -365,6 +435,15 @@ fn every_crate_inherits_workspace_metadata_and_lints() -> Result<(), String> {
                 violations.push(format!("engine-{name}: falta `{key} = true`"));
             }
         }
+        let package_name = entries
+            .iter()
+            .find(|(path, _)| path.join(".") == "package.name")
+            .map(|(_, value)| value.as_str());
+        if package_name != Some(&format!("engine-{name}")) {
+            violations.push(format!(
+                "crates/{name}: package.name deveria ser engine-{name}, achado {package_name:?}"
+            ));
+        }
     }
     assert!(violations.is_empty(), "herança ausente: {violations:?}");
     Ok(())
@@ -374,7 +453,7 @@ fn every_crate_inherits_workspace_metadata_and_lints() -> Result<(), String> {
 fn internal_dependencies_point_to_existing_crates_by_path() -> Result<(), String> {
     let mut violations = Vec::new();
     for name in CRATES {
-        for dep in dependencies(&crate_manifest(name)?) {
+        for dep in dependencies(&crate_manifest(name)?)? {
             let path = dep.attrs.get("path");
             let Some(target) = dep.internal_target() else {
                 if let Some(path) = path {
@@ -388,7 +467,11 @@ fn internal_dependencies_point_to_existing_crates_by_path() -> Result<(), String
             if !CRATES.contains(&target) {
                 violations.push(format!("engine-{name}: engine-{target} não existe"));
             }
-            let expected = format!("../{target}");
+            let expected = if dep.inherited {
+                format!("crates/{target}")
+            } else {
+                format!("../{target}")
+            };
             if path != Some(&expected) {
                 violations.push(format!(
                     "engine-{name}: engine-{target} precisa de path = \"{expected}\", achado {path:?}"
@@ -426,6 +509,32 @@ fn cycle_detector_reports_a_synthetic_cycle() {
         Some(["a", "b", "c", "a"].map(str::to_owned).to_vec()),
         "o DFS deveria encontrar o ciclo a -> b -> c -> a"
     );
+
+    let self_loop: BTreeMap<String, BTreeSet<String>> =
+        [("a".to_owned(), BTreeSet::from(["a".to_owned()]))]
+            .into_iter()
+            .collect();
+    assert_eq!(
+        find_cycle(&self_loop),
+        Some(["a", "a"].map(str::to_owned).to_vec()),
+        "o DFS deveria encontrar o auto-loop a -> a"
+    );
+
+    let diamond: BTreeMap<String, BTreeSet<String>> = [
+        ("a", vec!["b", "c"]),
+        ("b", vec!["d"]),
+        ("c", vec!["d"]),
+        ("d", vec![]),
+    ]
+    .into_iter()
+    .map(|(from, tos)| {
+        (
+            from.to_owned(),
+            tos.into_iter().map(str::to_owned).collect(),
+        )
+    })
+    .collect();
+    assert_eq!(find_cycle(&diamond), None, "diamante é acíclico");
 }
 
 #[test]
@@ -444,7 +553,7 @@ hypervisor-tools = "1"
 version = "0.1"
 "#,
     )?;
-    let found: Vec<(String, bool)> = dependencies(&entries)
+    let found: Vec<(String, bool)> = dependencies(&entries)?
         .iter()
         .map(|dep| (dep.package().to_owned(), is_banned(dep.package())))
         .collect();
@@ -462,4 +571,41 @@ version = "0.1"
         );
     }
     Ok(())
+}
+
+#[test]
+fn parser_keeps_same_alias_in_distinct_sections() -> Result<(), String> {
+    // Regressão: o mesmo apelido em seções distintas não pode se
+    // sobrescrever e esconder uma dependência proibida ou aresta.
+    let entries = parse(
+        r#"
+[dependencies]
+net = { package = "tokio", version = "1" }
+dep = { package = "engine-render", path = "../render" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+net = { package = "serde", version = "1" }
+
+[build-dependencies]
+dep = { package = "engine-ir", path = "../ir" }
+"#,
+    )?;
+    let packages: Vec<String> = dependencies(&entries)?
+        .iter()
+        .map(|dep| dep.package().to_owned())
+        .collect();
+    for expected in ["tokio", "serde", "engine-render", "engine-ir"] {
+        assert!(
+            packages.iter().any(|name| name == expected),
+            "esperado {expected} em {packages:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_table_header_is_rejected() {
+    assert!(parse("[dependencies] lixo = 1\n").is_err());
+    assert!(parse("[[dependencies]]\n").is_err());
+    assert!(parse("[dependencies\n").is_err());
 }
