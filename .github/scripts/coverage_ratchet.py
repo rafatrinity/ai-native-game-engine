@@ -20,10 +20,19 @@ class GateError(Exception):
     """Erro de entrada ou de baseline."""
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise GateError(f"chave JSON duplicada: {key!r}")
+        result[key] = value
+    return result
+
+
 def load_json(path: Path) -> Any:
     try:
         with path.open("r", encoding="utf-8") as stream:
-            return json.load(stream)
+            return json.load(stream, object_pairs_hook=_reject_duplicate_keys)
     except OSError as exc:
         raise GateError(f"não foi possível ler {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -46,14 +55,19 @@ def report_coverage(path: Path) -> dict[str, float]:
         raise GateError("formato inesperado: esperado data[0] do JSON do cargo-llvm-cov")
     root = data[0]
     try:
-        total = percentage(root["totals"]["lines"]["percent"], "total")
+        totals = root["totals"]["lines"]
         files = root["files"]
     except (KeyError, TypeError) as exc:
-        raise GateError("JSON sem data[0].totals.lines.percent ou data[0].files") from exc
+        raise GateError("JSON sem data[0].totals.lines ou data[0].files") from exc
+    if not isinstance(totals, dict):
+        raise GateError("data[0].totals.lines deve ser um objeto")
     if not isinstance(files, list):
         raise GateError("data[0].files deve ser uma lista")
 
     counts: dict[str, list[int]] = {}
+    seen_filenames: set[str] = set()
+    files_covered = 0
+    files_count = 0
     for entry in files:
         if not isinstance(entry, dict):
             raise GateError("entrada inválida em data[0].files")
@@ -62,22 +76,45 @@ def report_coverage(path: Path) -> dict[str, float]:
         lines = summary.get("lines") if isinstance(summary, dict) else None
         if not isinstance(filename, str) or not isinstance(lines, dict):
             raise GateError("arquivo sem filename/summary.lines no relatório")
-        parts = filename.replace("\\", "/").split("/")
-        try:
-            index = parts.index("crates")
-            crate = parts[index + 1]
-        except (ValueError, IndexError):
-            continue
+        if filename in seen_filenames:
+            raise GateError(f"filename duplicado no relatório: {filename}")
+        seen_filenames.add(filename)
         covered, count = lines.get("covered"), lines.get("count")
         if (isinstance(covered, bool) or not isinstance(covered, int)
                 or isinstance(count, bool) or not isinstance(count, int)
                 or covered < 0 or count < 0 or covered > count):
             raise GateError(f"contagem de linhas inválida para {filename}")
-        if count == 0:
+        files_covered += covered
+        files_count += count
+        parts = [part for part in filename.replace("\\", "/").split("/") if part]
+        # Última ocorrência de "crates": o checkout pode estar sob um
+        # diretório pai com esse nome. Só código de produção conta:
+        # crates/<nome>/src/** (tests/, benches/, examples/ ficam fora).
+        crate = None
+        for index in range(len(parts) - 3, -1, -1):
+            if parts[index] == "crates" and parts[index + 2] == "src":
+                crate = parts[index + 1]
+                break
+        if crate is None or count == 0:
             continue
         aggregate = counts.setdefault(crate, [0, 0])
         aggregate[0] += covered
         aggregate[1] += count
+
+    total_covered, total_count = totals.get("covered"), totals.get("count")
+    if (isinstance(total_covered, bool) or not isinstance(total_covered, int)
+            or isinstance(total_count, bool) or not isinstance(total_count, int)
+            or total_count <= 0 or not 0 <= total_covered <= total_count):
+        raise GateError("data[0].totals.lines sem covered/count válidos")
+    if (total_covered, total_count) != (files_covered, files_count):
+        raise GateError(
+            "totals.lines inconsistente com a soma de data[0].files: "
+            f"totals={total_covered}/{total_count} arquivos={files_covered}/{files_count}")
+    total = 100.0 * total_covered / total_count
+    declared = percentage(totals.get("percent"), "total")
+    if abs(declared - total) > 0.01:
+        raise GateError(
+            f"totals.lines.percent ({declared:.2f}) diverge do recalculado ({total:.2f})")
 
     result = {"total": total}
     for crate, (covered, count) in sorted(counts.items()):
@@ -97,10 +134,15 @@ def load_baseline(path: Path) -> dict[str, float]:
     return values
 
 
+def floor2(value: float) -> float:
+    """Trunca para 2 casas: o piso gravado nunca fica acima do medido."""
+    return math.floor(value * 100.0) / 100.0
+
+
 def write_baseline(path: Path, values: dict[str, float]) -> None:
     payload = {
-        "total": round(values["total"], 2),
-        "crates": {name: round(value, 2) for name, value in sorted(values.items()) if name != "total"},
+        "total": floor2(values["total"]),
+        "crates": {name: floor2(value) for name, value in sorted(values.items()) if name != "total"},
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -135,14 +177,16 @@ def main() -> int:
         current = report_coverage(args.report)
         baseline = load_baseline(args.baseline)
         if args.update:
-            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}:
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
                 raise GateError("--update é proibido em CI; atualize o baseline em ambiente local")
             missing = sorted(set(baseline) - set(current))
             if missing:
                 raise GateError("não é permitido remover do baseline crates sem linhas no relatório: "
                                 + ", ".join(missing))
-            lowered = [(name, current[name], value) for name, value in baseline.items()
-                       if name in current and current[name] + 1e-9 < value]
+            # Compara o valor que seria gravado (truncado), não o bruto:
+            # arredondar nunca pode baixar o piso em silêncio.
+            lowered = [(name, floor2(current[name]), value) for name, value in baseline.items()
+                       if name in current and floor2(current[name]) + 1e-9 < value]
             if lowered:
                 details = ", ".join(f"{name}: {now:.2f}% < {old:.2f}%"
                                     for name, now, old in lowered)
