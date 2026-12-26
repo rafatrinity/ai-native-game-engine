@@ -102,9 +102,10 @@ fn registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         let id = schema
             .get("$id")
             .and_then(Value::as_str)
+            .map(str::to_owned)
             .ok_or_else(|| ToolError::new("INTERNAL_SCHEMA_INVALID", "Schema sem $id.", None))?;
         result = result
-            .add(id, schema)
+            .add(&id, schema)
             .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
     }
     result
