@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Catraca de cobertura de linhas por crate e no workspace."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_REPORT = ROOT / "coverage-report.json"
+BASELINE = ROOT / "coverage" / "baseline.json"
+TOLERANCE_PP = 0.10
+
+
+class GateError(Exception):
+    """Erro de entrada ou de baseline."""
+
+
+def load_json(path: Path) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            return json.load(stream)
+    except OSError as exc:
+        raise GateError(f"não foi possível ler {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise GateError(f"JSON inválido em {path}: {exc}") from exc
+
+
+def percentage(value: Any, context: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise GateError(f"{context}: percentual ausente ou inválido")
+    result = float(value)
+    if not math.isfinite(result) or not 0.0 <= result <= 100.0:
+        raise GateError(f"{context}: percentual fora do intervalo 0..100")
+    return result
+
+
+def report_coverage(path: Path) -> dict[str, float]:
+    document = load_json(path)
+    if not isinstance(document, list) or not document or not isinstance(document[0], dict):
+        raise GateError("formato inesperado: esperado data[0] do JSON do cargo-llvm-cov")
+    root = document[0]
+    try:
+        total = percentage(root["totals"]["lines"]["percent"], "total")
+        files = root["files"]
+    except (KeyError, TypeError) as exc:
+        raise GateError("JSON sem data[0].totals.lines.percent ou data[0].files") from exc
+    if not isinstance(files, list):
+        raise GateError("data[0].files deve ser uma lista")
+
+    counts: dict[str, list[int]] = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise GateError("entrada inválida em data[0].files")
+        filename = entry.get("filename")
+        summary = entry.get("summary")
+        lines = summary.get("lines") if isinstance(summary, dict) else None
+        if not isinstance(filename, str) or not isinstance(lines, dict):
+            raise GateError("arquivo sem filename/summary.lines no relatório")
+        parts = filename.replace("\\\\", "/").split("/")
+        try:
+            index = parts.index("crates")
+            crate = parts[index + 1]
+        except (ValueError, IndexError):
+            continue
+        covered, count = lines.get("covered"), lines.get("count")
+        if (isinstance(covered, bool) or not isinstance(covered, int)
+                or isinstance(count, bool) or not isinstance(count, int)
+                or covered < 0 or count < 0 or covered > count):
+            raise GateError(f"contagem de linhas inválida para {filename}")
+        if count == 0:
+            continue
+        aggregate = counts.setdefault(crate, [0, 0])
+        aggregate[0] += covered
+        aggregate[1] += count
+
+    result = {"total": total}
+    for crate, (covered, count) in sorted(counts.items()):
+        result[crate] = 100.0 * covered / count
+    return result
+
+
+def load_baseline(path: Path) -> dict[str, float]:
+    raw = load_json(path)
+    if not isinstance(raw, dict) or not isinstance(raw.get("crates"), dict):
+        raise GateError("baseline deve conter 'total' e objeto 'crates'")
+    values = {"total": percentage(raw.get("total"), "baseline total")}
+    for crate, value in raw["crates"].items():
+        if not isinstance(crate, str) or not crate:
+            raise GateError("nome de crate inválido no baseline")
+        values[crate] = percentage(value, f"baseline {crate}")
+    return values
+
+
+def write_baseline(path: Path, values: dict[str, float]) -> None:
+    payload = {
+        "total": round(values["total"], 2),
+        "crates": {name: round(value, 2) for name, value in sorted(values.items()) if name != "total"},
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def render_table(current: dict[str, float], baseline: dict[str, float]) -> str:
+    names = ["total"] + sorted(set(current) | set(baseline) - {"total"})
+    rows = ["| crate | atual | baseline | delta |", "|---|---:|---:|---:|"]
+    for name in names:
+        now, before = current.get(name), baseline.get(name)
+        if now is None:
+            rows.append(f"| {name} | ausente | {before:.2f}% | — |")
+        elif before is None:
+            rows.append(f"| {name} | {now:.2f}% | ausente | — |")
+        else:
+            delta = now - before
+            rows.append(f"| {name} | {now:.2f}% | {before:.2f}% | {delta:+.2f} pp |")
+    return "\n".join(rows)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verifica a catraca de cobertura de linhas.")
+    parser.add_argument("--report", type=Path, default=DEFAULT_REPORT,
+                        help="JSON produzido por cargo llvm-cov (padrão: coverage-report.json)")
+    parser.add_argument("--baseline", type=Path, default=BASELINE,
+                        help="arquivo de baseline (padrão: coverage/baseline.json)")
+    parser.add_argument("--update", action="store_true",
+                        help="atualiza o baseline, somente se todos os pisos forem mantidos")
+    args = parser.parse_args()
+
+    try:
+        current = report_coverage(args.report)
+        baseline = load_baseline(args.baseline)
+        if args.update:
+            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}:
+                raise GateError("--update é proibido em CI; atualize o baseline em ambiente local")
+            missing = sorted(set(baseline) - set(current))
+            if missing:
+                raise GateError("não é permitido remover do baseline crates sem linhas no relatório: "
+                                + ", ".join(missing))
+            lowered = [(name, current[name], value) for name, value in baseline.items()
+                       if name in current and current[name] + 1e-9 < value]
+            if lowered:
+                details = ", ".join(f"{name}: {now:.2f}% < {old:.2f}%"
+                                    for name, now, old in lowered)
+                raise GateError("--update recusado: o baseline não pode diminuir (" + details + ")")
+            write_baseline(args.baseline, current)
+            print(f"Baseline atualizado em {args.baseline}.")
+            print(render_table(current, current))
+            return 0
+
+        errors: list[str] = []
+        for name in sorted(set(current) - set(baseline)):
+            if name != "total":
+                errors.append(f"crate '{name}' tem linhas, mas não existe no baseline; "
+                              "revise e execute --update intencionalmente")
+        for name in sorted(set(baseline) - set(current)):
+            errors.append(f"crate '{name}' do baseline está ausente do relatório")
+        for name in sorted(set(current) & set(baseline)):
+            if current[name] < baseline[name] - TOLERANCE_PP - 1e-9:
+                errors.append(f"{name}: cobertura abaixo do piso "
+                              f"({current[name]:.2f}% < {baseline[name] - TOLERANCE_PP:.2f}%)")
+
+        print("Catraca de cobertura de linhas")
+        print(render_table(current, baseline))
+        if errors:
+            print("\nFALHA:")
+            for error in errors:
+                print(f"- {error}")
+            return 1
+        print(f"\nOK: nenhuma cobertura caiu mais de {TOLERANCE_PP:.2f} pp.")
+        return 0
+    except GateError as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
