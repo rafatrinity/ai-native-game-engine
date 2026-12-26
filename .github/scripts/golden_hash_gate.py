@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import sys
 from pathlib import Path
@@ -21,7 +22,16 @@ def schema_files() -> dict[str, str]:
         directory = ROOT / relative_root
         if not directory.is_dir():
             raise FileNotFoundError(f"Diretório obrigatório ausente: {relative_root}")
-        files.extend(path for path in directory.rglob("*") if path.is_file())
+        for path in directory.rglob("*"):
+            # Symlink (inclusive quebrado) nao e schema congelado: rejeitar
+            # explicitamente em vez de seguir o alvo ou ignorar em silencio.
+            if path.is_symlink():
+                raise RuntimeError(
+                    f"Symlink nao permitido nos schemas congelados: "
+                    f"{path.relative_to(ROOT).as_posix()}"
+                )
+            if path.is_file():
+                files.append(path)
 
     result: dict[str, str] = {}
     for path in sorted(files, key=lambda item: item.relative_to(ROOT).as_posix().encode("utf-8")):
@@ -81,6 +91,14 @@ def verify() -> int:
 
 
 def update() -> int:
+    # Regeneracao e ato humano intencional; nunca dentro de CI.
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        print(
+            "ERRO: --update recusado em ambiente de CI; "
+            "regenere o baseline localmente e revise o diff.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         files = schema_files()
         BASELINE.parent.mkdir(parents=True, exist_ok=True)
