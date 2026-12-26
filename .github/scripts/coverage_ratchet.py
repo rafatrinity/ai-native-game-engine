@@ -41,9 +41,10 @@ def percentage(value: Any, context: str) -> float:
 
 def report_coverage(path: Path) -> dict[str, float]:
     document = load_json(path)
-    if not isinstance(document, list) or not document or not isinstance(document[0], dict):
+    data = document.get("data") if isinstance(document, dict) else document
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         raise GateError("formato inesperado: esperado data[0] do JSON do cargo-llvm-cov")
-    root = document[0]
+    root = data[0]
     try:
         total = percentage(root["totals"]["lines"]["percent"], "total")
         files = root["files"]
@@ -61,7 +62,7 @@ def report_coverage(path: Path) -> dict[str, float]:
         lines = summary.get("lines") if isinstance(summary, dict) else None
         if not isinstance(filename, str) or not isinstance(lines, dict):
             raise GateError("arquivo sem filename/summary.lines no relatório")
-        parts = filename.replace("\\\\", "/").split("/")
+        parts = filename.replace("\\", "/").split("/")
         try:
             index = parts.index("crates")
             crate = parts[index + 1]
@@ -106,7 +107,7 @@ def write_baseline(path: Path, values: dict[str, float]) -> None:
 
 
 def render_table(current: dict[str, float], baseline: dict[str, float]) -> str:
-    names = ["total"] + sorted(set(current) | set(baseline) - {"total"})
+    names = ["total"] + sorted((set(current) | set(baseline)) - {"total"})
     rows = ["| crate | atual | baseline | delta |", "|---|---:|---:|---:|"]
     for name in names:
         now, before = current.get(name), baseline.get(name)
