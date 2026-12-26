@@ -1062,7 +1062,6 @@ mod tests {
         assert_ne!(hash_project(&first), hash_project(&second));
     }
 
-
     #[test]
     fn physics_world_selection_and_body_types_fail_closed() {
         let (dir, root, _cleanup) = test_project();
@@ -1145,7 +1144,9 @@ mod tests {
             Some("PHYSICS_INVALID_TRANSFORM")
         );
         assert_eq!(
-            wrong_length.as_ref().and_then(|error| error.file.as_deref()),
+            wrong_length
+                .as_ref()
+                .and_then(|error| error.file.as_deref()),
             Some("scenes/main.scene.json")
         );
         assert_eq!(
