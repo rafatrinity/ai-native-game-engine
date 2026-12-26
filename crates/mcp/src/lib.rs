@@ -24,17 +24,17 @@ const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json"
 #[derive(Debug, Clone)]
 pub struct ToolError {
     /// Código estável com namespace.
-    pub code: String,
+    pub code: Box<str>,
     /// Mensagem factual.
-    pub message: String,
+    pub message: Box<str>,
     /// Sugestão acionável.
-    pub suggestion: Option<String>,
+    pub suggestion: Option<Box<str>>,
     /// Arquivo relativo, quando aplicável.
-    pub file: Option<String>,
+    pub file: Option<Box<str>>,
     /// Linha 1-based, quando aplicável.
     pub line: Option<u32>,
     /// JSON Pointer, quando aplicável.
-    pub json_pointer: Option<String>,
+    pub json_pointer: Option<Box<str>>,
     /// Se repetir a chamada pode funcionar.
     pub retryable: bool,
 }
@@ -42,9 +42,9 @@ pub struct ToolError {
 impl ToolError {
     fn new(code: &str, message: impl Into<String>, suggestion: Option<&str>) -> Self {
         Self {
-            code: code.to_owned(),
-            message: message.into(),
-            suggestion: suggestion.map(str::to_owned),
+            code: code.into(),
+            message: message.into().into_boxed_str(),
+            suggestion: suggestion.map(|value| value.to_owned().into_boxed_str()),
             file: None,
             line: None,
             json_pointer: None,
@@ -52,11 +52,11 @@ impl ToolError {
         }
     }
     fn file(mut self, value: impl Into<String>) -> Self {
-        self.file = Some(value.into());
+        self.file = Some(value.into().into_boxed_str());
         self
     }
     fn pointer(mut self, value: impl Into<String>) -> Self {
-        self.json_pointer = Some(value.into());
+        self.json_pointer = Some(value.into().into_boxed_str());
         self
     }
     fn value(&self) -> Value {
@@ -346,10 +346,10 @@ fn load_project(path: &str) -> Result<Loaded, ToolError> {
                         .join("; "),
                     Some("Corrija a sintaxe do documento."),
                 );
-                error.file = Some(file.clone());
+                error.file = Some(file.clone().into_boxed_str());
                 if let Some(first) = ds.first() {
                     error.line = first.line;
-                    error.json_pointer = first.json_pointer.clone();
+                    error.json_pointer = first.json_pointer.clone().map(String::into_boxed_str);
                 }
                 error
             })?;
@@ -529,9 +529,9 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
         .find(|d| d.severity == engine_ir::Severity::Error)
     {
         let mut error = ToolError::new(&d.code, &d.message, d.suggestion.as_deref());
-        error.file = d.file.clone();
+        error.file = d.file.clone().map(String::into_boxed_str);
         error.line = d.line;
-        error.json_pointer = d.json_pointer.clone();
+        error.json_pointer = d.json_pointer.clone().map(String::into_boxed_str);
         return Err(error);
     }
     let scene_entry = loaded
@@ -784,6 +784,9 @@ fn rpc(message: Value) -> Option<Value> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn valid_request_fixtures_match_frozen_schemas() {
@@ -863,9 +866,7 @@ mod tests {
 
     #[test]
     fn physics_step_retry_is_idempotent_and_does_not_persist() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
         let dir = format!(".mcp-idempotency-test-{}-{nonce}", std::process::id());
         let root = std::path::Path::new(&dir);
         assert!(fs::create_dir(root).is_ok());
