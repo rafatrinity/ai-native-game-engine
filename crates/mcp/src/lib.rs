@@ -813,9 +813,7 @@ mod tests {
             "regression_diff",
             "export_build",
         ] {
-            let error = dispatch_tool(name, json!({}))
-                .err()
-                .unwrap_or(Value::Null);
+            let error = dispatch_tool(name, json!({})).err().unwrap_or(Value::Null);
             assert_eq!(error["code"], "INTERNAL_UNKNOWN_TOOL");
             assert_eq!(error["retryable"], false);
         }
