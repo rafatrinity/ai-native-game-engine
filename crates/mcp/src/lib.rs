@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
 use engine_physics::{sha256_prefixed, Body, BodyId, Vec3, World};
@@ -86,7 +87,7 @@ fn io_error(error: impl std::fmt::Display) -> ToolError {
     )
 }
 
-fn registry() -> Result<jsonschema::Registry<'static>, ToolError> {
+fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
     let mut result = jsonschema::Registry::new();
     for text in [
         MCP_COMMON,
@@ -111,6 +112,18 @@ fn registry() -> Result<jsonschema::Registry<'static>, ToolError> {
     result
         .prepare()
         .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))
+}
+
+fn registry() -> Result<&'static jsonschema::Registry<'static>, ToolError> {
+    static REGISTRY: OnceLock<Result<jsonschema::Registry<'static>, String>> = OnceLock::new();
+    match REGISTRY.get_or_init(|| build_registry().map_err(|error| error.message.to_string())) {
+        Ok(registry) => Ok(registry),
+        Err(message) => Err(ToolError::new(
+            "INTERNAL_SCHEMA_INVALID",
+            message.clone(),
+            None,
+        )),
+    }
 }
 
 fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
@@ -752,6 +765,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn schema_registry_is_initialized_once() {
+        assert!(matches!(
+            (registry(), registry()),
+            (Ok(first), Ok(second)) if std::ptr::eq(first, second)
+        ));
+    }
 
     #[test]
     fn valid_request_fixtures_match_frozen_schemas() {
