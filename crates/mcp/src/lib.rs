@@ -151,41 +151,6 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let (request_schema, response_schema) = match name {
         "project_validate" => (PROJECT_REQUEST, PROJECT_RESPONSE),
         "physics_step" => (PHYSICS_REQUEST, PHYSICS_RESPONSE),
-        "scene_patch" => {
-            return Err(error_value(ToolError::new(
-                "SCENE_NOT_IMPLEMENTED",
-                "scene_patch não faz parte da fatia 1.",
-                Some("Aguarde a fatia de escrita atômica."),
-            )))
-        }
-        "shader_check" => {
-            return Err(error_value(ToolError::new(
-                "SHADER_NOT_IMPLEMENTED",
-                "shader_check não faz parte da fatia 1.",
-                Some("A ferramenta será disponibilizada em uma fatia posterior."),
-            )))
-        }
-        "render_capture" => {
-            return Err(error_value(ToolError::new(
-                "RENDER_NOT_IMPLEMENTED",
-                "render_capture não faz parte da fatia 1.",
-                Some("A ferramenta será disponibilizada em uma fatia posterior."),
-            )))
-        }
-        "regression_diff" => {
-            return Err(error_value(ToolError::new(
-                "REGRESSION_NOT_IMPLEMENTED",
-                "regression_diff não faz parte da fatia 1.",
-                Some("A ferramenta será disponibilizada em uma fatia posterior."),
-            )))
-        }
-        "export_build" => {
-            return Err(error_value(ToolError::new(
-                "EXPORT_NOT_IMPLEMENTED",
-                "export_build não faz parte da fatia 1.",
-                Some("A ferramenta será disponibilizada em uma fatia posterior."),
-            )))
-        }
         _ => {
             return Err(error_value(ToolError::new(
                 "INTERNAL_UNKNOWN_TOOL",
@@ -841,17 +806,17 @@ mod tests {
             .unwrap_or_default();
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(names, vec!["project_validate", "physics_step"]);
-        for (name, prefix) in [
-            ("scene_patch", "SCENE_"),
-            ("shader_check", "SHADER_"),
-            ("render_capture", "RENDER_"),
-            ("regression_diff", "REGRESSION_"),
-            ("export_build", "EXPORT_"),
+        for name in [
+            "scene_patch",
+            "shader_check",
+            "render_capture",
+            "regression_diff",
+            "export_build",
         ] {
-            let error = dispatch_tool(name, json!({})).err().unwrap_or(Value::Null);
-            assert!(error["code"]
-                .as_str()
-                .is_some_and(|code| code.starts_with(prefix)));
+            let error = dispatch_tool(name, json!({}))
+                .err()
+                .unwrap_or(Value::Null);
+            assert_eq!(error["code"], "INTERNAL_UNKNOWN_TOOL");
             assert_eq!(error["retryable"], false);
         }
     }
