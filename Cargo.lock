@@ -124,7 +124,9 @@ name = "engine-mcp"
 version = "0.1.0"
 dependencies = [
  "engine-ir",
- "engine-runtime",
+ "engine-physics",
+ "jsonschema",
+ "serde_json",
 ]
 
 [[package]]
