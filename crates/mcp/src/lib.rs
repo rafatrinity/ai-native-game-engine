@@ -139,7 +139,7 @@ fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
         .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
     let registry = registry()?;
     let validator = jsonschema::options()
-        .with_registry(&registry)
+        .with_registry(registry)
         .offline()
         .build(&schema)
         .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
