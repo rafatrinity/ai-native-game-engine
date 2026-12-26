@@ -912,7 +912,6 @@ mod tests {
         );
     }
 
-
     fn test_project() -> (String, std::path::PathBuf, TestProjectCleanup) {
         let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
         let dir = format!(".mcp-test-project-{}-{nonce}", std::process::id());
@@ -973,7 +972,8 @@ mod tests {
         .unwrap_or(Value::Null);
         assert_eq!(missing_scene["code"], "PHYSICS_SCENE_NOT_FOUND");
 
-        let empty_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[]}"#;
+        let empty_scene =
+            r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[]}"#;
         assert!(fs::write(root.join("scenes/main.scene.json"), empty_scene).is_ok());
         let no_bodies = dispatch_tool("physics_step", request.clone())
             .err()
@@ -988,7 +988,10 @@ mod tests {
         )
         .unwrap_or(Value::Null);
         assert_eq!(validation["valid"], false);
-        assert!(!validation["diagnostics"].as_array().unwrap_or(&Vec::new()).is_empty());
+        assert!(!validation["diagnostics"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty());
 
         let invalid_project = dispatch_tool("physics_step", request)
             .err()
@@ -1052,7 +1055,10 @@ mod tests {
         first.insert("scenes/main.scene.json".to_owned(), b"{}".to_vec());
         let second = first.clone();
         assert_eq!(hash_project(&first), hash_project(&second));
-        first.insert("scenes/main.scene.json".to_owned(), b"{\"changed\":true}".to_vec());
+        first.insert(
+            "scenes/main.scene.json".to_owned(),
+            b"{\"changed\":true}".to_vec(),
+        );
         assert_ne!(hash_project(&first), hash_project(&second));
     }
 
