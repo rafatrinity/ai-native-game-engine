@@ -114,9 +114,10 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))
 }
 
-fn registry() -> Result<&'static jsonschema::Registry<'static>, ToolError> {
-    static REGISTRY: OnceLock<Result<jsonschema::Registry<'static>, String>> = OnceLock::new();
-    match REGISTRY.get_or_init(|| build_registry().map_err(|error| error.message.to_string())) {
+fn registry_result<'a>(
+    result: &'a Result<jsonschema::Registry<'static>, String>,
+) -> Result<&'a jsonschema::Registry<'static>, ToolError> {
+    match result {
         Ok(registry) => Ok(registry),
         Err(message) => Err(ToolError::new(
             "INTERNAL_SCHEMA_INVALID",
@@ -124,6 +125,11 @@ fn registry() -> Result<&'static jsonschema::Registry<'static>, ToolError> {
             None,
         )),
     }
+}
+
+fn registry() -> Result<&'static jsonschema::Registry<'static>, ToolError> {
+    static REGISTRY: OnceLock<Result<jsonschema::Registry<'static>, String>> = OnceLock::new();
+    registry_result(REGISTRY.get_or_init(|| build_registry().map_err(|error| error.message.to_string())))
 }
 
 fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
@@ -765,6 +771,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn registry_initialization_failure_is_structured() {
+        let failed: Result<jsonschema::Registry<'static>, String> =
+            Err("invalid embedded registry".to_owned());
+        let error = registry_result(&failed).err();
+        assert_eq!(
+            error.as_ref().map(|value| value.code.as_ref()),
+            Some("INTERNAL_SCHEMA_INVALID")
+        );
+    }
 
     #[test]
     fn schema_registry_is_initialized_once() {
