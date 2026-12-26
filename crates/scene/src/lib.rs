@@ -41,14 +41,38 @@ pub fn is_valid_entity_id(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+/// Referência a asset do IR v1 (`assetRef`): caminho relativo + hash opcional.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRef {
+    /// Caminho relativo ao projeto, sem `..`.
+    pub path: String,
+    /// Hash esperado do conteúdo, `sha256:<hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+fn default_position() -> [f64; 3] {
+    [0.0; 3]
+}
+fn default_rotation() -> [f64; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+fn default_scale() -> [f64; 3] {
+    [1.0; 3]
+}
+
 /// Transform local (Y-up, metros, quaternion `[x, y, z, w]`).
+/// Defaults do IR v1 por campo na desserialização parcial.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     /// Posição em metros.
+    #[serde(default = "default_position")]
     pub position: [f64; 3],
-    /// Rotação como quaternion.
+    /// Rotação como quaternion normalizado.
+    #[serde(default = "default_rotation")]
     pub rotation: [f64; 4],
     /// Escala por eixo, estritamente positiva.
+    #[serde(default = "default_scale")]
     pub scale: [f64; 3],
 }
 
@@ -100,10 +124,10 @@ pub enum BodyType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Shape {
-    /// Caixa com meias-extensões em metros.
+    /// Caixa com dimensões totais em metros.
     Box {
-        /// Meias-extensões `[x, y, z]`.
-        half_extents: [f64; 3],
+        /// Dimensões `[x, y, z]`, positivas.
+        size: [f64; 3],
     },
     /// Esfera.
     Sphere {
@@ -120,7 +144,7 @@ pub enum Shape {
     /// Malha de colisão referenciada.
     Mesh {
         /// Asset de malha.
-        mesh: String,
+        mesh: AssetRef,
     },
 }
 
@@ -131,7 +155,7 @@ pub enum Component {
     /// Renderizador de malha.
     MeshRenderer {
         /// Asset de malha.
-        mesh: String,
+        mesh: AssetRef,
         /// Asset de material.
         material: String,
         /// Projeta sombra.
@@ -196,7 +220,7 @@ pub enum Component {
     /// Fonte de áudio.
     AudioSource {
         /// Asset de áudio.
-        clip: String,
+        clip: AssetRef,
         /// Volume linear.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<f64>,
@@ -214,6 +238,9 @@ pub enum Component {
         /// Ponto de entrada.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entry: Option<String>,
+        /// Propriedades declarativas do script.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        properties: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     },
 }
 
@@ -295,19 +322,19 @@ impl Scene {
     pub fn validate(&self) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for e in &self.entities {
+        for (i, e) in self.entities.iter().enumerate() {
             let id = e.id.as_str();
             if !is_valid_entity_id(id) {
                 out.push(error(
                     "SCENE_ENTITY_ID_INVALID",
-                    id,
+                    i,
                     format!("entity id '{id}' does not match ^[a-z][a-z0-9_-]{{0,63}}$"),
                 ));
             }
             if !seen.insert(id) {
                 out.push(error(
                     "SCENE_ENTITY_ID_DUPLICATE",
-                    id,
+                    i,
                     format!("duplicate entity id '{id}'"),
                 ));
             }
@@ -316,19 +343,19 @@ impl Scene {
         for e in &self.entities {
             by_id.entry(e.id.as_str()).or_insert(e);
         }
-        for e in &self.entities {
+        for (i, e) in self.entities.iter().enumerate() {
             let id = e.id.as_str();
             if let Some(parent) = &e.parent {
                 if parent == &e.id {
                     out.push(error(
                         "SCENE_PARENT_SELF",
-                        id,
+                        i,
                         format!("entity '{id}' is its own parent"),
                     ));
                 } else if !by_id.contains_key(parent.as_str()) {
                     out.push(error(
                         "SCENE_PARENT_MISSING",
-                        id,
+                        i,
                         format!(
                             "entity '{id}' references missing parent '{}'",
                             parent.as_str()
@@ -336,30 +363,35 @@ impl Scene {
                     ));
                 }
             }
-            validate_transform(e, &mut out);
-            if e.components.iter().any(component_non_finite) {
-                out.push(error(
-                    "SCENE_COMPONENT_NON_FINITE",
-                    id,
-                    format!("entity '{id}' has a component with a non-finite value"),
-                ));
+            validate_transform(e, i, &mut out);
+            for (ci, c) in e.components.iter().enumerate() {
+                validate_component(e, i, ci, c, &mut out);
             }
         }
+        // Ciclos: reporta somente os nos que pertencem ao ciclo.
         let mut reported: BTreeSet<&str> = BTreeSet::new();
         for e in &self.entities {
-            let mut visited: BTreeSet<&str> = BTreeSet::new();
+            let mut path: Vec<&str> = Vec::new();
             let mut current = Some(e);
             while let Some(node) = current {
-                if !visited.insert(node.id.as_str()) {
-                    if reported.insert(e.id.as_str()) {
-                        out.push(error(
-                            "SCENE_HIERARCHY_CYCLE",
-                            e.id.as_str(),
-                            format!("entity '{}' is part of a parent cycle", e.id.as_str()),
-                        ));
+                if let Some(pos) = path.iter().position(|x| *x == node.id.as_str()) {
+                    for member in &path[pos..] {
+                        if reported.insert(member) {
+                            let idx = self
+                                .entities
+                                .iter()
+                                .position(|x| x.id.as_str() == *member)
+                                .unwrap_or(0);
+                            out.push(error(
+                                "SCENE_HIERARCHY_CYCLE",
+                                idx,
+                                format!("entity '{member}' is part of a parent cycle"),
+                            ));
+                        }
                     }
                     break;
                 }
+                path.push(node.id.as_str());
                 current = node
                     .parent
                     .as_ref()
@@ -378,8 +410,15 @@ impl Scene {
     /// (entidades ordenadas por ID, strings com prefixo de comprimento,
     /// floats pelos bits IEEE-754).
     pub fn revision_hash(&self) -> String {
-        let mut sorted: Vec<&Entity> = self.entities.iter().collect();
-        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        // Ordenacao total: ID e, em duplicidade, bytes canonicos da
+        // entidade — hash independe da ordem de insercao mesmo invalida.
+        let mut keyed: Vec<(Vec<u8>, &Entity)> = self
+            .entities
+            .iter()
+            .map(|e| (entity_canonical_bytes(e), e))
+            .collect();
+        keyed.sort_by(|a, b| a.1.id.cmp(&b.1.id).then_with(|| a.0.cmp(&b.0)));
+        let sorted: Vec<&Entity> = keyed.iter().map(|(_, e)| *e).collect();
         let mut h = Sha256::new();
         h.update(b"engine-scene/v1\0");
         wu64(&mut h, sorted.len() as u64);
@@ -411,20 +450,20 @@ impl Scene {
     }
 }
 
-fn error(code: &str, entity_id: &str, message: String) -> Diagnostic {
+fn error(code: &str, index: usize, message: String) -> Diagnostic {
     Diagnostic {
         code: code.to_string(),
         severity: Severity::Error,
         file: None,
         line: None,
-        json_pointer: Some(format!("/entities/{entity_id}")),
+        json_pointer: Some(format!("/entities/{index}")),
         message,
         suggestion: None,
         retryable: false,
     }
 }
 
-fn validate_transform(e: &Entity, out: &mut Vec<Diagnostic>) {
+fn validate_transform(e: &Entity, index: usize, out: &mut Vec<Diagnostic>) {
     let id = e.id.as_str();
     let t = &e.transform;
     if !t
@@ -436,7 +475,7 @@ fn validate_transform(e: &Entity, out: &mut Vec<Diagnostic>) {
     {
         out.push(error(
             "SCENE_TRANSFORM_NON_FINITE",
-            id,
+            index,
             format!("entity '{id}' has a non-finite transform value"),
         ));
         return;
@@ -444,30 +483,72 @@ fn validate_transform(e: &Entity, out: &mut Vec<Diagnostic>) {
     if t.scale.iter().any(|v| *v <= 0.0) {
         out.push(error(
             "SCENE_TRANSFORM_SCALE_INVALID",
-            id,
+            index,
             format!("entity '{id}' has a non-positive scale component"),
         ));
     }
-    if t.rotation.iter().map(|v| v * v).sum::<f64>() == 0.0 {
+    let norm = t.rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !norm.is_finite() || (norm - 1.0).abs() > 1e-3 {
         out.push(error(
             "SCENE_TRANSFORM_ROTATION_INVALID",
-            id,
-            format!("entity '{id}' has a zero-norm rotation quaternion"),
+            index,
+            format!("entity '{id}' rotation quaternion is not normalized (norm {norm})"),
         ));
     }
 }
 
-fn component_non_finite(c: &Component) -> bool {
-    let bad = |v: &Option<f64>| v.is_some_and(|x| !x.is_finite());
+fn validate_component(
+    e: &Entity,
+    index: usize,
+    ci: usize,
+    c: &Component,
+    out: &mut Vec<Diagnostic>,
+) {
+    let id = e.id.as_str();
+    let mut bad = |what: &str| {
+        let mut d = error(
+            "SCENE_COMPONENT_INVALID",
+            index,
+            format!("entity '{id}' component {ci}: {what}"),
+        );
+        d.json_pointer = Some(format!("/entities/{index}/components/{ci}"));
+        out.push(d);
+    };
+    let rel = |path: &str| {
+        !path.is_empty() && !path.starts_with('/') && !path.split('/').any(|seg| seg == "..")
+    };
     match c {
-        Component::MeshRenderer { .. } | Component::Script { .. } => false,
+        Component::MeshRenderer { mesh, material, .. } => {
+            if !rel(&mesh.path) {
+                bad("mesh.path must be a relative path without ..");
+            }
+            if !rel(material) || !material.ends_with(".material.json") {
+                bad("material must be a relative path ending in .material.json");
+            }
+        }
         Component::Camera {
             fov_deg,
             ortho_size,
             near,
             far,
             ..
-        } => bad(fov_deg) || bad(ortho_size) || !near.is_finite() || !far.is_finite(),
+        } => {
+            if fov_deg.is_some_and(|v| !(v > 0.0 && v <= 179.0)) {
+                bad("fov_deg must be in (0, 179]");
+            }
+            if ortho_size.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                bad("ortho_size must be > 0");
+            }
+            if !near.is_finite() || *near <= 0.0 {
+                bad("near must be > 0");
+            }
+            if !far.is_finite() || *far <= 0.0 {
+                bad("far must be > 0");
+            }
+            if near.is_finite() && far.is_finite() && near >= far {
+                bad("near must be < far");
+            }
+        }
         Component::Light {
             color,
             intensity,
@@ -475,24 +556,75 @@ fn component_non_finite(c: &Component) -> bool {
             angle_deg,
             ..
         } => {
-            color.iter().any(|v| !v.is_finite())
-                || !intensity.is_finite()
-                || bad(range)
-                || bad(angle_deg)
+            if color.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                bad("color components must be in [0, 1]");
+            }
+            if !intensity.is_finite() || *intensity < 0.0 {
+                bad("intensity must be >= 0");
+            }
+            if range.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                bad("range must be > 0");
+            }
+            if angle_deg.is_some_and(|v| !(v > 0.0 && v <= 180.0)) {
+                bad("angle_deg must be in (0, 180]");
+            }
         }
         Component::RigidBody { mass_kg, shape, .. } => {
-            bad(mass_kg)
-                || match shape {
-                    Shape::Box { half_extents } => half_extents.iter().any(|v| !v.is_finite()),
-                    Shape::Sphere { radius } => !radius.is_finite(),
-                    Shape::Capsule { radius, height } => !radius.is_finite() || !height.is_finite(),
-                    Shape::Mesh { .. } => false,
+            if mass_kg.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                bad("mass_kg must be > 0");
+            }
+            match shape {
+                Shape::Box { size } => {
+                    if size.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                        bad("box size must be positive");
+                    }
                 }
+                Shape::Sphere { radius } => {
+                    if !radius.is_finite() || *radius <= 0.0 {
+                        bad("sphere radius must be > 0");
+                    }
+                }
+                Shape::Capsule { radius, height } => {
+                    if !radius.is_finite() || *radius <= 0.0 {
+                        bad("capsule radius must be > 0");
+                    }
+                    if !height.is_finite() || *height <= 0.0 {
+                        bad("capsule height must be > 0");
+                    }
+                }
+                Shape::Mesh { mesh } => {
+                    if !rel(&mesh.path) {
+                        bad("shape mesh.path must be relative without ..");
+                    }
+                }
+            }
         }
-        Component::AudioSource { volume, .. } => bad(volume),
+        Component::AudioSource { clip, volume, .. } => {
+            if !rel(&clip.path) {
+                bad("clip.path must be a relative path without ..");
+            }
+            if volume.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+                bad("volume must be in [0, 1]");
+            }
+        }
+        Component::Script { module, entry, .. } => {
+            if !rel(module) || !module.ends_with(".wasm") {
+                bad("module must be a relative path ending in .wasm");
+            }
+            if entry.as_ref().is_some_and(|e| e.is_empty()) {
+                bad("entry must not be empty");
+            }
+        }
     }
 }
 
+fn wasset(h: &mut Sha256, a: &AssetRef) {
+    wstr(h, &a.path);
+    wopt_str(h, &a.sha256);
+}
+fn entity_canonical_bytes(e: &Entity) -> Vec<u8> {
+    serde_json::to_vec(e).unwrap_or_default()
+}
 fn wu64(h: &mut Sha256, v: u64) {
     h.update(v.to_be_bytes());
 }
@@ -538,7 +670,7 @@ fn write_component(h: &mut Sha256, c: &Component) {
             receive_shadow,
         } => {
             h.update(b"mesh_renderer\0");
-            wstr(h, mesh);
+            wasset(h, mesh);
             wstr(h, material);
             wopt_bool(h, cast_shadow);
             wopt_bool(h, receive_shadow);
@@ -600,9 +732,9 @@ fn write_component(h: &mut Sha256, c: &Component) {
             wopt_f64(h, mass_kg);
             wopt_str(h, physics_material);
             match shape {
-                Shape::Box { half_extents } => {
+                Shape::Box { size } => {
                     h.update(b"box\0");
-                    for v in half_extents {
+                    for v in size {
                         wf64(h, *v);
                     }
                 }
@@ -617,7 +749,7 @@ fn write_component(h: &mut Sha256, c: &Component) {
                 }
                 Shape::Mesh { mesh } => {
                     h.update(b"mesh\0");
-                    wstr(h, mesh);
+                    wasset(h, mesh);
                 }
             }
             wopt_str(h, collision_layer);
@@ -629,15 +761,26 @@ fn write_component(h: &mut Sha256, c: &Component) {
             spatial,
         } => {
             h.update(b"audio_source\0");
-            wstr(h, clip);
+            wasset(h, clip);
             wopt_f64(h, volume);
             wopt_bool(h, r#loop);
             wopt_bool(h, spatial);
         }
-        Component::Script { module, entry } => {
+        Component::Script {
+            module,
+            entry,
+            properties,
+        } => {
             h.update(b"script\0");
             wstr(h, module);
             wopt_str(h, entry);
+            match properties {
+                None => h.update([0u8]),
+                Some(props) => {
+                    h.update([1u8]);
+                    wstr(h, &serde_json::to_string(props).unwrap_or_default());
+                }
+            }
         }
     }
 }
@@ -659,8 +802,11 @@ mod tests {
         let mut child = entity("child");
         child.parent = Some(EntityId::from_raw("root"));
         child.components.push(Component::MeshRenderer {
-            mesh: "assets/cube.glb".into(),
-            material: "assets/mat.json".into(),
+            mesh: AssetRef {
+                path: "assets/cube.glb".into(),
+                sha256: None,
+            },
+            material: "assets/mat.material.json".into(),
             cast_shadow: None,
             receive_shadow: None,
         });
@@ -744,7 +890,7 @@ mod tests {
         });
         assert_eq!(
             codes(&Scene::from_entities(vec![e])),
-            vec!["SCENE_COMPONENT_NON_FINITE"]
+            vec!["SCENE_COMPONENT_INVALID"]
         );
     }
 
@@ -802,14 +948,95 @@ mod tests {
             body_type: BodyType::Static,
             mass_kg: None,
             physics_material: None,
-            shape: Shape::Box {
-                half_extents: [1.0; 3],
-            },
+            shape: Shape::Box { size: [1.0; 3] },
             collision_layer: None,
         };
         let json = serde_json::to_string(&c).unwrap_or_default();
         assert!(json.contains("\"type\":\"rigid_body\""), "{json}");
         assert!(json.contains("\"body_type\":\"static\""), "{json}");
         assert!(json.contains("\"kind\":\"box\""), "{json}");
+        assert!(json.contains("\"size\":[1.0,1.0,1.0]"), "{json}");
+    }
+    #[test]
+    fn rejects_out_of_domain_component_values() {
+        let mut cam = entity("cam");
+        cam.components.push(Component::Camera {
+            projection: Projection::Perspective,
+            fov_deg: Some(200.0),
+            ortho_size: None,
+            near: 10.0,
+            far: 1.0,
+            main: None,
+        });
+        assert_eq!(codes(&Scene::from_entities(vec![cam])).len(), 2);
+        let mut body = entity("body");
+        body.components.push(Component::RigidBody {
+            body_type: BodyType::Dynamic,
+            mass_kg: Some(0.0),
+            physics_material: None,
+            shape: Shape::Sphere { radius: -1.0 },
+            collision_layer: None,
+        });
+        assert_eq!(codes(&Scene::from_entities(vec![body])).len(), 2);
+        let mut snd = entity("snd");
+        snd.components.push(Component::AudioSource {
+            clip: AssetRef {
+                path: "a.ogg".into(),
+                sha256: None,
+            },
+            volume: Some(2.0),
+            r#loop: None,
+            spatial: None,
+        });
+        assert_eq!(codes(&Scene::from_entities(vec![snd])).len(), 1);
+    }
+
+    #[test]
+    fn rejects_non_normalized_quaternion() {
+        let mut e = entity("e");
+        e.transform.rotation = [0.0, 0.0, 0.0, 2.0];
+        assert_eq!(
+            codes(&Scene::from_entities(vec![e])),
+            vec!["SCENE_TRANSFORM_ROTATION_INVALID"]
+        );
+    }
+
+    #[test]
+    fn hash_order_independent_even_with_duplicate_ids() {
+        let (mut a, mut b) = (entity("root"), entity("root"));
+        a.transform.position[0] = 1.0;
+        b.transform.position[0] = 2.0;
+        let s1 = Scene::from_entities(vec![a.clone(), b.clone()]);
+        let s2 = Scene::from_entities(vec![b, a]);
+        assert_eq!(s1.revision_hash(), s2.revision_hash());
+    }
+
+    #[test]
+    fn cycle_reports_only_members_and_pointer_uses_index() {
+        let (mut child, mut a, mut b) = (entity("child"), entity("a"), entity("b"));
+        child.parent = Some(EntityId::from_raw("a"));
+        a.parent = Some(EntityId::from_raw("b"));
+        b.parent = Some(EntityId::from_raw("a"));
+        let diags = Scene::from_entities(vec![child, a, b]).validate();
+        let cycles: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == "SCENE_HIERARCHY_CYCLE")
+            .collect();
+        assert_eq!(cycles.len(), 2);
+        assert!(cycles.iter().all(|d| !d.message.contains("child")));
+        assert!(cycles.iter().all(|d| d
+            .json_pointer
+            .as_deref()
+            .is_some_and(|p| p == "/entities/1" || p == "/entities/2")));
+    }
+
+    #[test]
+    fn partial_transform_deserializes_with_ir_defaults() {
+        let e: Entity =
+            serde_json::from_str(r#"{"id":"e","transform":{"position":[1,2,3]},"components":[]}"#)
+                .unwrap_or_else(|_| entity("fallback"));
+        assert_eq!(e.transform.position, [1.0, 2.0, 3.0]);
+        assert_eq!(e.transform.rotation, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(e.transform.scale, [1.0; 3]);
     }
 }
