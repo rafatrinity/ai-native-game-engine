@@ -125,6 +125,7 @@ version = "0.1.0"
 dependencies = [
  "engine-ir",
  "engine-physics",
+ "engine-runtime",
  "jsonschema",
  "serde_json",
 ]
