@@ -912,6 +912,150 @@ mod tests {
         );
     }
 
+
+    fn test_project() -> (String, std::path::PathBuf, TestProjectCleanup) {
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = format!(".mcp-test-project-{}-{nonce}", std::process::id());
+        let root = std::path::PathBuf::from(&dir);
+        assert!(fs::create_dir(&root).is_ok());
+        let cleanup = TestProjectCleanup(root.clone());
+        let scene_dir = root.join("scenes");
+        assert!(fs::create_dir(&scene_dir).is_ok());
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        let physics = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60}}"#;
+        assert!(fs::write(root.join("project.toml"), manifest).is_ok());
+        assert!(fs::write(scene_dir.join("main.scene.json"), scene).is_ok());
+        assert!(fs::write(root.join("world.physics.json"), physics).is_ok());
+        (dir, root, cleanup)
+    }
+
+    #[test]
+    fn invalid_projects_scenes_and_inputs_fail_with_structured_errors() {
+        let (dir, root, _cleanup) = test_project();
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall",
+            "seed": 42,
+            "dt": 0.0166667,
+            "ticks": 4
+        });
+
+        let unsupported_input = dispatch_tool(
+            "physics_step",
+            json!({
+                "contract_version": 1,
+                "project_path": dir,
+                "scene_id": "main_hall",
+                "seed": 42,
+                "dt": 0.0166667,
+                "ticks": 4,
+                "inputs": [{"tick": 0, "action": "jump"}]
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(unsupported_input["code"], "PHYSICS_UNSUPPORTED_INPUT");
+
+        let missing_scene = dispatch_tool(
+            "physics_step",
+            json!({
+                "contract_version": 1,
+                "project_path": dir,
+                "scene_id": "missing_scene",
+                "seed": 42,
+                "dt": 0.0166667,
+                "ticks": 4
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(missing_scene["code"], "PHYSICS_SCENE_NOT_FOUND");
+
+        let empty_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), empty_scene).is_ok());
+        let no_bodies = dispatch_tool("physics_step", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(no_bodies["code"], "PHYSICS_NO_BODIES");
+        assert!(validate_schema(MCP_ERROR, &no_bodies).is_ok());
+
+        assert!(fs::write(root.join("project.toml"), "schema_version = 1\n").is_ok());
+        let validation = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .unwrap_or(Value::Null);
+        assert_eq!(validation["valid"], false);
+        assert!(!validation["diagnostics"].as_array().unwrap_or(&Vec::new()).is_empty());
+
+        let invalid_project = dispatch_tool("physics_step", request)
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(invalid_project["code"], "IR_SCHEMA_VIOLATION");
+        assert!(validate_schema(MCP_ERROR, &invalid_project).is_ok());
+    }
+
+    #[test]
+    fn unsafe_and_missing_project_paths_are_rejected() {
+        for path in ["/etc", "../outside-project"] {
+            let error = dispatch_tool(
+                "project_validate",
+                json!({"contract_version": 1, "project_path": path, "strict": false}),
+            )
+            .err()
+            .unwrap_or(Value::Null);
+            assert_eq!(error["code"], "IR_INVALID_PROJECT_PATH");
+            assert!(validate_schema(MCP_ERROR, &error).is_ok());
+        }
+
+        let missing = dispatch_tool(
+            "project_validate",
+            json!({
+                "contract_version": 1,
+                "project_path": ".mcp-no-such-project",
+                "strict": false
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(missing["code"], "IR_PROJECT_NOT_FOUND");
+        assert!(validate_schema(MCP_ERROR, &missing).is_ok());
+    }
+
+    #[test]
+    fn rpc_reports_parse_invalid_request_and_unknown_method() {
+        let input = concat!(
+            "not-json\n",
+            "{}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"not/a/method\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        );
+        let mut output = Vec::new();
+        assert!(serve_stdio(Cursor::new(input), &mut output).is_ok());
+        let text = String::from_utf8(output).unwrap_or_default();
+        let values: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0]["error"]["code"], -32700);
+        assert_eq!(values[1]["error"]["code"], -32600);
+        assert_eq!(values[2]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn project_hash_is_stable_and_content_sensitive() {
+        let mut first = BTreeMap::new();
+        first.insert("project.toml".to_owned(), b"version=1".to_vec());
+        first.insert("scenes/main.scene.json".to_owned(), b"{}".to_vec());
+        let second = first.clone();
+        assert_eq!(hash_project(&first), hash_project(&second));
+        first.insert("scenes/main.scene.json".to_owned(), b"{\"changed\":true}".to_vec());
+        assert_ne!(hash_project(&first), hash_project(&second));
+    }
+
     #[test]
     fn stdio_supports_initialize_tools_and_graceful_eof() {
         let input=concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n","{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n","{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{}}}\n");
