@@ -1062,6 +1062,107 @@ mod tests {
         assert_ne!(hash_project(&first), hash_project(&second));
     }
 
+
+    #[test]
+    fn physics_world_selection_and_body_types_fail_closed() {
+        let (dir, root, _cleanup) = test_project();
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall",
+            "seed": 42,
+            "dt": 0.0166667,
+            "ticks": 4
+        });
+        let kinematic_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0]},"components":[{"type":"rigid_body","body_type":"kinematic","shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), kinematic_scene).is_ok());
+        let kinematic = dispatch_tool("physics_step", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(kinematic["code"], "PHYSICS_UNSUPPORTED_BODY_TYPE");
+
+        let dynamic_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), dynamic_scene).is_ok());
+        let second_physics = r#"{"schema_version":1,"world":{"id":"other","gravity":[0.0,0.0,0.0]},"tick":{"rate_hz":60}}"#;
+        assert!(fs::write(root.join("other.physics.json"), second_physics).is_ok());
+        let ambiguous = dispatch_tool("physics_step", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(ambiguous["code"], "PHYSICS_AMBIGUOUS_WORLD");
+
+        assert!(fs::remove_file(root.join("other.physics.json")).is_ok());
+        assert!(fs::remove_file(root.join("world.physics.json")).is_ok());
+        let no_physics_document = dispatch_tool("physics_step", request);
+        assert!(no_physics_document.is_ok());
+    }
+
+    #[test]
+    fn project_loading_parse_failures_are_structured() {
+        let (dir, root, _cleanup) = test_project();
+        assert!(fs::remove_file(root.join("project.toml")).is_ok());
+        let missing = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(missing["code"], "IR_PROJECT_MANIFEST_MISSING");
+
+        assert!(fs::write(root.join("project.toml"), "[broken\n").is_ok());
+        let invalid_toml = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(invalid_toml["code"], "IR_PARSE_ERROR");
+
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        assert!(fs::write(root.join("project.toml"), manifest).is_ok());
+        assert!(fs::write(root.join("scenes/main.scene.json"), "{").is_ok());
+        let invalid_json = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir, "strict": false}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(invalid_json["code"], "IR_PARSE_ERROR");
+        assert!(validate_schema(MCP_ERROR, &invalid_json).is_ok());
+    }
+
+    #[test]
+    fn vector3_defaults_and_errors_include_context() {
+        assert!(vec3(None, [1.0, 2.0, 3.0], "scene.json", "/position").is_ok());
+        let wrong_length = vec3(
+            Some(&json!([1.0, 2.0])),
+            [0.0, 0.0, 0.0],
+            "scenes/main.scene.json",
+            "/entities/0/transform/position",
+        )
+        .err();
+        assert_eq!(
+            wrong_length.as_ref().map(|error| error.code.as_ref()),
+            Some("PHYSICS_INVALID_TRANSFORM")
+        );
+        assert_eq!(
+            wrong_length.as_ref().and_then(|error| error.file.as_deref()),
+            Some("scenes/main.scene.json")
+        );
+        assert_eq!(
+            wrong_length
+                .as_ref()
+                .and_then(|error| error.json_pointer.as_deref()),
+            Some("/entities/0/transform/position")
+        );
+        let wrong_type = vec3(
+            Some(&json!([1.0, "bad", 3.0])),
+            [0.0, 0.0, 0.0],
+            "world.physics.json",
+            "/world/gravity",
+        );
+        assert!(wrong_type.is_err());
+    }
+
     #[test]
     fn stdio_supports_initialize_tools_and_graceful_eof() {
         let input=concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n","{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n","{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{}}}\n");
