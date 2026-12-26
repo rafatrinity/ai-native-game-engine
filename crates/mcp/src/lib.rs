@@ -270,6 +270,14 @@ fn physics_step(request: &Value) -> Result<Value,ToolError> {
         "entity_id":id.as_str(),"position":body.position().to_array(),
         "rotation":rotations.get(id.as_str()).cloned().unwrap_or(json!([0.0,0.0,0.0,1.0]))
     })).collect();
+    let mut hash_input=world.canonical_bytes();
+    hash_input.extend_from_slice(hash_project(&loaded.raw).as_bytes());
+    hash_input.extend_from_slice(scene_id.as_bytes());
+    for (id,rotation) in &rotations {
+        hash_input.extend_from_slice(id.as_bytes());
+        hash_input.extend_from_slice(rotation.to_string().as_bytes());
+    }
+    let state_hash=sha256_prefixed(&hash_input);
     let diagnostics:Vec<Value>=report.diagnostics.iter().map(|d|json!({
         "code":d.code,"severity":"error","file":null,"line":null,"json_pointer":null,
         "message":d.message,"suggestion":"Reduza dt ou corrija o estado inicial do corpo.","retryable":false
@@ -296,7 +304,7 @@ pub fn serve_stdio<R:BufRead,W:Write>(reader:R,mut writer:W)->std::io::Result<()
 fn rpc(message:Value)->Option<Value> {
     let id=message.get("id").cloned();
     if message.get("jsonrpc").and_then(Value::as_str)!=Some("2.0") || message.get("method").and_then(Value::as_str).is_none() {
-        return id.map(|id|json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid Request"}}));
+        return Some(json!({"jsonrpc":"2.0","id":id.unwrap_or(Value::Null),"error":{"code":-32600,"message":"Invalid Request"}}));
     }
     let method=message.get("method").and_then(Value::as_str).unwrap_or("");
     let params=message.get("params").cloned().unwrap_or_else(||json!({}));
