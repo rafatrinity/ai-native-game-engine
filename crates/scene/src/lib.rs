@@ -363,6 +363,13 @@ impl Scene {
                     ));
                 }
             }
+            if e.name.as_ref().is_some_and(|n| n.is_empty()) {
+                out.push(error(
+                    "SCENE_ENTITY_NAME_INVALID",
+                    i,
+                    format!("entity '{id}' name must not be empty"),
+                ));
+            }
             validate_transform(e, i, &mut out);
             for (ci, c) in e.components.iter().enumerate() {
                 validate_component(e, i, ci, c, &mut out);
@@ -497,6 +504,35 @@ fn validate_transform(e: &Entity, index: usize, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `relativePath` do IR v1: charset restrito, sem absoluto nem `..`.
+pub fn is_valid_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+/// `sha256` do IR v1: `sha256:` + 64 hex minúsculos.
+pub fn is_valid_sha256(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    })
+}
+
+fn validate_asset_ref(a: &AssetRef, what: &str, bad: &mut impl FnMut(&str)) {
+    if !is_valid_relative_path(&a.path) {
+        bad(&format!("{what}.path must be a valid relativePath"));
+    }
+    if a.sha256.as_ref().is_some_and(|h| !is_valid_sha256(h)) {
+        bad(&format!("{what}.sha256 must match sha256:<64 hex>"));
+    }
+}
+
 fn validate_component(
     e: &Entity,
     index: usize,
@@ -514,14 +550,10 @@ fn validate_component(
         d.json_pointer = Some(format!("/entities/{index}/components/{ci}"));
         out.push(d);
     };
-    let rel = |path: &str| {
-        !path.is_empty() && !path.starts_with('/') && !path.split('/').any(|seg| seg == "..")
-    };
+    let rel = is_valid_relative_path;
     match c {
         Component::MeshRenderer { mesh, material, .. } => {
-            if !rel(&mesh.path) {
-                bad("mesh.path must be a relative path without ..");
-            }
+            validate_asset_ref(mesh, "mesh", &mut bad);
             if !rel(material) || !material.ends_with(".material.json") {
                 bad("material must be a relative path ending in .material.json");
             }
@@ -569,7 +601,25 @@ fn validate_component(
                 bad("angle_deg must be in (0, 180]");
             }
         }
-        Component::RigidBody { mass_kg, shape, .. } => {
+        Component::RigidBody {
+            mass_kg,
+            physics_material,
+            shape,
+            collision_layer,
+            ..
+        } => {
+            if physics_material
+                .as_ref()
+                .is_some_and(|v| !is_valid_entity_id(v))
+            {
+                bad("physics_material must be a stableId");
+            }
+            if collision_layer
+                .as_ref()
+                .is_some_and(|v| !is_valid_entity_id(v))
+            {
+                bad("collision_layer must be a stableId");
+            }
             if mass_kg.is_some_and(|v| !v.is_finite() || v <= 0.0) {
                 bad("mass_kg must be > 0");
             }
@@ -592,17 +642,11 @@ fn validate_component(
                         bad("capsule height must be > 0");
                     }
                 }
-                Shape::Mesh { mesh } => {
-                    if !rel(&mesh.path) {
-                        bad("shape mesh.path must be relative without ..");
-                    }
-                }
+                Shape::Mesh { mesh } => validate_asset_ref(mesh, "shape.mesh", &mut bad),
             }
         }
         Component::AudioSource { clip, volume, .. } => {
-            if !rel(&clip.path) {
-                bad("clip.path must be a relative path without ..");
-            }
+            validate_asset_ref(clip, "clip", &mut bad);
             if volume.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
                 bad("volume must be in [0, 1]");
             }
@@ -1038,5 +1082,35 @@ mod tests {
         assert_eq!(e.transform.position, [1.0, 2.0, 3.0]);
         assert_eq!(e.transform.rotation, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(e.transform.scale, [1.0; 3]);
+    }
+    #[test]
+    fn rejects_bad_asset_refs_stable_ids_and_empty_name() {
+        let mut e = entity("e");
+        e.name = Some(String::new());
+        e.components.push(Component::MeshRenderer {
+            mesh: AssetRef {
+                path: "bad path.glb".into(),
+                sha256: Some("sha256:abc".into()),
+            },
+            material: "m.material.json".into(),
+            cast_shadow: None,
+            receive_shadow: None,
+        });
+        e.components.push(Component::RigidBody {
+            body_type: BodyType::Static,
+            mass_kg: None,
+            physics_material: Some("Invalid ID".into()),
+            shape: Shape::Sphere { radius: 1.0 },
+            collision_layer: Some("1bad".into()),
+        });
+        let found = codes(&Scene::from_entities(vec![e]));
+        assert!(found.contains(&"SCENE_ENTITY_NAME_INVALID".to_string()));
+        assert_eq!(
+            found
+                .iter()
+                .filter(|c| *c == "SCENE_COMPONENT_INVALID")
+                .count(),
+            4
+        );
     }
 }
