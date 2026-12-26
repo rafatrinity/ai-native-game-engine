@@ -204,9 +204,9 @@ fn vec3(value: Option<&Value>, default: [f64;3]) -> Result<Vec3,ToolError> {
     let Some(a) = value.and_then(Value::as_array) else { return Ok(Vec3::new(default[0],default[1],default[2])); };
     if a.len()!=3 { return Err(ToolError::new("PHYSICS_INVALID_TRANSFORM","Vector3 exige três componentes.",None)); }
     let mut v=[0.0;3];
-    for i in 0..3 {
-        v[i]=a[i].as_f64().ok_or_else(||ToolError::new("PHYSICS_INVALID_TRANSFORM","Componente de Vector3 inválida.",None))?;
-        if !v[i].is_finite() { return Err(ToolError::new("PHYSICS_INVALID_TRANSFORM","Transform não finito.",None)); }
+    for (index,component) in a.iter().enumerate() {
+        v[index]=component.as_f64().ok_or_else(||ToolError::new("PHYSICS_INVALID_TRANSFORM","Componente de Vector3 inválida.",None))?;
+        if !v[index].is_finite() { return Err(ToolError::new("PHYSICS_INVALID_TRANSFORM","Transform não finito.",None)); }
     }
     Ok(Vec3::new(v[0],v[1],v[2]))
 }
@@ -232,13 +232,21 @@ fn physics_step(request: &Value) -> Result<Value,ToolError> {
         .ok_or_else(||ToolError::new("PHYSICS_SCENE_NOT_FOUND",format!("Cena '{scene_id}' não declarada no manifesto."),Some("Use um scene_id declarado em project.toml.")))?;
     let scene_path=scene_entry.get("path").and_then(Value::as_str).ok_or_else(||ToolError::new("IR_PROJECT_INVALID","Cena sem path no manifesto.",None))?;
     let scene=loaded.project.documents.get(scene_path).ok_or_else(||ToolError::new("IR_SCENE_NOT_FOUND",format!("Documento de cena ausente: {scene_path}."),None))?;
+    let physics_documents:Vec<&Value>=loaded.project.documents.iter()
+        .filter(|(file,_)|DocumentKind::from_path(file)==Some(DocumentKind::Physics))
+        .map(|(_,document)|document).collect();
+    if physics_documents.len()>1 {
+        return Err(ToolError::new("PHYSICS_AMBIGUOUS_WORLD","O projeto contém mais de um documento de física; não há seleção de mundo definida.",Some("Mantenha um único documento .physics.json nesta fatia.")));
+    }
     let mut gravity=Vec3::ZERO;
-    for (file,doc) in &loaded.project.documents {
-        if DocumentKind::from_path(file)==Some(DocumentKind::Physics) {
-            if let Some(world)=doc.get("world") { gravity=vec3(world.get("gravity"),[0.0,0.0,0.0])?; break; }
+    let mut substeps=1_u32;
+    if let Some(document)=physics_documents.first() {
+        if let Some(world_config)=document.get("world") { gravity=vec3(world_config.get("gravity"),[0.0,0.0,0.0])?; }
+        if let Some(value)=document.pointer("/tick/substeps").and_then(Value::as_u64) {
+            substeps=u32::try_from(value).map_err(|_|ToolError::new("PHYSICS_INVALID_SUBSTEPS","substeps excede u32.",None))?;
         }
     }
-    let mut world=World::new(gravity,dt,1,seed).map_err(|e|ToolError::new("PHYSICS_INVALID_WORLD",e.to_string(),None))?;
+    let mut world=World::new(gravity,dt,substeps,seed).map_err(|e|ToolError::new("PHYSICS_INVALID_WORLD",e.to_string(),None))?;
     let mut rotations:BTreeMap<String,Value>=BTreeMap::new();
     let entities=scene.get("entities").and_then(Value::as_array).ok_or_else(||ToolError::new("IR_SCENE_INVALID","Cena sem entities.",None))?;
     for entity in entities {
