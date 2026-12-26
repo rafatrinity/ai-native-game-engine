@@ -37,14 +37,12 @@ impl fmt::Display for BodyId {
 /// Verifica se `value` casa exatamente com `^[a-z][a-z0-9_-]{0,63}$`.
 pub fn is_valid_stable_id(value: &str) -> bool {
     let bytes = value.as_bytes();
-    let Some(&first) = bytes.first() else {
+    let Some((&first, rest)) = bytes.split_first() else {
         return false;
     };
     if bytes.len() > MAX_BODY_ID_LEN || !first.is_ascii_lowercase() {
         return false;
     }
-    bytes
-        .iter()
-        .skip(1)
+    rest.iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
