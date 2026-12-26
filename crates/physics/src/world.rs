@@ -59,6 +59,12 @@ impl World {
         if !(MIN_SUBSTEPS..=MAX_SUBSTEPS).contains(&substeps) {
             return Err(PhysicsError::InvalidSubsteps { substeps });
         }
+        // dt subnormal dividido pelos substeps pode underflow para 0.0,
+        // o que simularia sem avançar fisicamente e sem diagnóstico.
+        let sub_dt = dt / f64::from(substeps);
+        if !sub_dt.is_finite() || sub_dt <= 0.0 {
+            return Err(PhysicsError::InvalidDt { dt });
+        }
         Ok(Self {
             gravity,
             dt,
@@ -123,11 +129,6 @@ impl World {
         &self.rng
     }
 
-    /// Retorna referência mutável ao gerador determinístico do mundo.
-    pub fn rng_mut(&mut self) -> &mut DeterministicRng {
-        &mut self.rng
-    }
-
     /// Retorna o contador atual de ticks simulados.
     pub fn tick(&self) -> u64 {
         self.tick
@@ -154,18 +155,36 @@ impl World {
                 magnitude: max_magnitude,
             });
         }
-        let body = self
-            .bodies
-            .get_mut(body_id)
-            .ok_or_else(|| PhysicsError::BodyNotFound {
-                id: body_id.as_str().to_string(),
-            })?;
+        let (velocity, inv_mass) = {
+            let body = self
+                .bodies
+                .get(body_id)
+                .ok_or_else(|| PhysicsError::BodyNotFound {
+                    id: body_id.as_str().to_string(),
+                })?;
+            (body.velocity(), body.inv_mass())
+        };
+        let rng_state_before = self.rng.state();
         let impulse = Vec3::new(
             self.rng.next_f64_signed() * max_magnitude,
             self.rng.next_f64_signed() * max_magnitude,
             self.rng.next_f64_signed() * max_magnitude,
         );
-        body.apply_impulse(impulse)
+        // Overflow detectado antes de mutar: nem o corpo nem o RNG avancam.
+        let candidate = velocity + impulse.scale(inv_mass);
+        if !candidate.is_finite() {
+            self.rng = DeterministicRng::from_state(rng_state_before);
+            return Err(PhysicsError::NonFiniteVector {
+                field: "velocity",
+                value: candidate.to_array(),
+            });
+        }
+        match self.bodies.get_mut(body_id) {
+            Some(body) => body.apply_impulse(impulse),
+            None => Err(PhysicsError::BodyNotFound {
+                id: body_id.as_str().to_string(),
+            }),
+        }
     }
 
     /// Avança a simulação em até `ticks` passos fixos usando Euler semi-implícito.
@@ -189,6 +208,13 @@ impl World {
             });
         }
 
+        if self.tick.checked_add(ticks).is_none() {
+            return Err(PhysicsError::TickOverflow {
+                tick: self.tick,
+                requested: ticks,
+            });
+        }
+
         let sub_dt = self.dt / f64::from(self.substeps);
         let mut ticks_simulated = 0_u64;
 
@@ -198,8 +224,8 @@ impl World {
                     body.integrate_substep(self.gravity, sub_dt);
                 }
             }
-            self.tick = self.tick.saturating_add(1);
-            ticks_simulated = ticks_simulated.saturating_add(1);
+            self.tick += 1;
+            ticks_simulated += 1;
 
             let diagnostics = self.collect_non_finite_diagnostics();
             if !diagnostics.is_empty() {
@@ -319,6 +345,24 @@ impl World {
             return Err(invalid_state(format!(
                 "linha inesperada após fim do estado: '{extra}'"
             )));
+        }
+
+        // Consistência halted <-> evidência: estado interrompido sem nenhum
+        // valor não-finito declararia falha sem diagnóstico correspondente.
+        let diagnostics = world.collect_non_finite_diagnostics();
+        if halted && diagnostics.is_empty() {
+            return Err(invalid_state(
+                "halted=1 sem nenhum valor não-finito nos corpos",
+            ));
+        }
+        if !halted && !diagnostics.is_empty() {
+            return Err(invalid_state("halted=0 com valor não-finito nos corpos"));
+        }
+
+        // Representação estritamente canônica: reserializar precisa
+        // reproduzir a entrada byte a byte.
+        if world.canonical_state() != input {
+            return Err(invalid_state("representação não canônica do estado"));
         }
 
         Ok(world)

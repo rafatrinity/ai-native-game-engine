@@ -327,6 +327,15 @@ fn canonical_round_trip_preserves_hash_and_continuation() -> Result<(), PhysicsE
         Vec3::ZERO,
         4.0,
     )?)?;
+    // Corpo estático (inv_mass = 0) também precisa sobreviver ao round-trip.
+    let id_static = BodyId::new("chao")?;
+    let static_pos = Vec3::new(0.0, -1.0, 0.0);
+    world.insert_body(Body::from_inv_mass(
+        id_static.clone(),
+        static_pos,
+        Vec3::ZERO,
+        0.0,
+    )?)?;
     world.apply_seeded_impulse(&id_a, 5.0)?;
     let _ = world.step(30)?;
 
@@ -343,6 +352,17 @@ fn canonical_round_trip_preserves_hash_and_continuation() -> Result<(), PhysicsE
     let r1 = world.step(45)?;
     let r2 = restored.step(45)?;
     assert_eq!(r1.state_hash, r2.state_hash);
+
+    // O corpo estático restaurado continua imóvel e com inv_mass == 0.
+    for w in [&world, &restored] {
+        let body = w.get_body(&id_static);
+        assert!(body.is_some(), "corpo estático sumiu após round-trip");
+        if let Some(body) = body {
+            assert_eq!(body.position(), static_pos);
+            assert_eq!(body.velocity(), Vec3::ZERO);
+            assert_eq!(body.inv_mass(), 0.0);
+        }
+    }
 
     // Caso negativo: estado adulterado com cabeçalho errado é rejeitado.
     let corrupted = serialized.replacen("engine-physics-state-v1", "bad-header", 1);
@@ -361,4 +381,99 @@ fn canonical_round_trip_preserves_hash_and_continuation() -> Result<(), PhysicsE
         Err(PhysicsError::InvalidState { .. })
     ));
     Ok(())
+}
+
+#[test]
+fn tick_overflow_is_rejected_without_mutating_state() -> Result<(), PhysicsError> {
+    let mut world = World::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0, 1, 7)?;
+    let id = BodyId::new("box")?;
+    world.insert_body(Body::new(id, Vec3::ZERO, Vec3::ZERO, 1.0)?)?;
+    let serialized = world.canonical_state();
+    let at_max = serialized.replacen("tick=0", &format!("tick={}", u64::MAX), 1);
+    let mut restored = World::from_canonical_state(&at_max)?;
+    let hash_before = restored.state_hash();
+    assert!(matches!(
+        restored.step(1),
+        Err(PhysicsError::TickOverflow { .. })
+    ));
+    // Estado intacto: nem tick nem hash mudaram.
+    assert_eq!(restored.tick(), u64::MAX);
+    assert_eq!(restored.state_hash(), hash_before);
+    Ok(())
+}
+
+#[test]
+fn halted_state_without_non_finite_evidence_is_rejected() -> Result<(), PhysicsError> {
+    let mut world = World::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0, 1, 7)?;
+    let id = BodyId::new("box")?;
+    world.insert_body(Body::new(id, Vec3::ZERO, Vec3::ZERO, 1.0)?)?;
+    let serialized = world.canonical_state();
+    let inconsistent = serialized.replacen("halted=0", "halted=1", 1);
+    assert!(matches!(
+        World::from_canonical_state(&inconsistent),
+        Err(PhysicsError::InvalidState { .. })
+    ));
+    // Representação não canônica (inteiro com zero à esquerda) também é rejeitada.
+    let non_canonical = serialized.replacen("tick=0", "tick=00", 1);
+    assert!(matches!(
+        World::from_canonical_state(&non_canonical),
+        Err(PhysicsError::InvalidState { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn subnormal_dt_with_zero_substep_is_rejected() {
+    // dt = menor subnormal positivo; dividido por 64 underflow para 0.0.
+    let dt = f64::from_bits(1);
+    assert!(matches!(
+        World::new(Vec3::ZERO, dt, 64, 0),
+        Err(PhysicsError::InvalidDt { .. })
+    ));
+    // dt = 64 ulps com 64 substeps => sub_dt = 1 ulp, válido.
+    let dt_ok = f64::from_bits(64);
+    assert!(World::new(Vec3::ZERO, dt_ok, 64, 0).is_ok());
+}
+
+#[test]
+fn sha256_padding_boundaries_match_known_vectors() {
+    // Vetores conferidos contra implementação de referência (hashlib).
+    let cases: [(usize, &str); 6] = [
+        (
+            55,
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        ),
+        (
+            56,
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+        ),
+        (
+            63,
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+        ),
+        (
+            64,
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        ),
+        (
+            65,
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0",
+        ),
+        (
+            128,
+            "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e",
+        ),
+    ];
+    for (len, expected) in cases {
+        let data = vec![b'a'; len];
+        assert_eq!(sha256_hex(&data), expected, "comprimento {len}");
+    }
+}
+
+#[test]
+fn body_id_length_boundaries() {
+    assert!(BodyId::new("a").is_ok());
+    assert!(BodyId::new(&"a".repeat(64)).is_ok());
+    assert!(BodyId::new(&"a".repeat(65)).is_err());
+    assert!(BodyId::new("").is_err());
 }

@@ -84,6 +84,13 @@ pub enum PhysicsError {
         /// Tick em que a simulação foi interrompida.
         tick: u64,
     },
+    /// Overflow do contador de ticks ao tentar avançar a simulação.
+    TickOverflow {
+        /// Tick atual do mundo.
+        tick: u64,
+        /// Quantidade de ticks solicitada.
+        requested: u64,
+    },
     /// Falha ao desserializar o estado canônico.
     InvalidState {
         /// Motivo da rejeição.
@@ -131,6 +138,12 @@ impl fmt::Display for PhysicsError {
                 write!(
                     f,
                     "magnitude inválida ({magnitude}): deve ser finita e >= 0"
+                )
+            }
+            Self::TickOverflow { tick, requested } => {
+                write!(
+                    f,
+                    "overflow do contador de ticks: tick atual {tick} + {requested} solicitado(s) excede u64::MAX"
                 )
             }
             Self::DuplicateBody { id } => {
