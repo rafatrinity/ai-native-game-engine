@@ -54,9 +54,9 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.94"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "194a8d183835329f39147f88da0e3c5ef20ede9034be0354e340b6fdd8ec539a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -436,8 +436,10 @@ dependencies = [
 name = "engine-scene"
 version = "0.1.0"
 dependencies = [
- "engine-core",
  "engine-ir",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
