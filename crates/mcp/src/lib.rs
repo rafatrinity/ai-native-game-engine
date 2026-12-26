@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
-use engine_ir::{parse_and_validate, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
+use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
 use engine_physics::{sha256_prefixed, Body, BodyId, Vec3, World};
 use serde_json::{json, Value};
 
@@ -46,6 +46,11 @@ impl ToolError {
     }
 }
 
+fn error_value(error: ToolError) -> Value {
+    let value = error.value();
+    if validate_schema(MCP_ERROR, &value).is_ok() { value } else { ToolError::new("INTERNAL_ERROR_SCHEMA_INVALID", "O erro interno não satisfez error.schema.json.", None).value() }
+}
+
 fn io_error(error: impl std::fmt::Display) -> ToolError {
     ToolError::new("INTERNAL_IO_ERROR", error.to_string(), Some("Verifique o caminho do projeto e as permissões de leitura."))
 }
@@ -85,31 +90,30 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let (request_schema, response_schema) = match name {
         "project_validate" => (PROJECT_REQUEST, PROJECT_RESPONSE),
         "physics_step" => (PHYSICS_REQUEST, PHYSICS_RESPONSE),
-        "scene_patch" => return Err(ToolError::new("SCENE_NOT_IMPLEMENTED","scene_patch não faz parte da fatia 1.",Some("Aguarde a fatia de escrita atômica.")).value()),
-        "shader_check" => return Err(ToolError::new("SHADER_NOT_IMPLEMENTED","shader_check não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")).value()),
-        "render_capture" => return Err(ToolError::new("RENDER_NOT_IMPLEMENTED","render_capture não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")).value()),
-        "regression_diff" => return Err(ToolError::new("REGRESSION_NOT_IMPLEMENTED","regression_diff não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")).value()),
-        "export_build" => return Err(ToolError::new("EXPORT_NOT_IMPLEMENTED","export_build não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")).value()),
-        _ => return Err(ToolError::new("INTERNAL_UNKNOWN_TOOL",format!("Ferramenta desconhecida: {name}."),Some("Consulte tools/list.")).value())
+        "scene_patch" => return Err(error_value(ToolError::new("SCENE_NOT_IMPLEMENTED","scene_patch não faz parte da fatia 1.",Some("Aguarde a fatia de escrita atômica.")))),
+        "shader_check" => return Err(error_value(ToolError::new("SHADER_NOT_IMPLEMENTED","shader_check não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")))),
+        "render_capture" => return Err(error_value(ToolError::new("RENDER_NOT_IMPLEMENTED","render_capture não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")))),
+        "regression_diff" => return Err(error_value(ToolError::new("REGRESSION_NOT_IMPLEMENTED","regression_diff não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")))),
+        "export_build" => return Err(error_value(ToolError::new("EXPORT_NOT_IMPLEMENTED","export_build não faz parte da fatia 1.",Some("A ferramenta será disponibilizada em uma fatia posterior.")))),
+        _ => return Err(error_value(ToolError::new("INTERNAL_UNKNOWN_TOOL",format!("Ferramenta desconhecida: {name}."),Some("Consulte tools/list."))))
     };
     if request.get("contract_version").and_then(Value::as_u64) != Some(1) {
-        return Err(ToolError::new("IR_UNSUPPORTED_VERSION","contract_version deve ser exatamente 1.",Some("Envie contract_version: 1.")).pointer("/contract_version").value());
+        return Err(error_value(ToolError::new("IR_UNSUPPORTED_VERSION","contract_version deve ser exatamente 1.",Some("Envie contract_version: 1.")).pointer("/contract_version")));
     }
-    validate_schema(request_schema, &request).map_err(|e| e.value())?;
+    validate_schema(request_schema, &request).map_err(error_value)?;
     let response = match name {
         "project_validate" => project_validate(&request),
         "physics_step" => physics_step(&request),
         _ => Err(ToolError::new("INTERNAL_UNKNOWN_TOOL","Ferramenta desconhecida.",None))
-    }.map_err(|e| e.value())?;
-    validate_schema(response_schema, &response).map_err(|e| {
-        ToolError::new("INTERNAL_RESPONSE_INVALID",format!("Resposta não satisfaz o schema: {}",e.message),Some("Reporte como bug do servidor MCP.")).value()
-    })?;
+    }.map_err(error_value)?;
+    validate_schema(response_schema, &response).map_err(|e| error_value(ToolError::new("INTERNAL_RESPONSE_INVALID",format!("Resposta não satisfaz o schema: {}",e.message),Some("Reporte como bug do servidor MCP."))))?;
     Ok(response)
 }
 
 struct Loaded {
     project: ProjectDocuments,
     raw: BTreeMap<String, Vec<u8>>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 fn project_root(value: &str) -> Result<PathBuf, ToolError> {
@@ -149,14 +153,14 @@ fn load_project(path: &str) -> Result<Loaded, ToolError> {
     scan(&root,&root,&mut raw)?;
     let manifest_bytes = raw.get("project.toml").ok_or_else(|| ToolError::new("IR_PROJECT_MANIFEST_MISSING","project.toml ausente.",Some("Inclua project.toml na raiz do projeto.")).file("project.toml"))?;
     let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|e| ToolError::new("IR_PARSE_ERROR",e.to_string(),Some("Salve project.toml em UTF-8.")).file("project.toml"))?;
-    let manifest = parse_and_validate(DocumentKind::Project,"project.toml",manifest_text).map_err(|ds| ToolError::new("IR_PROJECT_INVALID",ds.iter().map(|d|d.message.as_str()).collect::<Vec<_>>().join("; "),Some("Corrija os diagnósticos IR.")))?;
+    let manifest = parse_document(DocumentKind::Project,"project.toml",manifest_text).map_err(|ds| ToolError::new("IR_PARSE_ERROR",ds.iter().map(|d|d.message.as_str()).collect::<Vec<_>>().join("; "),Some("Corrija a sintaxe do manifesto.")))?;
     let mut documents = BTreeMap::new();
     for (file,bytes) in &raw {
         if file == "project.toml" { continue; }
         if let Some(kind) = DocumentKind::from_path(file) {
             let content = std::str::from_utf8(bytes).map_err(|e| ToolError::new("IR_PARSE_ERROR",e.to_string(),Some("Salve o documento em UTF-8.")).file(file.clone()))?;
-            let parsed = parse_and_validate(kind,file,content).map_err(|ds| {
-                let mut error = ToolError::new("IR_PROJECT_INVALID",ds.iter().map(|d|d.message.as_str()).collect::<Vec<_>>().join("; "),Some("Corrija os diagnósticos IR."));
+            let parsed = parse_document(kind,file,content).map_err(|ds| {
+                let mut error = ToolError::new("IR_PARSE_ERROR",ds.iter().map(|d|d.message.as_str()).collect::<Vec<_>>().join("; "),Some("Corrija a sintaxe do documento."));
                 error.file = Some(file.clone());
                 if let Some(first) = ds.first() { error.line = first.line; error.json_pointer = first.json_pointer.clone(); }
                 error
@@ -166,12 +170,7 @@ fn load_project(path: &str) -> Result<Loaded, ToolError> {
     }
     let project = ProjectDocuments { manifest_path:"project.toml".to_owned(), manifest, documents };
     let diagnostics = validate_project(&project);
-    if let Some(d) = diagnostics.iter().find(|d| d.severity == engine_ir::Severity::Error) {
-        let mut error = ToolError::new(&d.code,&d.message,d.suggestion.as_deref());
-        error.file = d.file.clone(); error.line = d.line; error.json_pointer = d.json_pointer.clone();
-        return Err(error);
-    }
-    Ok(Loaded { project, raw })
+    Ok(Loaded { project, raw, diagnostics })
 }
 
 fn hash_project(raw: &BTreeMap<String,Vec<u8>>) -> String {
@@ -188,7 +187,7 @@ fn hash_project(raw: &BTreeMap<String,Vec<u8>>) -> String {
 fn project_validate(request: &Value) -> Result<Value,ToolError> {
     let path = request.get("project_path").and_then(Value::as_str).ok_or_else(|| ToolError::new("IR_INVALID_PROJECT_PATH","project_path ausente.",None))?;
     let loaded = load_project(path)?;
-    let mut diagnostics = validate_project(&loaded.project);
+    let mut diagnostics = loaded.diagnostics.clone();
     if request.get("strict").and_then(Value::as_bool) == Some(true) {
         for d in &mut diagnostics {
             if d.severity == engine_ir::Severity::Warning { d.severity = engine_ir::Severity::Error; }
@@ -224,6 +223,11 @@ fn physics_step(request: &Value) -> Result<Value,ToolError> {
         return Err(ToolError::new("PHYSICS_UNSUPPORTED_INPUT","A fatia 1 não executa ações de gameplay.",Some("Omita inputs ou envie array vazio.")));
     }
     let loaded=load_project(path)?;
+    if let Some(d) = loaded.diagnostics.iter().find(|d|d.severity==engine_ir::Severity::Error) {
+        let mut error=ToolError::new(&d.code,&d.message,d.suggestion.as_deref());
+        error.file=d.file.clone(); error.line=d.line; error.json_pointer=d.json_pointer.clone();
+        return Err(error);
+    }
     let scene_entry=loaded.project.manifest.get("scenes").and_then(Value::as_array).and_then(|a|a.iter().find(|s|s.get("id").and_then(Value::as_str)==Some(scene_id)))
         .ok_or_else(||ToolError::new("PHYSICS_SCENE_NOT_FOUND",format!("Cena '{scene_id}' não declarada no manifesto."),Some("Use um scene_id declarado em project.toml.")))?;
     let scene_path=scene_entry.get("path").and_then(Value::as_str).ok_or_else(||ToolError::new("IR_PROJECT_INVALID","Cena sem path no manifesto.",None))?;
@@ -353,6 +357,27 @@ mod tests {
             assert!(error["code"].as_str().is_some_and(|code|code.starts_with(prefix)));
             assert_eq!(error["retryable"],false);
         }
+    }
+
+
+    #[test]
+    fn physics_step_retry_is_idempotent_and_does_not_persist() {
+        let dir = format!(".mcp-idempotency-test-{}", std::process::id());
+        let root = std::path::Path::new(&dir);
+        let scene_dir = root.join("scenes");
+        assert!(fs::create_dir_all(&scene_dir).is_ok());
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        let physics = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60}}"#;
+        assert!(fs::write(root.join("project.toml"),manifest).is_ok());
+        assert!(fs::write(scene_dir.join("main.scene.json"),scene).is_ok());
+        assert!(fs::write(root.join("world.physics.json"),physics).is_ok());
+        let request=json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":42,"dt":0.0166667,"ticks":60});
+        let first=dispatch_tool("physics_step",request.clone());
+        let second=dispatch_tool("physics_step",request);
+        assert_eq!(first,second);
+        assert_eq!(fs::read_to_string(scene_dir.join("main.scene.json")).ok().as_deref(),Some(scene));
+        assert!(fs::remove_dir_all(root).is_ok());
     }
 
     #[test]
