@@ -129,7 +129,9 @@ fn registry_result<'a>(
 
 fn registry() -> Result<&'static jsonschema::Registry<'static>, ToolError> {
     static REGISTRY: OnceLock<Result<jsonschema::Registry<'static>, String>> = OnceLock::new();
-    registry_result(REGISTRY.get_or_init(|| build_registry().map_err(|error| error.message.to_string())))
+    registry_result(
+        REGISTRY.get_or_init(|| build_registry().map_err(|error| error.message.to_string())),
+    )
 }
 
 fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
