@@ -1,0 +1,19 @@
+[package]
+name = "engine-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runtime WASM sandboxed (deny-by-default) para scripts de gameplay."
+
+[dependencies]
+# Versão exata, linha LTS 48 (ADR 0009). Features mínimas, sem WASI:
+# - runtime: instanciar e executar módulos.
+# - cranelift: compilar bytes `.wasm` no host.
+# - std: `std::error::Error` nos erros e suporte de SO do runtime.
+# Ficam de fora, entre outras: wat, cache, async, threads, gc, component-model,
+# parallel-compilation, pooling-allocator, profiling e coredump.
+wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "cranelift", "std"] }
+
+[lints]
+workspace = true

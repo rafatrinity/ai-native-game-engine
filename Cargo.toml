@@ -9,6 +9,7 @@ members = [
     "crates/runtime",
     "crates/mcp",
     "crates/export",
+    "crates/script",
 ]
 
 [workspace.package]
