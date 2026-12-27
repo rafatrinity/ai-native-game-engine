@@ -11,13 +11,22 @@ use engine_scene::{BodyType, Component, Scene};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
     /// A cena falhou na validação semântica.
-    InvalidScene { diagnostics: Vec<String> },
+    InvalidScene {
+        /// Diagnósticos emitidos pela validação da cena.
+        diagnostics: Vec<String>,
+    },
     /// Nenhuma entidade possui componente rigid_body.
     NoBodies,
     /// O modelo físico atual não representa corpos cinemáticos.
-    UnsupportedBodyType { entity_id: String },
+    UnsupportedBodyType {
+        /// ID estável da entidade incompatível.
+        entity_id: String,
+    },
     /// A construção ou simulação do mundo físico falhou.
-    Physics { message: String },
+    Physics {
+        /// Descrição da falha retornada pela camada física.
+        message: String,
+    },
     /// A física detectou estado não finito durante o tick.
     NonFiniteState,
 }
