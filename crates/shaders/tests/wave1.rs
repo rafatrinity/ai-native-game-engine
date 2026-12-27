@@ -218,3 +218,90 @@ fn real_slangc_compiles_fixture() {
     );
     assert!(residue(&work).is_empty());
 }
+
+#[test]
+fn replaced_executable_same_path_is_reverified() {
+    let dir = unique_dir("replaced");
+    let fake = install_fake(&dir, SLANG_VERSION, None, 0);
+    let work = unique_dir("replaced-work");
+    let compiled = compile_with_toolchain(
+        SOURCE,
+        "main",
+        "fragment",
+        &work,
+        &fake,
+        Duration::from_secs(10),
+    );
+    assert!(compiled.is_ok());
+    // Mesmo caminho, conteúdo trocado: o cache não pode servir a
+    // identidade antiga; a reverificação reprova a versão errada.
+    let fake = install_fake(&dir, "1999.1", None, 0);
+    let err = compile_with_toolchain(
+        SOURCE,
+        "main",
+        "fragment",
+        &work,
+        &fake,
+        Duration::from_secs(10),
+    );
+    assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_VERSION"));
+    assert!(residue(&work).is_empty());
+}
+
+#[test]
+fn compile_timeout_kills_descendant_holding_stdout() {
+    let dir = unique_dir("tree");
+    let pid_file = dir.join("descendant.pid");
+    let script = dir.join("slangc-fake");
+    let body = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"-version\" ]; then echo {SLANG_VERSION}; exit 0; fi\n\
+         sleep 30 &\n\
+         echo $! > '{}'\n\
+         sleep 30\n",
+        pid_file.display()
+    );
+    assert!(std::fs::write(&script, body).is_ok());
+    assert!(std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).is_ok());
+    let work = unique_dir("tree-work");
+    // Compila em thread com teto de espera: prova retorno em tempo
+    // limitado sem relógio de parede (proibido pelo clippy.toml).
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work_thread = work.clone();
+    std::thread::spawn(move || {
+        let err = compile_with_toolchain(
+            SOURCE,
+            "main",
+            "fragment",
+            &work_thread,
+            &script,
+            Duration::from_millis(500),
+        );
+        let _ = tx.send(err.map(|_| ()));
+    });
+    let err = rx.recv_timeout(Duration::from_secs(10));
+    assert!(
+        matches!(&err, Ok(Err(e)) if e.code == "SHADER_COMPILE_TIMEOUT"),
+        "timeout não retornou em tempo limitado: {err:?}"
+    );
+    // O descendente (segurando stdout) morreu junto com o grupo.
+    let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    let pid = pid.trim();
+    assert!(!pid.is_empty(), "fake não registrou o descendente");
+    // Até ~5s de poll (100 x 50ms) para o descendente sumir.
+    let mut alive = true;
+    for _ in 0..100 {
+        alive = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive, "descendente {pid} sobreviveu ao timeout");
+    assert!(residue(&work).is_empty(), "resíduo: {:?}", residue(&work));
+}

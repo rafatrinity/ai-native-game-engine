@@ -7,19 +7,28 @@
 //! silencioso.
 //!
 //! Garantias (#71):
-//! - Identidade do executável conferida uma vez por caminho resolvido por
-//!   processo ([`verify_toolchain`], cache): hash SHA-256 do binário
-//!   (confrontado com `SLANGC_SHA256` quando definido) e `-version`
-//!   contendo [`SLANG_VERSION`], com timeout. Toolchain adulterada reprova
-//!   antes de qualquer compilação.
+//! - Identidade do executável conferida por caminho resolvido com cache
+//!   ([`verify_toolchain`]): hash SHA-256 do binário (confrontado com
+//!   `SLANGC_SHA256` quando definido) e `-version` contendo
+//!   [`SLANG_VERSION`], com timeout. Em cache hit o SHA-256 atual do
+//!   arquivo é recalculado e confrontado com o hash verificado e com o
+//!   hash esperado; conteúdo trocado no mesmo caminho reverifica por
+//!   completo e hash esperado divergente retorna
+//!   `SHADER_TOOLCHAIN_CHECKSUM`. Toolchain adulterada reprova antes de
+//!   qualquer compilação.
 //! - Cada compilação roda em diretório único `compile-<pid>-<nonce>`
 //!   dentro de `work_dir`, removido ao final; compilações concorrentes no
 //!   mesmo `work_dir` não se corrompem.
-//! - `compile()` tem teto de [`COMPILE_TIMEOUT`]; estouro mata o processo
-//!   filho e retorna `SHADER_COMPILE_TIMEOUT`.
-//! - `#include` restrito à raiz do diretório de compilação: forma
-//!   `<...>`, caminho absoluto, `..`, NUL, sintaxe malformada ou symlink
-//!   para fora da raiz retornam `SHADER_INCLUDE_FORBIDDEN`.
+//! - `compile()` tem teto de [`COMPILE_TIMEOUT`]; em Unix o filho roda em
+//!   grupo de processos próprio e o estouro mata o grupo inteiro
+//!   (descendentes inclusive), com espera limitada também pelos pipes,
+//!   retornando `SHADER_COMPILE_TIMEOUT`.
+//! - `#include` restrito à raiz do diretório de compilação, transitivamente:
+//!   arquivos incluídos dentro da raiz são percorridos recursivamente
+//!   (visitados contra ciclo; tetos de profundidade e de arquivos) e as
+//!   mesmas regras valem em cada camada. Forma `<...>`, caminho absoluto,
+//!   `..`, NUL, sintaxe malformada ou symlink para fora da raiz retornam
+//!   `SHADER_INCLUDE_FORBIDDEN`.
 //! - Reflexão: um único descriptor set. `binding.space` ausente ou `0` é
 //!   aceito; `space != 0` retorna `SHADER_MULTIPLE_DESCRIPTOR_SETS`
 //!   (decisão registrada em `docs/architecture/06-shaders-pipeline.md`).
@@ -30,7 +39,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Versão pinada do Slang.
@@ -164,31 +173,96 @@ enum RunError {
     Timeout,
 }
 
-/// Roda comando com teto de tempo: threads leitoras drenam stdout/stderr
-/// (sem deadlock de pipe), poll de `try_wait` com `Duration` acumulada por
-/// sleep (sem relógio de parede) e `kill` ao estourar.
+/// Mata o grupo de processos do filho (Unix) ou só o filho (demais
+/// plataformas / fallback). O workspace proíbe `unsafe` e `libc` não é
+/// dependência direta, então o sinal ao grupo vai pelo utilitário `kill`
+/// do sistema (`kill -s KILL -- -<pgid>`; o `--` é indispensável — sem
+/// ele o `kill` externo interpreta `-<pgid>` como sinal e atinge o
+/// próprio grupo). Se ele faltar/falhar, `child.kill()` ao menos encerra
+/// o processo direto.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        let sent = pgid > 1
+            && Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{pgid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        if sent {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Espera o filho sair com teto (poll de `try_wait` com `Duration`
+/// acumulada por sleep, sem relógio de parede — relógio real é proibido
+/// pelo clippy.toml); usado após matar a árvore, para nunca bloquear
+/// sem limite num processo irredutível.
+fn wait_bounded(child: &mut std::process::Child, budget: Duration) {
+    let poll = Duration::from_millis(5);
+    let mut elapsed = Duration::ZERO;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if elapsed >= budget {
+                    return;
+                }
+                std::thread::sleep(poll);
+                elapsed += poll;
+            }
+        }
+    }
+}
+
+/// Recebe o conteúdo de um pipe com teto; `None` se a leitora não
+/// entregar a tempo (ex.: descendente segurando o pipe aberto).
+fn recv_bounded(rx: &mpsc::Receiver<Vec<u8>>, budget: Duration) -> Option<Vec<u8>> {
+    rx.recv_timeout(budget).ok()
+}
+
+/// Roda comando com teto de tempo: em Unix o filho nasce em grupo de
+/// processos próprio (`process_group(0)`), threads leitoras drenam
+/// stdout/stderr via canal (sem deadlock de pipe) e toda espera — filho e
+/// pipes — tem deadline. No estouro (ou em erro de `try_wait`) a árvore
+/// inteira é morta, para descendente nenhum segurar pipe nem seguir
+/// rodando além do teto.
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutput, RunError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(RunError::Spawn)?;
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = out_pipe.as_mut() {
             let _ = pipe.read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = err_pipe.as_mut() {
             let _ = pipe.read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
+    // Folga para colher pipes após matar a árvore / após o filho sair com
+    // descendente segurando o pipe: limitada, nunca join sem teto.
+    let grace = Duration::from_secs(2);
     let poll = Duration::from_millis(5);
     let mut elapsed = Duration::ZERO;
     let status = loop {
@@ -196,23 +270,41 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if elapsed >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Não juntar as leitoras: um neto do processo morto pode
-                    // segurar os pipes abertos e bloquear o retorno além do
-                    // teto. As threads terminam quando os pipes fecham.
-                    drop(out_thread);
-                    drop(err_thread);
+                    kill_process_tree(&mut child);
+                    wait_bounded(&mut child, grace);
+                    let _ = recv_bounded(&out_rx, grace);
+                    let _ = recv_bounded(&err_rx, grace);
                     return Err(RunError::Timeout);
                 }
                 std::thread::sleep(poll);
                 elapsed += poll;
             }
-            Err(e) => return Err(RunError::Spawn(e)),
+            Err(e) => {
+                kill_process_tree(&mut child);
+                wait_bounded(&mut child, grace);
+                let _ = recv_bounded(&out_rx, grace);
+                let _ = recv_bounded(&err_rx, grace);
+                return Err(RunError::Spawn(e));
+            }
         }
     };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    // Filho saiu; os pipes fecham quando o último descendente soltar os
+    // descritores. Se algo segurar além da folga, mata a árvore e tenta de
+    // novo uma vez; persistindo, é timeout — nunca espera infinita.
+    let stdout = recv_bounded(&out_rx, grace);
+    let stderr = recv_bounded(&err_rx, grace);
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Some(out), Some(err)) => (out, err),
+        (out, err) => {
+            kill_process_tree(&mut child);
+            let out = out.or_else(|| recv_bounded(&out_rx, grace));
+            let err = err.or_else(|| recv_bounded(&err_rx, grace));
+            match (out, err) {
+                (Some(out), Some(err)) => (out, err),
+                _ => return Err(RunError::Timeout),
+            }
+        }
+    };
     Ok(ProcOutput {
         success: status.success(),
         stdout,
@@ -289,30 +381,84 @@ pub fn verify_toolchain_at(
     })
 }
 
-type IdentityCache = Mutex<BTreeMap<PathBuf, Result<ToolchainIdentity, ShaderDiagnostic>>>;
+/// Entrada do cache de identidade: o resultado só vale para o conteúdo
+/// (SHA-256 atual do arquivo) e o hash esperado com que foi conferido.
+struct CacheEntry {
+    content_sha256: Option<String>,
+    expected_sha256: Option<String>,
+    result: Result<ToolchainIdentity, ShaderDiagnostic>,
+}
+
+type IdentityCache = Mutex<BTreeMap<PathBuf, CacheEntry>>;
 
 fn identity_cache() -> &'static IdentityCache {
     static CACHE: OnceLock<IdentityCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Conferência com cache por caminho resolvido: a primeira verificação de
-/// um caminho vale pelo processo inteiro (trocar `SLANGC` para outro
-/// caminho verifica de novo; trocar o conteúdo no mesmo caminho, não).
+fn normalize_expected(expected_sha256: Option<&str>) -> Option<String> {
+    expected_sha256.map(|e| e.trim().to_ascii_lowercase())
+}
+
+fn checksum_diag(path: &Path, expected: &str, actual: &str) -> ShaderDiagnostic {
+    diag(
+        "SHADER_TOOLCHAIN_CHECKSUM",
+        format!(
+            "slangc em {}: esperado sha256 {expected}, obtido {actual}",
+            path.display()
+        ),
+    )
+}
+
+/// Conferência com cache por caminho resolvido, chaveado também pelo
+/// conteúdo atual e pelo hash esperado: em hit, o SHA-256 do arquivo é
+/// recalculado e confrontado com o hash verificado cacheado e com
+/// `expected_sha256` quando presente. Conteúdo trocado no mesmo caminho
+/// força reverificação completa; hash esperado divergente do conteúdo
+/// atual retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário.
 fn verify_cached(
     path: &Path,
     expected_sha256: Option<&str>,
     timeout: Duration,
 ) -> Result<ToolchainIdentity, ShaderDiagnostic> {
     let resolved = resolve_path(path);
+    let expected = normalize_expected(expected_sha256);
+    let current_sha256 = std::fs::read(&resolved).ok().map(|b| sha256_hex(&b));
     let mut cache = identity_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache.get(&resolved) {
-        return cached.clone();
+    if let Some(entry) = cache.get(&resolved) {
+        let same_content = current_sha256.is_some() && entry.content_sha256 == current_sha256;
+        if same_content {
+            if entry.expected_sha256 == expected {
+                return entry.result.clone();
+            }
+            // Mesmo conteúdo, outro hash esperado: decide sem executar.
+            if let (Some(want), Some(actual)) = (&expected, &current_sha256) {
+                if want != actual {
+                    return Err(checksum_diag(&resolved, want, actual));
+                }
+            }
+            if let Ok(identity) = &entry.result {
+                return Ok(identity.clone());
+            }
+            // Erro cacheado sob outro hash esperado pode não valer mais
+            // (ex.: checksum); reverifica abaixo.
+        }
     }
-    let result = verify_toolchain_at(&resolved, expected_sha256, timeout);
-    cache.insert(resolved, result.clone());
+    let result = verify_toolchain_at(&resolved, expected.as_deref(), timeout);
+    let content_sha256 = match &result {
+        Ok(identity) => Some(identity.sha256.clone()),
+        Err(_) => current_sha256,
+    };
+    cache.insert(
+        resolved,
+        CacheEntry {
+            content_sha256,
+            expected_sha256: expected,
+            result: result.clone(),
+        },
+    );
     result
 }
 
@@ -355,79 +501,139 @@ fn include_forbidden(detail: &str) -> ShaderDiagnostic {
     diag("SHADER_INCLUDE_FORBIDDEN", detail.to_owned())
 }
 
-/// Valida os `#include` da fonte contra a raiz permitida. Só a diretiva
-/// exata `include` conta (`include_next`, `define` etc. não são include).
-fn validate_includes(source: &str, root: &Path) -> Result<(), ShaderDiagnostic> {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    for line in source.lines() {
-        let Some(rest) = line.trim_start().strip_prefix('#') else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(after) = rest.strip_prefix("include") else {
-            continue;
-        };
-        // `include_next` e afins: o próximo caractere precisa separar.
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-        {
-            continue;
-        }
-        let after = after.trim_start();
-        let Some(quoted) = after.strip_prefix('"') else {
-            return Err(include_forbidden(&format!(
-                "#include fora da forma \"...\" restrita à raiz: {}",
-                line.trim()
-            )));
-        };
-        let Some(end) = quoted.find('"') else {
-            return Err(include_forbidden(&format!(
-                "#include malformado: {}",
-                line.trim()
-            )));
-        };
-        let target = &quoted[..end];
-        if !quoted[end + 1..].trim().is_empty()
-            || target.is_empty()
-            || target.contains('\0')
-            || target.contains('\\')
-            || Path::new(target).is_absolute()
-            || Path::new(target).components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(include_forbidden(&format!(
-                "#include proibido: {}",
-                line.trim()
-            )));
-        }
-        // Symlink (no alvo ou em ancestral existente) não pode escapar.
-        let mut probe = canonical_root.join(target);
-        loop {
-            match probe.canonicalize() {
-                Ok(real) => {
-                    if !real.starts_with(&canonical_root) {
-                        return Err(include_forbidden(&format!(
-                            "#include escapa da raiz via symlink: {}",
-                            line.trim()
-                        )));
-                    }
-                    break;
+/// Teto de profundidade da travessia transitiva de `#include`.
+const MAX_INCLUDE_DEPTH: usize = 32;
+/// Teto de arquivos distintos percorridos numa validação de includes.
+const MAX_INCLUDE_FILES: usize = 256;
+
+/// Extrai o alvo de uma linha `#include`, se ela for a diretiva exata
+/// (`include_next`, `define` etc. não são include). `Err` para forma
+/// proibida/malformada.
+fn parse_include(line: &str) -> Option<Result<String, ShaderDiagnostic>> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let after = rest.strip_prefix("include")?;
+    // `include_next` e afins: o próximo caractere precisa separar.
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let after = after.trim_start();
+    let Some(quoted) = after.strip_prefix('"') else {
+        return Some(Err(include_forbidden(&format!(
+            "#include fora da forma \"...\" restrita à raiz: {}",
+            line.trim()
+        ))));
+    };
+    let Some(end) = quoted.find('"') else {
+        return Some(Err(include_forbidden(&format!(
+            "#include malformado: {}",
+            line.trim()
+        ))));
+    };
+    let target = &quoted[..end];
+    if !quoted[end + 1..].trim().is_empty()
+        || target.is_empty()
+        || target.contains('\0')
+        || target.contains('\\')
+        || Path::new(target).is_absolute()
+        || Path::new(target).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Some(Err(include_forbidden(&format!(
+            "#include proibido: {}",
+            line.trim()
+        ))));
+    }
+    Some(Ok(target.to_owned()))
+}
+
+/// Symlink (no alvo ou em ancestral existente) não pode escapar da raiz.
+fn check_symlink_contained(
+    candidate: &Path,
+    canonical_root: &Path,
+    line: &str,
+) -> Result<(), ShaderDiagnostic> {
+    let mut probe = candidate.to_path_buf();
+    loop {
+        match probe.canonicalize() {
+            Ok(real) => {
+                if !real.starts_with(canonical_root) {
+                    return Err(include_forbidden(&format!(
+                        "#include escapa da raiz via symlink: {}",
+                        line.trim()
+                    )));
                 }
-                Err(_) => {
-                    if !probe.pop() || probe == canonical_root {
-                        break;
-                    }
+                return Ok(());
+            }
+            Err(_) => {
+                if !probe.pop() || probe == canonical_root {
+                    return Ok(());
                 }
             }
         }
     }
+}
+
+/// Valida os `#include` de `source` (resolvidos a partir de `dir` e da
+/// raiz, como o compilador faz com o diretório do arquivo e o `-I`) e
+/// percorre recursivamente os arquivos incluídos que existirem dentro da
+/// raiz, aplicando as mesmas regras em cada camada. `visited` (caminhos
+/// canônicos) impede ciclo de travar a validação; profundidade e número
+/// de arquivos têm teto ([`MAX_INCLUDE_DEPTH`]/[`MAX_INCLUDE_FILES`]).
+fn validate_includes_in(
+    source: &str,
+    dir: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), ShaderDiagnostic> {
+    for line in source.lines() {
+        let Some(target) = parse_include(line) else {
+            continue;
+        };
+        let target = target?;
+        let mut candidates = vec![dir.join(&target)];
+        let from_root = canonical_root.join(&target);
+        if from_root != candidates[0] {
+            candidates.push(from_root);
+        }
+        for candidate in candidates {
+            check_symlink_contained(&candidate, canonical_root, line)?;
+            let Ok(real) = candidate.canonicalize() else {
+                continue; // inexistente: o compilador diagnostica depois
+            };
+            if !real.is_file() || !visited.insert(real.clone()) {
+                continue;
+            }
+            if depth >= MAX_INCLUDE_DEPTH || visited.len() > MAX_INCLUDE_FILES {
+                return Err(include_forbidden(&format!(
+                    "#include excede teto de travessia (profundidade {MAX_INCLUDE_DEPTH}, arquivos {MAX_INCLUDE_FILES}): {}",
+                    line.trim()
+                )));
+            }
+            let nested = std::fs::read_to_string(&real).map_err(|e| {
+                include_forbidden(&format!("#include ilegível {}: {e}", real.display()))
+            })?;
+            let nested_dir = real.parent().unwrap_or(canonical_root).to_path_buf();
+            validate_includes_in(&nested, &nested_dir, canonical_root, depth + 1, visited)?;
+        }
+    }
     Ok(())
+}
+
+/// Valida os `#include` da fonte contra a raiz permitida,
+/// transitivamente. Só a diretiva exata `include` conta.
+fn validate_includes(source: &str, root: &Path) -> Result<(), ShaderDiagnostic> {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut visited = BTreeSet::new();
+    validate_includes_in(source, &canonical_root, &canonical_root, 0, &mut visited)
 }
 
 fn compile_verified(
@@ -602,10 +808,11 @@ pub fn validate_bindings(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_reflection, validate_bindings, validate_includes, verify_tarball_sha256, Binding,
-        SLANG_TARBALL_SHA256,
+        parse_reflection, validate_bindings, validate_includes, verify_cached,
+        verify_tarball_sha256, Binding, SLANG_TARBALL_SHA256, SLANG_VERSION,
     };
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
     #[test]
     fn reflection_parses_and_sorts() {
@@ -713,5 +920,75 @@ mod tests {
             let _ = std::fs::remove_file(&outside);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn includes_transitive_escape_refused_and_cycle_terminates() {
+        let root =
+            std::env::temp_dir().join(format!("engine-shaders-inc-trans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(root.join("sub")).is_ok());
+        // Camada interna válida incluindo escape: recusado na travessia.
+        assert!(std::fs::write(
+            root.join("sub/inner.slang"),
+            "#include \"../secret.slang\"\n"
+        )
+        .is_ok());
+        let err = validate_includes("#include \"sub/inner.slang\"\n", &root);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+        // Escape absoluto na segunda camada também.
+        assert!(std::fs::write(root.join("sub/inner.slang"), "#include \"/etc/passwd\"\n").is_ok());
+        let err = validate_includes("#include \"sub/inner.slang\"\n", &root);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+        // Cadeia válida de duas camadas passa.
+        assert!(std::fs::write(root.join("sub/leaf.slang"), "// folha").is_ok());
+        assert!(std::fs::write(root.join("sub/inner.slang"), "#include \"leaf.slang\"\n").is_ok());
+        assert!(validate_includes("#include \"sub/inner.slang\"\n", &root).is_ok());
+        // Ciclo a <-> b (e auto-include) não trava.
+        assert!(std::fs::write(root.join("a.slang"), "#include \"b.slang\"\n").is_ok());
+        assert!(std::fs::write(
+            root.join("b.slang"),
+            "#include \"a.slang\"\n#include \"b.slang\"\n"
+        )
+        .is_ok());
+        assert!(validate_includes("#include \"a.slang\"\n", &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_cache_reverifies_replaced_binary_and_expected_hash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-cache-b1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-fake");
+        let install = |version: &str| {
+            let body = format!("#!/bin/sh\necho {version}\n");
+            assert!(std::fs::write(&fake, body).is_ok());
+            assert!(
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok()
+            );
+        };
+        install(SLANG_VERSION);
+        let first = verify_cached(&fake, None, Duration::from_secs(5));
+        assert!(first.is_ok());
+        let good_sha = first.map(|i| i.sha256).unwrap_or_default();
+        // Hit com hash esperado certo passa; com hash esperado diferente,
+        // checksum — sem servir a identidade cacheada.
+        assert!(verify_cached(&fake, Some(&good_sha), Duration::from_secs(5)).is_ok());
+        let zeros = "0".repeat(64);
+        let err = verify_cached(&fake, Some(&zeros), Duration::from_secs(5));
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_CHECKSUM"));
+        // Trocar o conteúdo no mesmo caminho reverifica: versão errada
+        // agora reprova em vez de servir o hit antigo.
+        install("1999.1");
+        let err = verify_cached(&fake, None, Duration::from_secs(5));
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_VERSION"));
+        // E voltar ao conteúdo bom reverifica e passa de novo.
+        install(SLANG_VERSION);
+        assert!(verify_cached(&fake, Some(&good_sha), Duration::from_secs(5)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
