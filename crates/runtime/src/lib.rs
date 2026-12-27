@@ -58,8 +58,13 @@ impl RuntimeError {
             }
             Self::Physics { message } => format!("Falha na física: {message}"),
             Self::NonFiniteState => "A física detectou estado não finito.".to_owned(),
-            Self::HookFailed { phase, hook_index, error } => format!(
-                "Hook {phase:?} #{hook_index} falhou ({}): {}", error.code, error.message
+            Self::HookFailed {
+                phase,
+                hook_index,
+                error,
+            } => format!(
+                "Hook {phase:?} #{hook_index} falhou ({}): {}",
+                error.code, error.message
             ),
         }
     }
@@ -160,24 +165,38 @@ impl RenderSnapshot {
     pub fn hash(&self) -> &str {\n        &self.hash\n    }
 
     fn from_world(world: &World) -> Self {
-        let bodies = world.bodies().values().map(|body| {
-            RenderBody {
+        let bodies = world
+            .bodies()
+            .values()
+            .map(|body| RenderBody {
                 id: body.id().as_str().to_owned(),
                 position: body.position().to_array(),
                 velocity: body.velocity().to_array(),
-            }
-        }).collect::<Vec<_>>();
-        let mut canonical = format!("runtime-render-snapshot-v1\ntick={}\nbodies={}\n", world.tick(), bodies.len());
+            })
+            .collect::<Vec<_>>();
+        let mut canonical = format!(
+            "runtime-render-snapshot-v1\ntick={}\nbodies={}\n",
+            world.tick(),
+            bodies.len()
+        );
         for body in &bodies {
             canonical.push_str(&format!(
                 "body {} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}\n",
                 body.id,
-                body.position[0].to_bits(), body.position[1].to_bits(), body.position[2].to_bits(),
-                body.velocity[0].to_bits(), body.velocity[1].to_bits(), body.velocity[2].to_bits()
+                body.position[0].to_bits(),
+                body.position[1].to_bits(),
+                body.position[2].to_bits(),
+                body.velocity[0].to_bits(),
+                body.velocity[1].to_bits(),
+                body.velocity[2].to_bits()
             ));
         }
         let hash = sha256_prefixed(canonical.as_bytes());
-        Self {\n            tick: world.tick(),\n            bodies,\n            hash,\n        }
+        Self {
+            tick: world.tick(),
+            bodies,
+            hash,
+        }
     }
 }
 
@@ -331,17 +350,24 @@ impl Runtime {
     /// descarta essa cópia, sem avançar tick, hash ou histórico do runtime.
     pub fn step(&mut self) -> Result<String, RuntimeError> {
         let context = TickContext {
-            tick: self.world.tick().checked_add(1).ok_or_else(|| RuntimeError::Physics {
-                message: "contador de ticks excedido".to_owned(),
-            })?,
+            tick: self
+                .world
+                .tick()
+                .checked_add(1)
+                .ok_or_else(|| RuntimeError::Physics {
+                    message: "contador de ticks excedido".to_owned(),
+                })?,
             dt: self.world.dt(),
             seed: self.world.seed(),
             previous_state_hash: self.world.state_hash(),
         };
         for (index, hook) in self.pre_tick_hooks.iter().enumerate() {
-            hook.before_tick(&context).map_err(|error| RuntimeError::HookFailed {
-                phase: HookPhase::PreTick, hook_index: index, error
-            })?;
+            hook.before_tick(&context)
+                .map_err(|error| RuntimeError::HookFailed {
+                    phase: HookPhase::PreTick,
+                    hook_index: index,
+                    error,
+                })?;
         }
 
         let mut candidate = self.world.clone();
@@ -351,9 +377,12 @@ impl Runtime {
         }
         let snapshot = RenderSnapshot::from_world(&candidate);
         for (index, hook) in self.post_tick_hooks.iter().enumerate() {
-            hook.after_tick(&snapshot).map_err(|error| RuntimeError::HookFailed {
-                phase: HookPhase::PostTick, hook_index: index, error
-            })?;
+            hook.after_tick(&snapshot)
+                .map_err(|error| RuntimeError::HookFailed {
+                    phase: HookPhase::PostTick,
+                    hook_index: index,
+                    error,
+                })?;
         }
 
         self.world = candidate;
@@ -648,9 +677,14 @@ mod tests {
         runtime.add_post_tick_hook(FailingPost);
 
         let error = runtime.step().expect_err("post hook must abort");
-        assert!(matches!(error, RuntimeError::HookFailed {
-            phase: HookPhase::PostTick, hook_index: 0, ..
-        }));
+        assert!(matches!(
+            error,
+            RuntimeError::HookFailed {
+                phase: HookPhase::PostTick,
+                hook_index: 0,
+                ..
+            }
+        ));
         assert_eq!(error.code(), "RUNTIME_HOOK_FAILED");
         assert_eq!(runtime.tick(), 0);
         assert_eq!(runtime.state_hash(), hash_before);
@@ -663,9 +697,14 @@ mod tests {
         let hash_before = runtime.state_hash();
         runtime.add_pre_tick_hook(FailingPre);
         let error = runtime.step().expect_err("pre hook must abort");
-        assert!(matches!(error, RuntimeError::HookFailed {
-            phase: HookPhase::PreTick, hook_index: 0, ..
-        }));
+        assert!(matches!(
+            error,
+            RuntimeError::HookFailed {
+                phase: HookPhase::PreTick,
+                hook_index: 0,
+                ..
+            }
+        ));
         assert_eq!(runtime.tick(), 0);
         assert_eq!(runtime.state_hash(), hash_before);
     }
