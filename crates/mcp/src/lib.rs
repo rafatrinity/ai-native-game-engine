@@ -993,10 +993,14 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
             })
         })
         .collect();
-    // `state_hash` é semântico (#68): estado físico canônico + cena +
-    // rotações canônicas. O hash de bytes do projeto fica no `ir_hash`;
-    // incluí-lo aqui faria `-0.0` textual mudar o hash semântico.
+    // Composição histórica do `state_hash` preservada nesta fatia (#68):
+    // estado físico canônico + `ir_hash` (hash de bytes do projeto) + cena
+    // + rotações canônicas. Separar `world_state_hash` de
+    // `simulation_result_hash` é decisão do ADR da fatia 3; até lá, o
+    // `-0.0` textual ainda muda este hash pelo componente de bytes, mesmo
+    // com a contribuição da rotação já canonicalizada.
     let mut hash_input = world.canonical_bytes();
+    hash_input.extend_from_slice(hash_project(&loaded.raw).as_bytes());
     hash_input.extend_from_slice(scene_id.as_bytes());
     append_canonical_rotations(&mut hash_input, &rotations)?;
     let state_hash = sha256_prefixed(&hash_input);
@@ -1238,7 +1242,19 @@ mod tests {
     }
 
     #[test]
-    fn physics_step_state_hash_collapses_negative_zero_rotation() {
+    fn physics_step_negative_zero_rotation_contribution_is_canonical() {
+        // A contribuição da rotação ao hash já é canônica: `-0.0` e `+0.0`
+        // geram exatamente os mesmos bytes (bits BE via engine-core).
+        let mut negative_rotation: BTreeMap<String, Value> = BTreeMap::new();
+        negative_rotation.insert("hero".to_owned(), json!([-0.0, -0.0, -0.0, 1.0]));
+        let mut positive_rotation: BTreeMap<String, Value> = BTreeMap::new();
+        positive_rotation.insert("hero".to_owned(), json!([0.0, 0.0, 0.0, 1.0]));
+        let mut negative_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut negative_bytes, &negative_rotation).is_ok());
+        let mut positive_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut positive_bytes, &positive_rotation).is_ok());
+        assert_eq!(negative_bytes, positive_bytes);
+
         let (dir, root, _cleanup) = test_project();
         let request = json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":42,"dt":0.0166667,"ticks":4});
         let positive = dispatch_tool("physics_step", request.clone());
@@ -1246,14 +1262,35 @@ mod tests {
         let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[-0.0,-0.0,-0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
         assert!(fs::write(root.join("scenes/main.scene.json"), scene).is_ok());
         let negative = dispatch_tool("physics_step", request);
-        let hash_of = |result: &Result<Value, Value>| {
+        let field_of = |result: &Result<Value, Value>, field: &str| {
             result
                 .as_ref()
                 .ok()
-                .and_then(|value| value.get("state_hash").cloned())
+                .and_then(|value| value.get(field).cloned())
         };
-        assert!(hash_of(&positive).is_some());
-        assert_eq!(hash_of(&positive), hash_of(&negative));
+        let positions_of = |result: &Result<Value, Value>| {
+            field_of(result, "entities").and_then(|entities| {
+                entities.as_array().map(|entities| {
+                    entities
+                        .iter()
+                        .filter_map(|entity| entity.get("position").cloned())
+                        .collect::<Vec<Value>>()
+                })
+            })
+        };
+        // A simulação é idêntica; só o texto do arquivo mudou.
+        assert!(positions_of(&positive).is_some());
+        assert_eq!(positions_of(&positive), positions_of(&negative));
+        assert!(field_of(&positive, "state_hash").is_some());
+        // O `state_hash` ainda difere: a composição histórica embute o
+        // `ir_hash` (hash de bytes), que distingue `-0.0` textual de `0.0`.
+        // Separar `world_state_hash` de `simulation_result_hash` é decisão
+        // do ADR da fatia 3 da #68 — até lá, esta diferença é esperada e
+        // não deve ser "corrigida" removendo o componente em silêncio.
+        assert_ne!(
+            field_of(&positive, "state_hash"),
+            field_of(&negative, "state_hash")
+        );
     }
 
     #[test]
