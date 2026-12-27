@@ -10,6 +10,7 @@
 //! - hash de estado `sha256:<64 hex minúsculos>` (FIPS 180-4, zero deps externas).
 
 pub mod body;
+pub mod builder;
 pub mod error;
 pub mod id;
 pub mod math;
@@ -18,6 +19,9 @@ pub mod sha256;
 pub mod world;
 
 pub use body::Body;
+pub use builder::{
+    build_world, validate_body_metadata, BodyKind, BodySpec, BuildWorldError, WorldConfig,
+};
 pub use error::{NanDiagnostic, PhysicsError};
 pub use id::{is_valid_stable_id, BodyId, MAX_BODY_ID_LEN};
 pub use math::Vec3;

@@ -19,7 +19,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
-use engine_physics::{sha256_prefixed, Body, BodyId, Vec3, World};
+use engine_physics::{
+    build_world, sha256_prefixed, validate_body_metadata, BodyKind, BodySpec, BuildWorldError,
+    Vec3, World, WorldConfig,
+};
 use serde_json::{json, Value};
 
 mod scene_patch;
@@ -699,6 +702,196 @@ fn vec3(
     Ok(Vec3::new(v[0], v[1], v[2]))
 }
 
+/// Traduz os documentos `.physics.json` carregados para a configuração
+/// comum do construtor único. Sem documento, sem `world.gravity` ou sem
+/// `tick.substeps`, valem os defaults históricos: gravidade zero e um
+/// substep. `dt`/`seed` vêm da request do `physics_step`.
+fn world_config_from_physics_documents(
+    dt: f64,
+    seed: u64,
+    physics_documents: &[(&str, &Value)],
+) -> Result<WorldConfig, ToolError> {
+    if physics_documents.len() > 1 {
+        return Err(ToolError::new(
+            "PHYSICS_AMBIGUOUS_WORLD",
+            "O projeto contém mais de um documento de física; não há seleção de mundo definida.",
+            Some("Mantenha um único documento .physics.json nesta fatia."),
+        ));
+    }
+    let mut config = WorldConfig::new(dt, seed);
+    if let Some((physics_file, document)) = physics_documents.first() {
+        if let Some(world_config) = document.get("world") {
+            config = config.with_gravity(vec3(
+                world_config.get("gravity"),
+                [0.0, 0.0, 0.0],
+                physics_file,
+                "/world/gravity",
+            )?);
+        }
+        if let Some(value) = document.pointer("/tick/substeps").and_then(Value::as_u64) {
+            config = config.with_substeps(u32::try_from(value).map_err(|_| {
+                ToolError::new("PHYSICS_INVALID_SUBSTEPS", "substeps excede u32.", None)
+            })?);
+        }
+    }
+    Ok(config)
+}
+
+/// Mapeia cada falha estruturada do construtor único para o código e a
+/// mensagem históricos do MCP v1. Separado da montagem para a regressão
+/// de cada variante ser testável sem depender de um projeto inteiro.
+fn map_build_world_error(error: BuildWorldError, scene_id: &str) -> ToolError {
+    match error {
+        BuildWorldError::NoBodies => ToolError::new(
+            "PHYSICS_NO_BODIES",
+            format!("Cena '{scene_id}' não contém rigid_body."),
+            Some("Adicione ao menos uma entidade com componente rigid_body."),
+        ),
+        BuildWorldError::UnsupportedBodyType { entity_id } => ToolError::new(
+            "PHYSICS_UNSUPPORTED_BODY_TYPE",
+            format!(
+                "Corpo '{entity_id}' é kinematic e não pode ser representado pelo World atual."
+            ),
+            Some("Use dynamic ou static nesta fatia."),
+        ),
+        BuildWorldError::InvalidMass { entity_id } => ToolError::new(
+            "PHYSICS_INVALID_MASS",
+            format!("Corpo '{entity_id}' requer mass_kg positivo."),
+            None,
+        ),
+        BuildWorldError::World(source) => {
+            ToolError::new("PHYSICS_INVALID_WORLD", source.to_string(), None)
+        }
+        BuildWorldError::Body { source, .. } => {
+            // ID inválido mantinha código próprio no caminho histórico.
+            let code = if matches!(source, engine_physics::PhysicsError::InvalidId { .. }) {
+                "PHYSICS_INVALID_BODY_ID"
+            } else {
+                "PHYSICS_INVALID_BODY"
+            };
+            ToolError::new(code, source.to_string(), None)
+        }
+    }
+}
+
+/// Mundo montado para o `physics_step`, rotações declaradas e warnings.
+type McpWorldBuild = (World, BTreeMap<String, Value>, Vec<Value>);
+
+/// Monta o mundo do `physics_step` pela construção única de
+/// `engine-physics` (#68): traduz os documentos para a entrada comum e
+/// mapeia os erros estruturados para os códigos históricos do MCP v1.
+/// Devolve também rotações declaradas e warnings de campos sem efeito.
+fn build_mcp_world(
+    scene: &Value,
+    scene_path: &str,
+    scene_id: &str,
+    config: &WorldConfig,
+) -> Result<McpWorldBuild, ToolError> {
+    // Precedência histórica do MCP v1: o mundo era construído (e a
+    // configuração validada) antes de coletar corpos/rotações. Config
+    // inválida vence quaternion inválido e cena sem corpos.
+    config
+        .validate()
+        .map_err(|error| map_build_world_error(error, scene_id))?;
+    let mut rotations: BTreeMap<String, Value> = BTreeMap::new();
+    // Campos declarados do rigid_body sem efeito nesta fatia viram warning
+    // estruturado (espelha os warnings do runtime), nunca descarte silencioso.
+    let mut warnings: Vec<Value> = Vec::new();
+    let mut specs: Vec<BodySpec> = Vec::new();
+    let entities = scene
+        .get("entities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::new("IR_SCENE_INVALID", "Cena sem entities.", None))?;
+    for (entity_index, entity) in entities.iter().enumerate() {
+        let Some(id) = entity.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let components = entity
+            .get("components")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for (component_index, component) in components.iter().enumerate() {
+            if component.get("type").and_then(Value::as_str) != Some("rigid_body") {
+                continue;
+            }
+            let component_pointer =
+                format!("/entities/{entity_index}/components/{component_index}");
+            for (field, code, message) in [
+                (
+                    "shape",
+                    "PHYSICS_SHAPE_POINT_APPROXIMATION",
+                    "shape declarado é simulado como ponto; colisão ainda não tem efeito",
+                ),
+                (
+                    "physics_material",
+                    "PHYSICS_MATERIAL_IGNORED",
+                    "physics_material declarado ainda não tem efeito na simulação",
+                ),
+                (
+                    "collision_layer",
+                    "PHYSICS_COLLISION_LAYER_IGNORED",
+                    "collision_layer declarada ainda não tem efeito na simulação",
+                ),
+            ] {
+                if component.get(field).is_some_and(|v| !v.is_null()) {
+                    warnings.push(json!({
+                        "code": code, "severity": "warning", "file": scene_path,
+                        "line": null, "json_pointer": format!("{component_pointer}/{field}"),
+                        "message": format!("Entidade '{id}': {message}."),
+                        "suggestion": "O campo é aceito pelo IR, mas não altera o resultado até a colisão mínima (C1).",
+                        "retryable": false
+                    }));
+                }
+            }
+            let kind = match component.get("body_type").and_then(Value::as_str) {
+                Some("static") => BodyKind::Static,
+                Some("kinematic") => BodyKind::Kinematic,
+                _ => BodyKind::Dynamic,
+            };
+            let mass_kg = component.get("mass_kg").and_then(Value::as_f64);
+            // Precedência histórica por entidade: tipo cinemático e
+            // massa inválida vencem posição/quaternion inválidos da
+            // mesma entidade. A regra é a do construtor único, reusada
+            // aqui antes de coletar a transformação.
+            validate_body_metadata(id, kind, mass_kg)
+                .map_err(|error| map_build_world_error(error, scene_id))?;
+            let transform = entity.get("transform");
+            let position = vec3(
+                transform.and_then(|v| v.get("position")),
+                [0.0, 0.0, 0.0],
+                scene_path,
+                &format!("/entities/{entity_index}/transform/position"),
+            )?;
+            let rotation = transform
+                .and_then(|v| v.get("rotation"))
+                .cloned()
+                .unwrap_or(json!([0.0, 0.0, 0.0, 1.0]));
+            let rotation_valid = rotation.as_array().is_some_and(|a| {
+                a.len() == 4 && a.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
+            });
+            if !rotation_valid {
+                return Err(ToolError::new(
+                    "PHYSICS_INVALID_TRANSFORM",
+                    format!("Quaternion inválido na entidade '{id}'."),
+                    Some("Informe um quaternion unitário com quatro componentes finitas."),
+                )
+                .file(scene_path)
+                .pointer(format!("/entities/{entity_index}/transform/rotation")));
+            }
+            specs.push(BodySpec {
+                id: id.to_owned(),
+                position,
+                kind,
+                mass_kg,
+            });
+            rotations.insert(id.to_owned(), rotation);
+        }
+    }
+    let world =
+        build_world(config, &specs).map_err(|error| map_build_world_error(error, scene_id))?;
+    Ok((world, rotations, warnings))
+}
+
 fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let path = request
         .get("project_path")
@@ -812,154 +1005,8 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
         .filter(|(file, _)| DocumentKind::from_path(file) == Some(DocumentKind::Physics))
         .map(|(file, document)| (file.as_str(), document))
         .collect();
-    if physics_documents.len() > 1 {
-        return Err(ToolError::new(
-            "PHYSICS_AMBIGUOUS_WORLD",
-            "O projeto contém mais de um documento de física; não há seleção de mundo definida.",
-            Some("Mantenha um único documento .physics.json nesta fatia."),
-        ));
-    }
-    let mut gravity = Vec3::ZERO;
-    let mut substeps = 1_u32;
-    if let Some((physics_file, document)) = physics_documents.first() {
-        if let Some(world_config) = document.get("world") {
-            gravity = vec3(
-                world_config.get("gravity"),
-                [0.0, 0.0, 0.0],
-                physics_file,
-                "/world/gravity",
-            )?;
-        }
-        if let Some(value) = document.pointer("/tick/substeps").and_then(Value::as_u64) {
-            substeps = u32::try_from(value).map_err(|_| {
-                ToolError::new("PHYSICS_INVALID_SUBSTEPS", "substeps excede u32.", None)
-            })?;
-        }
-    }
-    let mut world = World::new(gravity, dt, substeps, seed)
-        .map_err(|e| ToolError::new("PHYSICS_INVALID_WORLD", e.to_string(), None))?;
-    let mut rotations: BTreeMap<String, Value> = BTreeMap::new();
-    // Campos declarados do rigid_body sem efeito nesta fatia viram warning
-    // estruturado (espelha os warnings do runtime), nunca descarte silencioso.
-    let mut warnings: Vec<Value> = Vec::new();
-    let entities = scene
-        .get("entities")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ToolError::new("IR_SCENE_INVALID", "Cena sem entities.", None))?;
-    for (entity_index, entity) in entities.iter().enumerate() {
-        let Some(id) = entity.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let components = entity
-            .get("components")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        for (component_index, component) in components.iter().enumerate() {
-            if component.get("type").and_then(Value::as_str) != Some("rigid_body") {
-                continue;
-            }
-            let component_pointer =
-                format!("/entities/{entity_index}/components/{component_index}");
-            for (field, code, message) in [
-                (
-                    "shape",
-                    "PHYSICS_SHAPE_POINT_APPROXIMATION",
-                    "shape declarado é simulado como ponto; colisão ainda não tem efeito",
-                ),
-                (
-                    "physics_material",
-                    "PHYSICS_MATERIAL_IGNORED",
-                    "physics_material declarado ainda não tem efeito na simulação",
-                ),
-                (
-                    "collision_layer",
-                    "PHYSICS_COLLISION_LAYER_IGNORED",
-                    "collision_layer declarada ainda não tem efeito na simulação",
-                ),
-            ] {
-                if component.get(field).is_some_and(|v| !v.is_null()) {
-                    warnings.push(json!({
-                        "code": code, "severity": "warning", "file": scene_path,
-                        "line": null, "json_pointer": format!("{component_pointer}/{field}"),
-                        "message": format!("Entidade '{id}': {message}."),
-                        "suggestion": "O campo é aceito pelo IR, mas não altera o resultado até a colisão mínima (C1).",
-                        "retryable": false
-                    }));
-                }
-            }
-            let body_type = component
-                .get("body_type")
-                .and_then(Value::as_str)
-                .unwrap_or("dynamic");
-            if body_type == "kinematic" {
-                return Err(ToolError::new(
-                    "PHYSICS_UNSUPPORTED_BODY_TYPE",
-                    format!(
-                        "Corpo '{id}' é kinematic e não pode ser representado pelo World atual."
-                    ),
-                    Some("Use dynamic ou static nesta fatia."),
-                ));
-            }
-            let mass = component
-                .get("mass_kg")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0);
-            let inv_mass = if body_type == "static" {
-                0.0
-            } else {
-                if !mass.is_finite() || mass <= 0.0 {
-                    return Err(ToolError::new(
-                        "PHYSICS_INVALID_MASS",
-                        format!("Corpo '{id}' requer mass_kg positivo."),
-                        None,
-                    ));
-                }
-                1.0 / mass
-            };
-            let transform = entity.get("transform");
-            let position = vec3(
-                transform.and_then(|v| v.get("position")),
-                [0.0, 0.0, 0.0],
-                scene_path,
-                &format!("/entities/{entity_index}/transform/position"),
-            )?;
-            let rotation = transform
-                .and_then(|v| v.get("rotation"))
-                .cloned()
-                .unwrap_or(json!([0.0, 0.0, 0.0, 1.0]));
-            let rotation_valid = rotation.as_array().is_some_and(|a| {
-                a.len() == 4 && a.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))
-            });
-            if !rotation_valid {
-                return Err(ToolError::new(
-                    "PHYSICS_INVALID_TRANSFORM",
-                    format!("Quaternion inválido na entidade '{id}'."),
-                    Some("Informe um quaternion unitário com quatro componentes finitas."),
-                )
-                .file(scene_path)
-                .pointer(format!("/entities/{entity_index}/transform/rotation")));
-            }
-            let body = Body::from_inv_mass(
-                BodyId::new(id)
-                    .map_err(|e| ToolError::new("PHYSICS_INVALID_BODY_ID", e.to_string(), None))?,
-                position,
-                Vec3::ZERO,
-                inv_mass,
-            )
-            .map_err(|e| ToolError::new("PHYSICS_INVALID_BODY", e.to_string(), None))?;
-            world
-                .insert_body(body)
-                .map_err(|e| ToolError::new("PHYSICS_INVALID_BODY", e.to_string(), None))?;
-            rotations.insert(id.to_owned(), rotation);
-        }
-    }
-    if world.body_count() == 0 {
-        return Err(ToolError::new(
-            "PHYSICS_NO_BODIES",
-            format!("Cena '{scene_id}' não contém rigid_body."),
-            Some("Adicione ao menos uma entidade com componente rigid_body."),
-        ));
-    }
+    let config = world_config_from_physics_documents(dt, seed, &physics_documents)?;
+    let (mut world, rotations, warnings) = build_mcp_world(scene, scene_path, scene_id, &config)?;
     // Um tick por vez para o deadline cancelar o trabalho de fato, não só a
     // resposta. O resultado é idêntico a `step(ticks)`: mesma integração,
     // mesmo halt em NaN com ticks_simulated até a falha.
@@ -1199,6 +1246,481 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn mcp_and_runtime_worlds_are_identical_tick_by_tick() {
+        // #68 fatia 2: mesma cena, gravidade e substeps fora do default;
+        // caminho MCP (documentos) e caminho runtime (cena tipada) montam
+        // o mesmo mundo pela construção única e evoluem idênticos.
+        use engine_runtime::Runtime;
+        use engine_scene::{BodyType, Component, Entity, EntityId, Scene, Shape, Transform};
+
+        let config = WorldConfig::new(1.0 / 60.0, 99)
+            .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+            .with_substeps(4);
+        let scene_json = json!({"entities":[
+            {"id":"hero","transform":{"position":[0.0,2.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},
+             "components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":2.0,
+                            "shape":{"kind":"sphere","radius":0.5}}]},
+            {"id":"wall","transform":{"position":[3.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},
+             "components":[{"type":"rigid_body","body_type":"static",
+                            "shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}
+        ]});
+        let mcp = build_mcp_world(&scene_json, "scenes/main.scene.json", "main", &config);
+        assert!(mcp.is_ok());
+        let mut entity = Entity::new(EntityId::from_raw("hero"));
+        entity.transform = Transform {
+            position: [0.0, 2.0, 0.0],
+            ..Transform::default()
+        };
+        entity.components.push(Component::RigidBody {
+            body_type: BodyType::Dynamic,
+            mass_kg: Some(2.0),
+            physics_material: None,
+            shape: Shape::Sphere { radius: 0.5 },
+            collision_layer: None,
+        });
+        let mut wall = Entity::new(EntityId::from_raw("wall"));
+        wall.transform = Transform {
+            position: [3.0, 0.0, 0.0],
+            ..Transform::default()
+        };
+        wall.components.push(Component::RigidBody {
+            body_type: BodyType::Static,
+            mass_kg: None,
+            physics_material: None,
+            shape: Shape::Box {
+                size: [1.0, 1.0, 1.0],
+            },
+            collision_layer: None,
+        });
+        let runtime = Runtime::new_with_config(Scene::from_entities(vec![entity, wall]), config);
+        assert!(runtime.is_ok());
+        if let (Ok((mut mcp_world, _, _)), Ok(mut runtime)) = (mcp, runtime) {
+            assert_eq!(mcp_world.state_hash(), runtime.state_hash());
+            for _ in 0..12 {
+                let report = mcp_world.step(1);
+                assert!(report.is_ok());
+                let runtime_hash = runtime.step();
+                assert!(runtime_hash.is_ok());
+                assert_eq!(mcp_world.state_hash(), runtime.state_hash());
+                let snapshot = runtime.render_snapshot();
+                for (id, body) in mcp_world.bodies() {
+                    let rendered = snapshot.bodies().iter().find(|b| b.id() == id.as_str());
+                    assert!(rendered.is_some());
+                    if let Some(rendered) = rendered {
+                        assert_eq!(body.position().to_array(), rendered.position());
+                    }
+                }
+            }
+            // Gravidade de verdade: hero caiu dos 2 m iniciais.
+            let hero = mcp_world.bodies().values().next();
+            assert!(hero.is_some_and(|body| body.position().y < 2.0));
+        }
+    }
+
+    const PARITY_MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+    const PARITY_SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,2.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":2.0,"shape":{"kind":"sphere","radius":0.5}}]},{"id":"wall","transform":{"position":[3.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"static","shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}]}"#;
+    const PARITY_PHYSICS: &str = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60,"substeps":4}}"#;
+
+    fn write_parity_project() -> (
+        String,
+        std::path::PathBuf,
+        TestProjectCleanup,
+        BTreeMap<String, Vec<u8>>,
+    ) {
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = format!(".mcp-parity-project-{}-{nonce}", std::process::id());
+        let root = std::path::PathBuf::from(&dir);
+        assert!(fs::create_dir(&root).is_ok());
+        let cleanup = TestProjectCleanup(root.clone());
+        assert!(fs::create_dir(root.join("scenes")).is_ok());
+        assert!(fs::write(root.join("project.toml"), PARITY_MANIFEST).is_ok());
+        assert!(fs::write(root.join("scenes/main.scene.json"), PARITY_SCENE).is_ok());
+        assert!(fs::write(root.join("world.physics.json"), PARITY_PHYSICS).is_ok());
+        let raw = BTreeMap::from([
+            (
+                "project.toml".to_owned(),
+                PARITY_MANIFEST.as_bytes().to_vec(),
+            ),
+            (
+                "scenes/main.scene.json".to_owned(),
+                PARITY_SCENE.as_bytes().to_vec(),
+            ),
+            (
+                "world.physics.json".to_owned(),
+                PARITY_PHYSICS.as_bytes().to_vec(),
+            ),
+        ]);
+        (dir, root, cleanup, raw)
+    }
+
+    fn parity_runtime_scene() -> engine_scene::Scene {
+        use engine_scene::{BodyType, Component, Entity, EntityId, Scene, Shape, Transform};
+
+        let mut hero = Entity::new(EntityId::from_raw("hero"));
+        hero.transform = Transform {
+            position: [0.0, 2.0, 0.0],
+            ..Transform::default()
+        };
+        hero.components.push(Component::RigidBody {
+            body_type: BodyType::Dynamic,
+            mass_kg: Some(2.0),
+            physics_material: None,
+            shape: Shape::Sphere { radius: 0.5 },
+            collision_layer: None,
+        });
+        let mut wall = Entity::new(EntityId::from_raw("wall"));
+        wall.transform = Transform {
+            position: [3.0, 0.0, 0.0],
+            ..Transform::default()
+        };
+        wall.components.push(Component::RigidBody {
+            body_type: BodyType::Static,
+            mass_kg: None,
+            physics_material: None,
+            shape: Shape::Box {
+                size: [1.0, 1.0, 1.0],
+            },
+            collision_layer: None,
+        });
+        Scene::from_entities(vec![hero, wall])
+    }
+
+    #[test]
+    fn mcp_dispatch_and_runtime_are_identical_tick_by_tick_from_physics_document() {
+        // Paridade real da #68: o lado MCP não monta WorldConfig à mão.
+        // A configuração nasce do `.physics.json` pela tradução de
+        // documentos e a resposta pública vem de dispatch_tool; o mundo
+        // interno traduzido só expõe o hash interno para comparação.
+        use engine_runtime::Runtime;
+
+        let (dir, _root, _cleanup, raw) = write_parity_project();
+        let scene_document: Value = serde_json::from_str(PARITY_SCENE).unwrap_or(Value::Null);
+        let physics_document: Value = serde_json::from_str(PARITY_PHYSICS).unwrap_or(Value::Null);
+        let dt = 1.0 / 60.0;
+        let seed = 99;
+        let mcp_config = world_config_from_physics_documents(
+            dt,
+            seed,
+            &[("world.physics.json", &physics_document)],
+        );
+        assert!(mcp_config.is_ok());
+        let Some(mcp_config) = mcp_config.ok() else {
+            return;
+        };
+        assert_eq!(mcp_config.gravity, Vec3::new(0.0, -9.81, 0.0));
+        assert_eq!(mcp_config.substeps, 4);
+        assert_eq!(mcp_config.dt, dt);
+        assert_eq!(mcp_config.seed, seed);
+
+        let mcp = build_mcp_world(
+            &scene_document,
+            "scenes/main.scene.json",
+            "main_hall",
+            &mcp_config,
+        );
+        assert!(mcp.is_ok());
+        // O runtime recebe a configuração equivalente explícita; quem
+        // prova a tradução documento -> config é o lado MCP acima.
+        let runtime_config = WorldConfig::new(dt, seed)
+            .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+            .with_substeps(4);
+        let runtime = Runtime::new_with_config(parity_runtime_scene(), runtime_config);
+        assert!(runtime.is_ok());
+        let (Ok((mut mcp_world, rotations, _warnings)), Ok(mut runtime)) = (mcp, runtime) else {
+            return;
+        };
+
+        // Hash interno do mundo físico: é este que deve ser idêntico
+        // entre MCP e runtime. O `state_hash` público do MCP ainda tem
+        // a composição histórica (mundo + ir_hash + cena + rotações)
+        // até o ADR da fatia 3 separar os nomes/contratos.
+        assert_eq!(mcp_world.state_hash(), runtime.state_hash());
+        for tick in 1..=12_u64 {
+            assert!(mcp_world.step(1).is_ok());
+            assert!(runtime.step().is_ok());
+            let internal_world_hash = runtime.state_hash();
+            assert_eq!(mcp_world.state_hash(), internal_world_hash);
+
+            let response = dispatch_tool(
+                "physics_step",
+                json!({
+                    "contract_version": 1,
+                    "project_path": dir,
+                    "scene_id": "main_hall",
+                    "seed": seed,
+                    "dt": dt,
+                    "ticks": tick
+                }),
+            );
+            assert!(response.is_ok(), "tick {tick}: {response:?}");
+            let Ok(response) = response else {
+                return;
+            };
+            assert_eq!(response["ticks_simulated"], tick);
+            assert_eq!(response["nan_detected"], false);
+
+            let snapshot = runtime.render_snapshot();
+            let entities = response["entities"].as_array();
+            assert!(entities.is_some_and(|entities| entities.len() == snapshot.bodies().len()));
+            if let Some(entities) = entities {
+                for body in snapshot.bodies() {
+                    let entity = entities
+                        .iter()
+                        .find(|entity| entity["entity_id"] == body.id());
+                    assert!(entity.is_some(), "tick {tick}, corpo {}", body.id());
+                    if let Some(entity) = entity {
+                        let position = entity["position"].as_array().map(|components| {
+                            components
+                                .iter()
+                                .filter_map(Value::as_f64)
+                                .collect::<Vec<_>>()
+                        });
+                        assert_eq!(
+                            position,
+                            Some(body.position().to_vec()),
+                            "tick {tick}, corpo {}",
+                            body.id()
+                        );
+                    }
+                }
+            }
+
+            // Relação esperada até o ADR da fatia 3: o state_hash
+            // público é derivado do mesmo mundo interno, mas não é o
+            // hash interno; ele embute ir_hash, cena e rotações.
+            let mut expected_public_input = mcp_world.canonical_bytes();
+            expected_public_input.extend_from_slice(hash_project(&raw).as_bytes());
+            expected_public_input.extend_from_slice(b"main_hall");
+            assert!(append_canonical_rotations(&mut expected_public_input, &rotations).is_ok());
+            assert_eq!(
+                response["state_hash"],
+                sha256_prefixed(&expected_public_input)
+            );
+            assert_ne!(response["state_hash"], internal_world_hash);
+        }
+        let hero = mcp_world.bodies().values().next();
+        assert!(hero.is_some_and(|body| body.position().y < 2.0));
+    }
+
+    #[test]
+    fn physics_document_translation_defaults_absent_fields() {
+        let config_for = |document: Option<Value>| {
+            let documents = document
+                .as_ref()
+                .map(|document| vec![("world.physics.json", document)])
+                .unwrap_or_default();
+            world_config_from_physics_documents(0.01, 7, &documents)
+        };
+        for document in [
+            None,
+            Some(json!({})),
+            Some(json!({"world": {}})),
+            Some(json!({"tick": {}})),
+            Some(json!({"world": {}, "tick": {}})),
+            Some(json!({"world": {"id": "world"}, "tick": {"rate_hz": 60}})),
+        ] {
+            let config = config_for(document);
+            assert!(config.is_ok());
+            if let Ok(config) = config {
+                assert_eq!(config.gravity, Vec3::ZERO);
+                assert_eq!(config.substeps, 1);
+                assert_eq!(config.dt, 0.01);
+                assert_eq!(config.seed, 7);
+            }
+        }
+
+        let only_gravity = config_for(Some(json!({"world": {"gravity": [1.0, -2.0, 3.0]}})));
+        assert!(only_gravity.is_ok_and(|config| {
+            config.gravity == Vec3::new(1.0, -2.0, 3.0) && config.substeps == 1
+        }));
+        let only_substeps = config_for(Some(json!({"tick": {"substeps": 4}})));
+        assert!(
+            only_substeps.is_ok_and(|config| config.gravity == Vec3::ZERO && config.substeps == 4)
+        );
+    }
+
+    #[test]
+    fn invalid_world_config_precedes_body_and_rotation_errors() {
+        // O schema IR normalmente barra substeps=0 antes daqui; esta é a
+        // fronteira do construtor MCP, onde a ordem histórica v1 exige
+        // PHYSICS_INVALID_WORLD antes de quaternion/corpo inválido.
+        let invalid_quaternion_scene = json!({"entities":[
+            {"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,1.0]},
+             "components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,
+                            "shape":{"kind":"sphere","radius":0.5}}]}
+        ]});
+        let physics_document = json!({
+            "world": {"gravity": [0.0, -9.81, 0.0]},
+            "tick": {"substeps": 0}
+        });
+        let translated = world_config_from_physics_documents(
+            1.0 / 60.0,
+            99,
+            &[("world.physics.json", &physics_document)],
+        );
+        assert!(translated.is_ok());
+        let Some(translated) = translated.ok() else {
+            return;
+        };
+        assert_eq!(translated.substeps, 0);
+
+        for config in [
+            translated,
+            WorldConfig::new(0.0, 99),
+            WorldConfig::new(1.0 / 60.0, 99).with_gravity(Vec3::new(f64::NAN, 0.0, 0.0)),
+            WorldConfig::new(1.0 / 60.0, 99).with_substeps(65),
+        ] {
+            let error = build_mcp_world(
+                &invalid_quaternion_scene,
+                "scenes/main.scene.json",
+                "main_hall",
+                &config,
+            )
+            .err();
+            assert_eq!(
+                error.as_ref().map(|error| error.code.as_ref()),
+                Some("PHYSICS_INVALID_WORLD")
+            );
+        }
+
+        let empty_scene = json!({"entities": []});
+        let error = build_mcp_world(
+            &empty_scene,
+            "scenes/main.scene.json",
+            "main_hall",
+            &translated,
+        )
+        .err();
+        assert_eq!(
+            error.as_ref().map(|error| error.code.as_ref()),
+            Some("PHYSICS_INVALID_WORLD")
+        );
+        assert_eq!(
+            error.as_ref().map(|error| error.message.as_ref()),
+            Some("substeps inválido (0): deve estar em 1..=64")
+        );
+    }
+
+    #[test]
+    fn body_metadata_errors_precede_transform_errors_per_entity() {
+        // B1 do PR #77: precedência histórica por entidade — tipo
+        // cinemático e massa inválida vencem posição/quaternion
+        // inválidos da mesma entidade.
+        let config = WorldConfig::new(1.0 / 60.0, 99);
+        let cases = [
+            (
+                // Cinemático + posição inválida.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0],"rotation":[0.0,0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"kinematic",
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_UNSUPPORTED_BODY_TYPE",
+            ),
+            (
+                // Cinemático + quaternion inválido.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"kinematic",
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_UNSUPPORTED_BODY_TYPE",
+            ),
+            (
+                // Massa inválida + posição inválida.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0],"rotation":[0.0,0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":0.0,
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_INVALID_MASS",
+            ),
+            (
+                // Massa inválida + quaternion inválido.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":-1.0,
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_INVALID_MASS",
+            ),
+        ];
+        for (scene, expected_code) in cases {
+            let error =
+                build_mcp_world(&scene, "scenes/main.scene.json", "main_hall", &config).err();
+            assert_eq!(
+                error.as_ref().map(|error| error.code.as_ref()),
+                Some(expected_code)
+            );
+        }
+    }
+
+    #[test]
+    fn build_world_errors_map_to_mcp_v1_codes_and_messages() {
+        use engine_physics::PhysicsError;
+
+        let cases = [
+            (
+                BuildWorldError::NoBodies,
+                "PHYSICS_NO_BODIES",
+                "Cena 'main_hall' não contém rigid_body.",
+                Some("Adicione ao menos uma entidade com componente rigid_body."),
+            ),
+            (
+                BuildWorldError::UnsupportedBodyType {
+                    entity_id: "moving".to_owned(),
+                },
+                "PHYSICS_UNSUPPORTED_BODY_TYPE",
+                "Corpo 'moving' é kinematic e não pode ser representado pelo World atual.",
+                Some("Use dynamic ou static nesta fatia."),
+            ),
+            (
+                BuildWorldError::InvalidMass {
+                    entity_id: "hero".to_owned(),
+                },
+                "PHYSICS_INVALID_MASS",
+                "Corpo 'hero' requer mass_kg positivo.",
+                None,
+            ),
+            (
+                BuildWorldError::World(PhysicsError::InvalidSubsteps { substeps: 0 }),
+                "PHYSICS_INVALID_WORLD",
+                "substeps inválido (0): deve estar em 1..=64",
+                None,
+            ),
+            (
+                BuildWorldError::Body {
+                    entity_id: "Bad Id".to_owned(),
+                    source: PhysicsError::InvalidId {
+                        id: "Bad Id".to_owned(),
+                    },
+                },
+                "PHYSICS_INVALID_BODY_ID",
+                "id inválido 'Bad Id': esperado ^[a-z][a-z0-9_-]{0,63}$",
+                None,
+            ),
+            (
+                BuildWorldError::Body {
+                    entity_id: "hero".to_owned(),
+                    source: PhysicsError::DuplicateBody {
+                        id: "hero".to_owned(),
+                    },
+                },
+                "PHYSICS_INVALID_BODY",
+                "corpo com id 'hero' já existe no mundo",
+                None,
+            ),
+        ];
+        for (error, code, message, suggestion) in cases {
+            let mapped = map_build_world_error(error, "main_hall");
+            assert_eq!(mapped.code.as_ref(), code);
+            assert_eq!(mapped.message.as_ref(), message);
+            assert_eq!(mapped.suggestion.as_deref(), suggestion);
+            assert!(!mapped.retryable);
+        }
+    }
 
     #[test]
     fn canonical_rotations_collapse_negative_zero_with_be_format() {

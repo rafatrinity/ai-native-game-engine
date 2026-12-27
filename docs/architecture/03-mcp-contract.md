@@ -48,6 +48,19 @@ versão maior + ADR, como no IR.
   (`retryable: true` para leituras, `false` para escritas sem chave
   confirmada).
 
+## Construção única de mundo (issue #68, fatia 2)
+
+`physics_step` (MCP) e `engine-runtime` montam o mundo pela mesma
+função, `engine_physics::build_world`, a partir de uma entrada comum
+(`WorldConfig` + `BodySpec`): gravidade e substeps vêm do documento
+`.physics.json` no MCP e da configuração explícita
+(`Runtime::new_with_config`) no runtime; sem declaração, o default
+histórico é gravidade nula e um substep. Massa dinâmica default de
+1 kg, corpo estático com massa inversa zero, cinemático como erro
+estruturado e velocidade inicial zero valem nos dois caminhos, com
+paridade de posições e hash provada tick a tick em teste. O MCP não
+depende de `engine-runtime` em produção (só em teste de paridade).
+
 ## Limites do servidor local (hardening, issue #67)
 
 Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
