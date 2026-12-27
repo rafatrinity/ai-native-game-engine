@@ -1,8 +1,8 @@
 # engine-script
 
-Runtime WASM sandboxed para scripts de gameplay (ADR 0009). Esta é a fatia 1:
-fundação isolada, sem ABI de cena, sem integração com o runtime e sem
-`project.toml`. O ADR cita `crates/engine-script`; o diretório é
+Runtime WASM sandboxed para scripts de gameplay (ADR 0009). Fatias 1 e 2:
+sandbox, hot-reload com preservação de estado e medição de reload. Ainda sem ABI
+de cena, integração com o runtime (fatia 3) ou `project.toml`. O ADR cita `crates/engine-script`; o diretório é
 `crates/script`, pela convenção do workspace.
 
 ## Contrato do sandbox
@@ -18,8 +18,53 @@ fundação isolada, sem ABI de cena, sem integração com o runtime e sem
 Entrada apenas em `.wasm` binário. Threads, memory64, multi-memory, relaxed
 SIMD, GC e component model ficam desligados; NaN é canonicalizado.
 
-`reload` troca a instância só após carregar o candidato por inteiro. Um trap
-durante uma chamada **não desfaz** escritas já feitas pelo guest.
+`reload` troca a instância só após carregar o candidato por inteiro e restaurar
+o estado nele. Um trap durante uma chamada **não desfaz** escritas já feitas
+pelo guest, e o `reload` seguinte copia o estado como estiver.
+
+## Estado preservado no hot-reload
+
+O guest declara a região exportando:
+
+| Export | Tipo |
+| --- | --- |
+| `memory` | memória linear |
+| `engine_state_ptr` | `() -> i32` |
+| `engine_state_len` | `() -> i32` |
+
+A região é resolvida na carga e precisa ser fixa (por exemplo, um `static`).
+`snapshot` e `restore` copiam os bytes sem executar o guest.
+
+| Instância atual | Módulo novo | Resultado do `reload` |
+| --- | --- | --- |
+| sem região | qualquer | troca; estado começa do zero |
+| com região | região do mesmo tamanho (o endereço pode mudar) | troca; bytes copiados |
+| com região | sem região ou de outro tamanho | `script.state_mismatch`; nada muda |
+
+Limitações: globais e memória fora da região não são preservados. O host compara
+só o **tamanho**; mudar o layout mantendo o tamanho reinterpreta os bytes.
+Durante o `reload` coexistem as duas instâncias e a cópia do estado.
+
+## Tempo de hot-reload
+
+Mede `reload` (compilar, instanciar e restaurar) de um módulo sintético de 1 000
+funções com 64 KiB de estado, em build release:
+
+```sh
+python3 crates/script/bench/measure_reload.py
+```
+
+O cronômetro fica no script porque `clippy.toml` proíbe `std::time::Instant`.
+Os intervalos incluem o custo de escrever e ler uma linha no pipe.
+
+Threshold: 3 × p95 medido, arredondado para cima em ms. Ele não é verificado no
+CI.
+
+| Campo | Valor |
+| --- | --- |
+| Hardware | AMD EPYC 9D25, 4 CPUs, Linux x86_64 (VM do orquestrador, 2026-12-27) |
+| Mediana / p95 / máximo | 1232.21 / 1323.73 / 1398.12 ms (100 reloads) |
+| Threshold | 3972 ms (3 × p95) |
 
 ## Exceção de determinismo: epoch
 

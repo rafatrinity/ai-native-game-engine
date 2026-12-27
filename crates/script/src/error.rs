@@ -68,6 +68,18 @@ pub enum ScriptError {
         /// Nome solicitado.
         name: String,
     },
+    /// Declaração de região de estado inválida.
+    InvalidState {
+        /// Motivo da rejeição.
+        reason: String,
+    },
+    /// Snapshot incompatível com a região de estado de destino.
+    StateMismatch {
+        /// Tamanho do snapshot em bytes.
+        snapshot_bytes: usize,
+        /// Tamanho da região de destino; `None` se não houver região.
+        region_bytes: Option<usize>,
+    },
     /// Falha de instanciação que não é trap nem violação de limite.
     Instantiation {
         /// Motivo da falha.
@@ -91,6 +103,8 @@ impl ScriptError {
             Self::Deadline { .. } => "script.deadline",
             Self::Trap { .. } => "script.trap",
             Self::MissingExport { .. } => "script.missing_export",
+            Self::InvalidState { .. } => "script.invalid_state",
+            Self::StateMismatch { .. } => "script.state_mismatch",
             Self::Instantiation { .. } => "script.instantiation",
         }
     }
@@ -127,6 +141,17 @@ impl fmt::Display for ScriptError {
             Self::Trap { reason } => write!(f, "trap do script: {reason}"),
             Self::MissingExport { name } => {
                 write!(f, "export '{name}' ausente ou diferente de (i32) -> i32")
+            }
+            Self::InvalidState { reason } => write!(f, "estado inválido: {reason}"),
+            Self::StateMismatch {
+                snapshot_bytes,
+                region_bytes,
+            } => {
+                write!(f, "snapshot de {snapshot_bytes} bytes incompatível: ")?;
+                match region_bytes {
+                    Some(bytes) => write!(f, "região de {bytes} bytes"),
+                    None => write!(f, "módulo sem região de estado"),
+                }
             }
             Self::Instantiation { reason } => write!(f, "falha ao instanciar: {reason}"),
         }

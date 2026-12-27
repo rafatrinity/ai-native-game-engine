@@ -1,4 +1,4 @@
-//! Runtime WASM sandboxed para scripts de gameplay (ADR 0009, fatia 1).
+//! Runtime WASM sandboxed para scripts de gameplay (ADR 0009).
 //!
 //! O host é *deny-by-default*: não há WASI e o único import aceito é
 //! [`ABI_IMPORT`]. Memória, tabelas, fuel e tempo de parede são limitados.
@@ -6,14 +6,21 @@
 //! # Rollback
 //!
 //! [`ScriptHost::reload`] só troca a instância depois que o candidato foi
-//! compilado, validado e instanciado. Em qualquer falha a instância anterior
-//! permanece intacta, inclusive seu estado.
+//! compilado, validado, instanciado e de ter recebido o estado da instância
+//! anterior. Em qualquer falha ela permanece intacta, inclusive seu estado.
+//!
+//! # Estado
+//!
+//! Só é preservada a região que o guest declara exportando
+//! `engine_state_ptr: () -> i32`, `engine_state_len: () -> i32` e a memória
+//! como `memory`. Globais, tabelas e o resto da memória vêm do módulo novo.
 //!
 //! Uma *chamada* que aborta devolve erro e mantém a instância utilizável, mas
 //! **não desfaz** escritas em memória ou globais feitas antes do aborto.
 
 mod error;
 mod limits;
+mod state;
 mod ticker;
 
 use std::sync::Arc;
@@ -26,6 +33,7 @@ use wasmtime::{
 pub use error::ScriptError;
 pub use limits::{Limits, MAX_MEMORY_BYTES, MAX_TABLE_ELEMENTS};
 
+use state::StateRegion;
 use ticker::Ticker;
 
 /// Allowlist de imports: `(namespace, nome)` da única função exposta,
@@ -129,11 +137,13 @@ impl ScriptHost {
 
     /// Compila, valida os imports e instancia um `.wasm` binário.
     ///
-    /// A função `start`, se houver, roda sob os mesmos limites de uma chamada.
+    /// A função `start`, se houver, e os exports que declaram a região de
+    /// estado rodam sob os mesmos limites de uma chamada.
     ///
     /// # Errors
     ///
-    /// Módulo inválido, import fora da allowlist, violação de limite ou trap.
+    /// Módulo inválido, import fora da allowlist, região de estado inválida,
+    /// violação de limite ou trap.
     pub fn load(&self, wasm: &[u8]) -> Result<ScriptInstance, ScriptError> {
         let module = Module::from_binary(&self.engine, wasm).map_err(|error| {
             ScriptError::InvalidModule {
@@ -162,21 +172,34 @@ impl ScriptHost {
             })
         })?;
 
+        let state = StateRegion::locate(&mut store, &instance, &self.limits)?;
+
         Ok(ScriptInstance {
             store,
             instance,
+            state,
             limits: self.limits,
             _ticker: Arc::clone(&self.ticker),
         })
     }
 
-    /// Substitui `current` pelo módulo novo somente se ele carregar por inteiro.
+    /// Substitui `current` pelo módulo novo somente se ele carregar por inteiro
+    /// e receber o estado de `current`.
+    ///
+    /// O estado é copiado depois da `start` do módulo novo, sobrescrevendo o
+    /// que ela tenha escrito na região. Se `current` não declara estado, o
+    /// módulo novo começa do zero.
     ///
     /// # Errors
     ///
-    /// Os mesmos de [`ScriptHost::load`]; `current` não é alterado.
+    /// Os de [`ScriptHost::load`] e [`ScriptError::StateMismatch`] se o módulo
+    /// novo não declarar uma região do mesmo tamanho. `current` não é alterado.
     pub fn reload(&self, current: &mut ScriptInstance, wasm: &[u8]) -> Result<(), ScriptError> {
-        *current = self.load(wasm)?;
+        let mut candidate = self.load(wasm)?;
+        if let Some(state) = current.snapshot() {
+            candidate.restore(&state)?;
+        }
+        *current = candidate;
         Ok(())
     }
 }
@@ -185,11 +208,39 @@ impl ScriptHost {
 pub struct ScriptInstance {
     store: Store<Guard>,
     instance: Instance,
+    state: Option<StateRegion>,
     limits: Limits,
     _ticker: Arc<Ticker>,
 }
 
 impl ScriptInstance {
+    /// Copia a região de estado para fora do módulo, sem executar o guest.
+    ///
+    /// `None` se o módulo não declara estado.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Vec<u8>> {
+        self.state.as_ref().map(|region| region.read(&self.store))
+    }
+
+    /// Escreve `state` na região declarada, sem executar o guest.
+    ///
+    /// # Errors
+    ///
+    /// [`ScriptError::StateMismatch`] se não houver região ou o tamanho
+    /// divergir; nada é escrito.
+    pub fn restore(&mut self, state: &[u8]) -> Result<(), ScriptError> {
+        match &self.state {
+            Some(region) if region.len() == state.len() => {
+                region.write(&mut self.store, state);
+                Ok(())
+            }
+            region => Err(ScriptError::StateMismatch {
+                snapshot_bytes: state.len(),
+                region_bytes: region.as_ref().map(StateRegion::len),
+            }),
+        }
+    }
+
     /// Chama a função exportada `name`, de assinatura `(i32) -> i32`.
     ///
     /// Cada chamada recebe fuel e prazo novos.
