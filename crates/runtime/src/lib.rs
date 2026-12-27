@@ -31,8 +31,11 @@ pub enum RuntimeError {
     NonFiniteState,
     /// Um hook falhou; o estado do runtime permanece no tick anterior.
     HookFailed {
+        /// Fase do hook que retornou erro.
         phase: HookPhase,
+        /// Índice zero-based na lista de hooks daquela fase.
         hook_index: usize,
+        /// Falha estruturada produzida pelo hook.
         error: HookError,
     },
 }
