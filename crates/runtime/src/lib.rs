@@ -167,10 +167,10 @@ impl RenderSnapshot {
                 velocity: body.velocity().to_array(),
             }
         }).collect::<Vec<_>>();
-        let mut canonical = format!("runtime-render-snapshot-v1\\ntick={}\\nbodies={}\\n", world.tick(), bodies.len());
+        let mut canonical = format!("runtime-render-snapshot-v1\ntick={}\nbodies={}\n", world.tick(), bodies.len());
         for body in &bodies {
             canonical.push_str(&format!(
-                "body {} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}\\n",
+                "body {} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}\n",
                 body.id,
                 body.position[0].to_bits(), body.position[1].to_bits(), body.position[2].to_bits(),
                 body.velocity[0].to_bits(), body.velocity[1].to_bits(), body.velocity[2].to_bits()
