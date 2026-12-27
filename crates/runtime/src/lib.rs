@@ -87,11 +87,7 @@ impl Runtime {
 
         for entity in &scene.entities {
             for component in &entity.components {
-                let Component::RigidBody {
-                    body_type,
-                    mass_kg,
-                    ..
-                } = component
+                let Component::RigidBody { body_type, mass_kg, .. } = component
                 else {
                     continue;
                 };
@@ -260,7 +256,9 @@ mod tests {
         assert!(runtime.is_ok());
         if let Ok(runtime) = &mut runtime {
             let hash = runtime.step();
-            assert!(hash.as_ref().is_ok_and(|value| value.starts_with("sha256:")));
+            assert!(hash
+                .as_ref()
+                .is_ok_and(|value| value.starts_with("sha256:")));
             assert_eq!(runtime.tick(), 1);
             assert_eq!(runtime.hash_history().len(), 1);
             assert_eq!(hash.ok(), runtime.hash_history().last().cloned());
