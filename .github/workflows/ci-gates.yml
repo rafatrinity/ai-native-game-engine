@@ -214,6 +214,73 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
+  shaders-real-slangc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Extract and validate pinned Slang constants (issue 71)
+        run: |
+          set -euo pipefail
+          # Constantes lidas da fonte da verdade: crates/shaders/src/lib.rs.
+          # Sem execucao dinamica: formato estrito validado e transporte via GITHUB_ENV.
+          python3 - <<'PYEOF'
+          import os
+          import re
+          src = open("crates/shaders/src/lib.rs", encoding="utf-8").read()
+          values = {}
+          for name in ("SLANG_VERSION", "SLANG_TARBALL_SHA256", "SLANG_TARBALL_URL"):
+              m = re.search(rf'pub const {name}: &str =\s*"([^"]+)"', src)
+              if not m:
+                  raise SystemExit(f"constante {name} nao encontrada em lib.rs")
+              values[name] = m.group(1)
+          version = values["SLANG_VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"SLANG_VERSION fora do formato estrito: {version!r}")
+          if not re.fullmatch(r"[0-9a-f]{64}", values["SLANG_TARBALL_SHA256"]):
+              raise SystemExit("SLANG_TARBALL_SHA256 fora do formato estrito (64 hex minusculo)")
+          expected_url = (
+              "https://github.com/shader-slang/slang/releases/download/"
+              f"v{version}/slang-{version}-linux-x86_64.tar.gz"
+          )
+          if values["SLANG_TARBALL_URL"] != expected_url:
+              raise SystemExit(
+                  f"SLANG_TARBALL_URL nao e a URL oficial esperada: {values['SLANG_TARBALL_URL']!r}"
+              )
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              for name, value in values.items():
+                  env.write(f"{name}={value}\n")
+          print(f"constantes validadas: Slang {version}, sha256 {values['SLANG_TARBALL_SHA256']}")
+          PYEOF
+      - name: Download pinned Slang, verify checksum and compile fixture (issue 71)
+        run: |
+          set -euo pipefail
+          TARBALL="$RUNNER_TEMP/slang-${SLANG_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$TARBALL" "$SLANG_TARBALL_URL"
+          echo "${SLANG_TARBALL_SHA256}  ${TARBALL}" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/slang"
+          tar -xzf "$TARBALL" -C "$RUNNER_TEMP/slang"
+          SLANGC_BIN="$RUNNER_TEMP/slang/bin/slangc"
+          test -x "$SLANGC_BIN"
+          REPORTED="$("$SLANGC_BIN" -version 2>&1)"
+          echo "slangc -version: $REPORTED"
+          case "$REPORTED" in
+            *"$SLANG_VERSION"*) ;;
+            *) echo "::error::slangc reportou '$REPORTED', esperado conter $SLANG_VERSION"; exit 1 ;;
+          esac
+          SLANGC_SHA256="$(sha256sum "$SLANGC_BIN" | cut -d' ' -f1)"
+          {
+            echo "## Slang real pinado (issue #71)"
+            echo ""
+            echo "- Versão pinada: \`$SLANG_VERSION\` (reportada: \`$REPORTED\`)"
+            echo "- Tarball: $SLANG_TARBALL_URL"
+            echo "- SHA-256 do tarball (verificado): \`$SLANG_TARBALL_SHA256\`"
+            echo "- SHA-256 do binário slangc: \`$SLANGC_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          SLANGC="$SLANGC_BIN" \
+          SLANGC_SHA256="$SLANGC_SHA256" \
+          SLANGC_REAL_REQUIRED=1 \
+            cargo test -p engine-shaders --locked --test wave1 real_slangc_compiles_fixture -- --exact --nocapture
+
   opentofu-validate:
     runs-on: ubuntu-latest
     steps:

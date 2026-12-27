@@ -1,21 +1,64 @@
-//! Pipeline de shaders Slang (fatia 1 da #10).
+//! Pipeline de shaders Slang (fatia 1 da #10, hardening da #71 fatias 1–2).
 //!
-//! Toolchain pinada: Slang [`SLANG_VERSION`], tarball linux-x86_64 com
-//! sha256 [`SLANG_TARBALL_SHA256`]. Atualizar é mudança explícita que
-//! invalida cache/golden. O binário é localizado via `SLANGC` ou PATH;
-//! ausência é diagnóstico estruturado, nunca fallback silencioso.
+//! Toolchain pinada: Slang [`SLANG_VERSION`], tarball linux-x86_64 em
+//! [`SLANG_TARBALL_URL`] com sha256 [`SLANG_TARBALL_SHA256`]. Atualizar é
+//! mudança explícita que invalida cache/golden. O binário é localizado via
+//! `SLANGC` ou PATH; ausência é diagnóstico estruturado, nunca fallback
+//! silencioso.
+//!
+//! Garantias (#71):
+//! - Identidade do executável conferida por caminho resolvido com cache
+//!   ([`verify_toolchain`]): hash SHA-256 do binário (confrontado com
+//!   `SLANGC_SHA256` quando definido) e `-version` contendo
+//!   [`SLANG_VERSION`], com timeout. Em cache hit o SHA-256 atual do
+//!   arquivo é recalculado e confrontado com o hash verificado e com o
+//!   hash esperado; conteúdo trocado no mesmo caminho reverifica por
+//!   completo e hash esperado divergente retorna
+//!   `SHADER_TOOLCHAIN_CHECKSUM`. Toolchain adulterada reprova antes de
+//!   qualquer compilação.
+//! - Cada compilação roda em diretório único `compile-<pid>-<nonce>`
+//!   dentro de `work_dir`, removido ao final; compilações concorrentes no
+//!   mesmo `work_dir` não se corrompem.
+//! - `compile()` tem teto de [`COMPILE_TIMEOUT`]; em Unix o filho roda em
+//!   grupo de processos próprio e o estouro mata o grupo inteiro
+//!   (descendentes inclusive), com espera limitada também pelos pipes,
+//!   retornando `SHADER_COMPILE_TIMEOUT`. O sinal ao grupo vai pelo
+//!   utilitário `kill` em caminho absoluto (`/bin/kill`, `/usr/bin/kill` —
+//!   nunca pelo PATH) e a morte do grupo é confirmada; se o utilitário
+//!   faltar/falhar ou a morte não confirmar, o detalhe do diagnóstico diz
+//!   isso explicitamente em vez de declarar a árvore encerrada.
+//!   stdout/stderr são drenados com orçamento de bytes por stream
+//!   (excedente é descartado com marcador de truncamento), então o teto
+//!   limita duração e volume.
+//! - `#include` restrito à raiz do diretório de compilação, transitivamente:
+//!   arquivos incluídos dentro da raiz são percorridos recursivamente
+//!   (visitados contra ciclo; tetos de profundidade, de arquivos e de
+//!   bytes por arquivo e no agregado da travessia) e as mesmas regras
+//!   valem em cada camada. Forma `<...>`, caminho absoluto, `..`, NUL,
+//!   sintaxe malformada ou symlink para fora da raiz retornam
+//!   `SHADER_INCLUDE_FORBIDDEN`.
+//! - Reflexão: um único descriptor set. `binding.space` ausente ou `0` é
+//!   aceito; `space != 0` retorna `SHADER_MULTIPLE_DESCRIPTOR_SETS`
+//!   (decisão registrada em `docs/architecture/06-shaders-pipeline.md`).
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Versão pinada do Slang.
 pub const SLANG_VERSION: &str = "2026.21";
 /// SHA-256 do tarball oficial linux-x86_64 da versão pinada.
 pub const SLANG_TARBALL_SHA256: &str =
     "691f9341e5bec099eec97ee30a83bcbef541cee7fe3b4de68a821d42f9506c2f";
+/// URL oficial do tarball linux-x86_64 da versão pinada.
+pub const SLANG_TARBALL_URL: &str = "https://github.com/shader-slang/slang/releases/download/v2026.21/slang-2026.21-linux-x86_64.tar.gz";
+/// Teto de tempo de uma compilação (e da conferência de identidade).
+pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Diagnóstico estruturado do pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +88,7 @@ fn diag(code: &'static str, message: impl Into<String>) -> ShaderDiagnostic {
 pub struct Binding {
     /// Nome do parâmetro.
     pub name: String,
-    /// Slot de descriptor.
+    /// Slot de descriptor (sempre no descriptor set 0; ver módulo).
     pub slot: u64,
     /// Tipo refletido (kind do Slang).
     pub kind: String,
@@ -62,61 +105,815 @@ pub struct CompiledShader {
     pub bindings: Vec<Binding>,
 }
 
-fn slangc() -> PathBuf {
-    std::env::var_os("SLANGC").map_or_else(|| PathBuf::from("slangc"), PathBuf::from)
+/// Identidade conferida do executável `slangc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainIdentity {
+    /// Caminho resolvido do executável.
+    pub path: PathBuf,
+    /// Saída de `-version` (stdout+stderr, aparada).
+    pub version: String,
+    /// SHA-256 hex do binário.
+    pub sha256: String,
 }
 
-/// Compila fonte Slang para SPIR-V com reflexão.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Confere bytes de tarball contra [`SLANG_TARBALL_SHA256`].
 ///
 /// # Errors
-/// `SHADER_TOOLCHAIN_MISSING` sem slangc, `SHADER_COMPILE_FAILED` com a
-/// saída do compilador, `SHADER_REFLECTION_INVALID` se o JSON não parsear.
-pub fn compile(
-    source: &str,
-    entry: &str,
-    stage: &str,
-    work_dir: &Path,
-) -> Result<CompiledShader, ShaderDiagnostic> {
-    std::fs::create_dir_all(work_dir)
-        .map_err(|e| diag("SHADER_IO", format!("criar diretório de trabalho: {e}")))?;
-    let src = work_dir.join("shader.slang");
-    let spv = work_dir.join("shader.spv");
-    let refl = work_dir.join("reflection.json");
-    std::fs::write(&src, source).map_err(|e| diag("SHADER_IO", e.to_string()))?;
-    // Verificação de versão pinada antes de compilar.
-    let version = Command::new(slangc())
-        .arg("-version")
+/// `SHADER_TOOLCHAIN_CHECKSUM` se o hash divergir do pinado.
+pub fn verify_tarball_sha256(bytes: &[u8]) -> Result<String, ShaderDiagnostic> {
+    let actual = sha256_hex(bytes);
+    if actual == SLANG_TARBALL_SHA256 {
+        Ok(actual)
+    } else {
+        Err(diag(
+            "SHADER_TOOLCHAIN_CHECKSUM",
+            format!(
+                "tarball Slang {SLANG_VERSION}: esperado {SLANG_TARBALL_SHA256}, obtido {actual}"
+            ),
+        ))
+    }
+}
+
+/// Confere o arquivo de tarball em `path` contra [`SLANG_TARBALL_SHA256`].
+///
+/// # Errors
+/// `SHADER_IO` se não ler o arquivo; `SHADER_TOOLCHAIN_CHECKSUM` se divergir.
+pub fn verify_tarball_file(path: &Path) -> Result<String, ShaderDiagnostic> {
+    let bytes = std::fs::read(path).map_err(|e| diag("SHADER_IO", e.to_string()))?;
+    verify_tarball_sha256(&bytes)
+}
+
+/// Resolve o `slangc`: `SLANGC` do ambiente ou `slangc` no PATH,
+/// canonicalizando quando o arquivo existe.
+fn resolve_slangc() -> PathBuf {
+    let raw = std::env::var_os("SLANGC").map_or_else(|| PathBuf::from("slangc"), PathBuf::from);
+    resolve_path(&raw)
+}
+
+fn resolve_path(raw: &Path) -> PathBuf {
+    if raw.components().count() > 1 || raw.is_absolute() {
+        return raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(raw);
+            if candidate.is_file() {
+                return candidate.canonicalize().unwrap_or(candidate);
+            }
+        }
+    }
+    raw.to_path_buf()
+}
+
+struct ProcOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+enum RunError {
+    Spawn(std::io::Error),
+    /// Teto estourado; o detalhe diz se a árvore de processos foi
+    /// encerrada e confirmada ou se essa garantia falhou (e por quê) —
+    /// nunca declara encerrado o que não foi confirmado.
+    Timeout(String),
+}
+
+/// Caminhos absolutos aceitos para o utilitário `kill` (nunca PATH:
+/// quem controla o PATH não pode trocar o sinalizador da árvore).
+const KILL_CANDIDATES: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
+
+/// Primeiro candidato existente, na ordem de preferência. Função pura
+/// (existência injetada) para o caminho de falha ser testável sem
+/// depender do sistema de arquivos real.
+fn pick_kill<'a>(candidates: &'a [&'a str], exists: impl Fn(&Path) -> bool) -> Option<&'a Path> {
+    candidates
+        .iter()
+        .map(Path::new)
+        .find(|candidate| exists(candidate))
+}
+
+/// Resultado de tentar encerrar a árvore de processos.
+enum TreeKill {
+    /// Grupo sinalizado e morte confirmada: a verificação retornou
+    /// grupo inexistente (ESRCH), não apenas "algo falhou".
+    Confirmed,
+    /// Garantia não cumprida/confirmada; o detalhe vai no diagnóstico.
+    Unconfirmed(String),
+}
+
+impl TreeKill {
+    fn detail(&self) -> String {
+        match self {
+            Self::Confirmed => "árvore de processos encerrada e confirmada".to_owned(),
+            Self::Unconfirmed(reason) => format!(
+                "árvore de processos NÃO confirmada encerrada: {reason}; descendentes podem sobreviver"
+            ),
+        }
+    }
+}
+
+/// Estado do grupo de processos segundo `kill -s 0 -- -<pgid>`.
+/// Três estados, porque "a verificação falhou" não é "o grupo morreu":
+/// só [`GroupProbe::Gone`] autoriza declarar a morte confirmada.
+#[cfg(unix)]
+enum GroupProbe {
+    /// Exit 0: existe processo no grupo.
+    Alive,
+    /// Grupo inexistente (ESRCH): exit != 0 com "No such process" no
+    /// stderr — comportamento real do `kill` do procps, verificado
+    /// localmente (vivo: exit 0; inexistente: exit 1 + essa mensagem).
+    Gone,
+    /// Erro de execução, permissão (EPERM), uso inválido ou saída
+    /// inesperada: nada foi provado sobre o grupo. Mensagem de ESRCH
+    /// localizada também cai aqui — perde a confirmação, nunca a finge.
+    Inconclusive(String),
+}
+
+/// Sonda o grupo `pgid` com o utilitário `kill` em `kill`.
+#[cfg(unix)]
+fn group_probe(kill: &Path, pgid: u32) -> GroupProbe {
+    match Command::new(kill)
+        .args(["-s", "0", "--", &format!("-{pgid}")])
         .output()
-        .map_err(|e| {
-            diag(
-                "SHADER_TOOLCHAIN_MISSING",
-                format!("slangc {SLANG_VERSION} não executável: {e}"),
-            )
-        })?;
-    let reported = String::from_utf8_lossy(&version.stdout).trim().to_owned()
-        + String::from_utf8_lossy(&version.stderr).trim();
+    {
+        Ok(out) if out.status.success() => GroupProbe::Alive,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("No such process") {
+                GroupProbe::Gone
+            } else {
+                GroupProbe::Inconclusive(format!(
+                    "{} -s 0 no grupo {pgid} retornou {}: {}",
+                    kill.display(),
+                    out.status,
+                    stderr.trim()
+                ))
+            }
+        }
+        Err(e) => GroupProbe::Inconclusive(format!(
+            "não executou {} para sondar o grupo {pgid}: {e}",
+            kill.display()
+        )),
+    }
+}
+
+/// Mata o grupo de processos do filho (Unix) e confirma a morte; nas
+/// demais plataformas, ou se o utilitário faltar/falhar, encerra só o
+/// processo direto e reporta a garantia como não confirmada. O workspace
+/// proíbe `unsafe` e `libc` não é dependência direta, então o sinal ao
+/// grupo vai pelo utilitário `kill` em caminho absoluto
+/// (`kill -s KILL -- -<pgid>`; o `--` é indispensável — sem ele o `kill`
+/// externo interpreta `-<pgid>` como sinal e atinge o próprio grupo).
+fn kill_process_tree(child: &mut std::process::Child) -> TreeKill {
+    #[cfg(unix)]
+    {
+        let kill = pick_kill(&KILL_CANDIDATES, |c| c.is_file());
+        kill_process_tree_with(child, kill)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        TreeKill::Unconfirmed("sem grupo de processos nesta plataforma".to_owned())
+    }
+}
+
+/// Núcleo Unix de [`kill_process_tree`] com o utilitário injetável, para
+/// o caminho de falha de execução ser testável. Só confirma a morte
+/// quando a sonda retorna [`GroupProbe::Gone`]; sonda inconclusiva é
+/// garantia não confirmada, com o motivo no diagnóstico.
+#[cfg(unix)]
+fn kill_process_tree_with(child: &mut std::process::Child, kill: Option<&Path>) -> TreeKill {
+    let pgid = child.id();
+    if pgid <= 1 {
+        let _ = child.kill();
+        return TreeKill::Unconfirmed(format!("pgid inválido ({pgid})"));
+    }
+    let Some(kill) = kill else {
+        let _ = child.kill();
+        return TreeKill::Unconfirmed(format!(
+            "utilitário kill ausente em {}",
+            KILL_CANDIDATES.join(" e ")
+        ));
+    };
+    // Envio do SIGKILL ao grupo. Falha aqui não decide nada sozinha:
+    // quem decide é a sonda (grupo pode já ter morrido — ESRCH — ou o
+    // utilitário pode nem executar, o que a sonda também acusa).
+    let sent = match Command::new(kill)
+        .args(["-s", "KILL", "--", &format!("-{pgid}")])
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "{} -s KILL no grupo {pgid} retornou {}: {}",
+            kill.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!(
+            "não executou {} para sinalizar o grupo {pgid}: {e}",
+            kill.display()
+        )),
+    };
+    // Confirma a morte com teto curto. Colhe o filho durante a espera:
+    // o líder zumbi não colhido manteria o grupo "vivo" até o wait do
+    // chamador.
+    let poll = Duration::from_millis(5);
+    let mut elapsed = Duration::ZERO;
+    loop {
+        match group_probe(kill, pgid) {
+            GroupProbe::Gone => return TreeKill::Confirmed,
+            GroupProbe::Inconclusive(reason) => {
+                let _ = child.kill();
+                return TreeKill::Unconfirmed(format!(
+                    "verificação de morte inconclusiva: {reason}"
+                ));
+            }
+            GroupProbe::Alive => {
+                if let Err(reason) = &sent {
+                    let _ = child.kill();
+                    return TreeKill::Unconfirmed(format!(
+                        "sinal não entregue e grupo {pgid} segue vivo: {reason}"
+                    ));
+                }
+                let _ = child.try_wait();
+                if elapsed >= Duration::from_secs(1) {
+                    return TreeKill::Unconfirmed(format!(
+                        "grupo {pgid} ainda vivo 1s após SIGKILL"
+                    ));
+                }
+                std::thread::sleep(poll);
+                elapsed += poll;
+            }
+        }
+    }
+}
+
+/// Orçamento de bytes acumulados por stream (stdout/stderr) do filho:
+/// o teto de tempo limita duração, este limita volume em memória.
+const MAX_STREAM_BYTES: usize = 1024 * 1024;
+
+/// Lê `reader` até o fim drenando sempre (sem deadlock de pipe), mas só
+/// acumula até `cap` bytes; excedente é descartado e um marcador de
+/// truncamento é anexado ao final.
+fn read_capped(reader: &mut impl Read, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if n > room {
+                    buf.extend_from_slice(&chunk[..room]);
+                    truncated = true;
+                } else {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        buf.extend_from_slice(
+            format!("\n[saída truncada: orçamento de {cap} bytes por stream excedido]").as_bytes(),
+        );
+    }
+    buf
+}
+
+/// Espera o filho sair com teto (poll de `try_wait` com `Duration`
+/// acumulada por sleep, sem relógio de parede — relógio real é proibido
+/// pelo clippy.toml); usado após matar a árvore, para nunca bloquear
+/// sem limite num processo irredutível.
+fn wait_bounded(child: &mut std::process::Child, budget: Duration) {
+    let poll = Duration::from_millis(5);
+    let mut elapsed = Duration::ZERO;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if elapsed >= budget {
+                    return;
+                }
+                std::thread::sleep(poll);
+                elapsed += poll;
+            }
+        }
+    }
+}
+
+/// Recebe o conteúdo de um pipe com teto; `None` se a leitora não
+/// entregar a tempo (ex.: descendente segurando o pipe aberto).
+fn recv_bounded(rx: &mpsc::Receiver<Vec<u8>>, budget: Duration) -> Option<Vec<u8>> {
+    rx.recv_timeout(budget).ok()
+}
+
+/// Roda comando com teto de tempo: em Unix o filho nasce em grupo de
+/// processos próprio (`process_group(0)`), threads leitoras drenam
+/// stdout/stderr via canal (sem deadlock de pipe) e toda espera — filho e
+/// pipes — tem deadline. No estouro (ou em erro de `try_wait`) a árvore
+/// inteira é morta, para descendente nenhum segurar pipe nem seguir
+/// rodando além do teto.
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutput, RunError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(RunError::Spawn)?;
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    std::thread::spawn(move || {
+        let buf = out_pipe
+            .as_mut()
+            .map_or_else(Vec::new, |pipe| read_capped(pipe, MAX_STREAM_BYTES));
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let buf = err_pipe
+            .as_mut()
+            .map_or_else(Vec::new, |pipe| read_capped(pipe, MAX_STREAM_BYTES));
+        let _ = err_tx.send(buf);
+    });
+    // Folga para colher pipes após matar a árvore / após o filho sair com
+    // descendente segurando o pipe: limitada, nunca join sem teto.
+    let grace = Duration::from_secs(2);
+    let poll = Duration::from_millis(5);
+    let mut elapsed = Duration::ZERO;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if elapsed >= timeout {
+                    let tree = kill_process_tree(&mut child);
+                    wait_bounded(&mut child, grace);
+                    let _ = recv_bounded(&out_rx, grace);
+                    let _ = recv_bounded(&err_rx, grace);
+                    return Err(RunError::Timeout(tree.detail()));
+                }
+                std::thread::sleep(poll);
+                elapsed += poll;
+            }
+            Err(e) => {
+                let tree = kill_process_tree(&mut child);
+                wait_bounded(&mut child, grace);
+                let _ = recv_bounded(&out_rx, grace);
+                let _ = recv_bounded(&err_rx, grace);
+                return Err(RunError::Spawn(std::io::Error::new(
+                    e.kind(),
+                    format!("{e}; {}", tree.detail()),
+                )));
+            }
+        }
+    };
+    // Filho saiu; os pipes fecham quando o último descendente soltar os
+    // descritores. Se algo segurar além da folga, mata a árvore e tenta de
+    // novo uma vez; persistindo, é timeout — nunca espera infinita.
+    let stdout = recv_bounded(&out_rx, grace);
+    let stderr = recv_bounded(&err_rx, grace);
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Some(out), Some(err)) => (out, err),
+        (out, err) => {
+            let tree = kill_process_tree(&mut child);
+            let out = out.or_else(|| recv_bounded(&out_rx, grace));
+            let err = err.or_else(|| recv_bounded(&err_rx, grace));
+            match (out, err) {
+                (Some(out), Some(err)) => (out, err),
+                _ => return Err(RunError::Timeout(tree.detail())),
+            }
+        }
+    };
+    Ok(ProcOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn missing_diag(e: &std::io::Error) -> ShaderDiagnostic {
+    diag(
+        "SHADER_TOOLCHAIN_MISSING",
+        format!("slangc {SLANG_VERSION} não executável: {e}"),
+    )
+}
+
+/// Confere a identidade do executável em `path`, sem cache: lê o binário,
+/// calcula o SHA-256 (confrontando `expected_sha256` quando dado, antes de
+/// executar qualquer coisa) e roda `-version` com `timeout`, exigindo
+/// [`SLANG_VERSION`] na saída.
+///
+/// # Errors
+/// `SHADER_TOOLCHAIN_MISSING` sem executável, `SHADER_TOOLCHAIN_CHECKSUM`
+/// com hash divergente, `SHADER_TOOLCHAIN_VERSION` com versão errada,
+/// `SHADER_COMPILE_TIMEOUT` se `-version` estourar o teto, `SHADER_IO`.
+pub fn verify_toolchain_at(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    timeout: Duration,
+) -> Result<ToolchainIdentity, ShaderDiagnostic> {
+    let resolved = resolve_path(path);
+    let bytes = std::fs::read(&resolved).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            missing_diag(&e)
+        } else {
+            diag("SHADER_IO", e.to_string())
+        }
+    })?;
+    let sha256 = sha256_hex(&bytes);
+    if let Some(expected) = expected_sha256 {
+        if !sha256.eq_ignore_ascii_case(expected.trim()) {
+            return Err(diag(
+                "SHADER_TOOLCHAIN_CHECKSUM",
+                format!(
+                    "slangc em {}: esperado sha256 {}, obtido {sha256}",
+                    resolved.display(),
+                    expected.trim()
+                ),
+            ));
+        }
+    }
+    let output = run_with_timeout(Command::new(&resolved).arg("-version"), timeout).map_err(
+        |e| match e {
+            RunError::Spawn(e) => missing_diag(&e),
+            RunError::Timeout(detail) => diag(
+                "SHADER_COMPILE_TIMEOUT",
+                format!("slangc -version excedeu {timeout:?}; {detail}"),
+            ),
+        },
+    )?;
+    let reported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     if !reported.contains(SLANG_VERSION) {
         return Err(diag(
             "SHADER_TOOLCHAIN_VERSION",
             format!("esperado Slang {SLANG_VERSION}, encontrado: {reported}"),
         ));
     }
-    let _ = std::fs::remove_file(&spv);
-    let _ = std::fs::remove_file(&refl);
-    let output = Command::new(slangc())
-        .arg(&src)
-        .args(["-target", "spirv", "-entry", entry, "-stage", stage, "-o"])
-        .arg(&spv)
-        .arg("-reflection-json")
-        .arg(&refl)
-        .output()
-        .map_err(|e| {
-            diag(
-                "SHADER_TOOLCHAIN_MISSING",
-                format!("slangc {SLANG_VERSION} não executável: {e}"),
+    Ok(ToolchainIdentity {
+        path: resolved,
+        version: reported,
+        sha256,
+    })
+}
+
+/// Entrada do cache de identidade: o resultado só vale para o conteúdo
+/// (SHA-256 atual do arquivo) e o hash esperado com que foi conferido.
+struct CacheEntry {
+    content_sha256: Option<String>,
+    expected_sha256: Option<String>,
+    result: Result<ToolchainIdentity, ShaderDiagnostic>,
+}
+
+type IdentityCache = Mutex<BTreeMap<PathBuf, CacheEntry>>;
+
+fn identity_cache() -> &'static IdentityCache {
+    static CACHE: OnceLock<IdentityCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn normalize_expected(expected_sha256: Option<&str>) -> Option<String> {
+    expected_sha256.map(|e| e.trim().to_ascii_lowercase())
+}
+
+fn checksum_diag(path: &Path, expected: &str, actual: &str) -> ShaderDiagnostic {
+    diag(
+        "SHADER_TOOLCHAIN_CHECKSUM",
+        format!(
+            "slangc em {}: esperado sha256 {expected}, obtido {actual}",
+            path.display()
+        ),
+    )
+}
+
+/// Conferência com cache por caminho resolvido, chaveado também pelo
+/// conteúdo atual e pelo hash esperado: em hit, o SHA-256 do arquivo é
+/// recalculado e confrontado com o hash verificado cacheado e com
+/// `expected_sha256` quando presente. Conteúdo trocado no mesmo caminho
+/// força reverificação completa; hash esperado divergente do conteúdo
+/// atual retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário.
+fn verify_cached(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    timeout: Duration,
+) -> Result<ToolchainIdentity, ShaderDiagnostic> {
+    let resolved = resolve_path(path);
+    let expected = normalize_expected(expected_sha256);
+    let current_sha256 = std::fs::read(&resolved).ok().map(|b| sha256_hex(&b));
+    let mut cache = identity_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cache.get(&resolved) {
+        let same_content = current_sha256.is_some() && entry.content_sha256 == current_sha256;
+        if same_content {
+            if entry.expected_sha256 == expected {
+                return entry.result.clone();
+            }
+            // Mesmo conteúdo, outro hash esperado: decide sem executar.
+            if let (Some(want), Some(actual)) = (&expected, &current_sha256) {
+                if want != actual {
+                    return Err(checksum_diag(&resolved, want, actual));
+                }
+            }
+            if let Ok(identity) = &entry.result {
+                return Ok(identity.clone());
+            }
+            // Erro cacheado sob outro hash esperado pode não valer mais
+            // (ex.: checksum); reverifica abaixo.
+        }
+    }
+    let result = verify_toolchain_at(&resolved, expected.as_deref(), timeout);
+    let content_sha256 = match &result {
+        Ok(identity) => Some(identity.sha256.clone()),
+        Err(_) => current_sha256,
+    };
+    cache.insert(
+        resolved,
+        CacheEntry {
+            content_sha256,
+            expected_sha256: expected,
+            result: result.clone(),
+        },
+    );
+    result
+}
+
+/// Confere a toolchain do ambiente (`SLANGC`/PATH, `SLANGC_SHA256`
+/// opcional), com cache por caminho resolvido.
+///
+/// # Errors
+/// Mesmos códigos de [`verify_toolchain_at`].
+pub fn verify_toolchain() -> Result<ToolchainIdentity, ShaderDiagnostic> {
+    let expected = std::env::var("SLANGC_SHA256")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    verify_cached(&resolve_slangc(), expected.as_deref(), COMPILE_TIMEOUT)
+}
+
+/// Diretório único de uma compilação; removido ao sair de escopo.
+struct RunDir(PathBuf);
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_run_dir(work_dir: &Path) -> Result<RunDir, ShaderDiagnostic> {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = work_dir.join(format!("compile-{}-{nonce}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(RunDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(diag("SHADER_IO", e.to_string())),
+        }
+    }
+}
+
+fn include_forbidden(detail: &str) -> ShaderDiagnostic {
+    diag("SHADER_INCLUDE_FORBIDDEN", detail.to_owned())
+}
+
+/// Teto de profundidade da travessia transitiva de `#include`.
+const MAX_INCLUDE_DEPTH: usize = 32;
+/// Teto de arquivos distintos percorridos numa validação de includes.
+const MAX_INCLUDE_FILES: usize = 256;
+/// Teto de bytes de um único arquivo incluído lido na travessia. Fonte
+/// Slang legítima é texto de KBs; 2 MiB é folga ampla sem virar vetor de
+/// memória.
+const MAX_INCLUDE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Orçamento agregado de bytes lidos numa travessia transitiva inteira
+/// (arquivos distintos; repetido via `visited` não relê nem recobra).
+const MAX_INCLUDE_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Lê um arquivo incluído com orçamento: lê no máximo
+/// `min(teto por arquivo, orçamento restante) + 1` bytes via
+/// `Read::take`, então arquivo gigante é recusado sem ser lido inteiro.
+/// Devolve o texto e os bytes cobrados do orçamento agregado.
+fn read_include_bounded(
+    real: &Path,
+    line: &str,
+    budget_remaining: u64,
+) -> Result<(String, u64), ShaderDiagnostic> {
+    let limit = MAX_INCLUDE_FILE_BYTES.min(budget_remaining);
+    let file = std::fs::File::open(real)
+        .map_err(|e| include_forbidden(&format!("#include ilegível {}: {e}", real.display())))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| include_forbidden(&format!("#include ilegível {}: {e}", real.display())))?;
+    if bytes.len() as u64 > limit {
+        return Err(include_forbidden(&format!(
+            "#include excede orçamento de bytes (por arquivo {MAX_INCLUDE_FILE_BYTES}, agregado {MAX_INCLUDE_TOTAL_BYTES}): {}",
+            line.trim()
+        )));
+    }
+    let charged = bytes.len() as u64;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| include_forbidden(&format!("#include ilegível {}: {e}", real.display())))?;
+    Ok((text, charged))
+}
+
+/// Extrai o alvo de uma linha `#include`, se ela for a diretiva exata
+/// (`include_next`, `define` etc. não são include). `Err` para forma
+/// proibida/malformada.
+fn parse_include(line: &str) -> Option<Result<String, ShaderDiagnostic>> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let after = rest.strip_prefix("include")?;
+    // `include_next` e afins: o próximo caractere precisa separar.
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let after = after.trim_start();
+    let Some(quoted) = after.strip_prefix('"') else {
+        return Some(Err(include_forbidden(&format!(
+            "#include fora da forma \"...\" restrita à raiz: {}",
+            line.trim()
+        ))));
+    };
+    let Some(end) = quoted.find('"') else {
+        return Some(Err(include_forbidden(&format!(
+            "#include malformado: {}",
+            line.trim()
+        ))));
+    };
+    let target = &quoted[..end];
+    if !quoted[end + 1..].trim().is_empty()
+        || target.is_empty()
+        || target.contains('\0')
+        || target.contains('\\')
+        || Path::new(target).is_absolute()
+        || Path::new(target).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
-        })?;
-    if !output.status.success() {
+        })
+    {
+        return Some(Err(include_forbidden(&format!(
+            "#include proibido: {}",
+            line.trim()
+        ))));
+    }
+    Some(Ok(target.to_owned()))
+}
+
+/// Symlink (no alvo ou em ancestral existente) não pode escapar da raiz.
+fn check_symlink_contained(
+    candidate: &Path,
+    canonical_root: &Path,
+    line: &str,
+) -> Result<(), ShaderDiagnostic> {
+    let mut probe = candidate.to_path_buf();
+    loop {
+        match probe.canonicalize() {
+            Ok(real) => {
+                if !real.starts_with(canonical_root) {
+                    return Err(include_forbidden(&format!(
+                        "#include escapa da raiz via symlink: {}",
+                        line.trim()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                if !probe.pop() || probe == canonical_root {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Valida os `#include` de `source` (resolvidos a partir de `dir` e da
+/// raiz, como o compilador faz com o diretório do arquivo e o `-I`) e
+/// percorre recursivamente os arquivos incluídos que existirem dentro da
+/// raiz, aplicando as mesmas regras em cada camada. `visited` (caminhos
+/// canônicos) impede ciclo de travar a validação; profundidade, número
+/// de arquivos e bytes (por arquivo e no agregado) têm teto
+/// ([`MAX_INCLUDE_DEPTH`]/[`MAX_INCLUDE_FILES`]/
+/// [`MAX_INCLUDE_FILE_BYTES`]/[`MAX_INCLUDE_TOTAL_BYTES`]).
+fn validate_includes_in(
+    source: &str,
+    dir: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    budget_remaining: &mut u64,
+) -> Result<(), ShaderDiagnostic> {
+    for line in source.lines() {
+        let Some(target) = parse_include(line) else {
+            continue;
+        };
+        let target = target?;
+        let mut candidates = vec![dir.join(&target)];
+        let from_root = canonical_root.join(&target);
+        if from_root != candidates[0] {
+            candidates.push(from_root);
+        }
+        for candidate in candidates {
+            check_symlink_contained(&candidate, canonical_root, line)?;
+            let Ok(real) = candidate.canonicalize() else {
+                continue; // inexistente: o compilador diagnostica depois
+            };
+            if !real.is_file() || !visited.insert(real.clone()) {
+                continue;
+            }
+            if depth >= MAX_INCLUDE_DEPTH || visited.len() > MAX_INCLUDE_FILES {
+                return Err(include_forbidden(&format!(
+                    "#include excede teto de travessia (profundidade {MAX_INCLUDE_DEPTH}, arquivos {MAX_INCLUDE_FILES}): {}",
+                    line.trim()
+                )));
+            }
+            let (nested, charged) = read_include_bounded(&real, line, *budget_remaining)?;
+            *budget_remaining -= charged;
+            let nested_dir = real.parent().unwrap_or(canonical_root).to_path_buf();
+            validate_includes_in(
+                &nested,
+                &nested_dir,
+                canonical_root,
+                depth + 1,
+                visited,
+                budget_remaining,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Valida os `#include` da fonte contra a raiz permitida,
+/// transitivamente. Só a diretiva exata `include` conta.
+fn validate_includes(source: &str, root: &Path) -> Result<(), ShaderDiagnostic> {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut visited = BTreeSet::new();
+    let mut budget_remaining = MAX_INCLUDE_TOTAL_BYTES;
+    validate_includes_in(
+        source,
+        &canonical_root,
+        &canonical_root,
+        0,
+        &mut visited,
+        &mut budget_remaining,
+    )
+}
+
+fn compile_verified(
+    source: &str,
+    entry: &str,
+    stage: &str,
+    work_dir: &Path,
+    slangc_path: &Path,
+    timeout: Duration,
+) -> Result<CompiledShader, ShaderDiagnostic> {
+    std::fs::create_dir_all(work_dir)
+        .map_err(|e| diag("SHADER_IO", format!("criar diretório de trabalho: {e}")))?;
+    let run_dir = unique_run_dir(work_dir)?;
+    validate_includes(source, &run_dir.0)?;
+    let src = run_dir.0.join("shader.slang");
+    let spv = run_dir.0.join("shader.spv");
+    let refl = run_dir.0.join("reflection.json");
+    std::fs::write(&src, source).map_err(|e| diag("SHADER_IO", e.to_string()))?;
+    let output = run_with_timeout(
+        Command::new(slangc_path)
+            .arg(&src)
+            .arg("-I")
+            .arg(&run_dir.0)
+            .args(["-target", "spirv", "-entry", entry, "-stage", stage, "-o"])
+            .arg(&spv)
+            .arg("-reflection-json")
+            .arg(&refl),
+        timeout,
+    )
+    .map_err(|e| match e {
+        RunError::Spawn(e) => missing_diag(&e),
+        RunError::Timeout(detail) => diag(
+            "SHADER_COMPILE_TIMEOUT",
+            format!("compilação excedeu {timeout:?}; {detail}"),
+        ),
+    })?;
+    if !output.success {
         return Err(diag(
             "SHADER_COMPILE_FAILED",
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -127,16 +924,66 @@ pub fn compile(
         std::fs::read_to_string(&refl).map_err(|e| diag("SHADER_IO", e.to_string()))?;
     let bindings = parse_reflection(&reflection)?;
     Ok(CompiledShader {
-        spirv_hash: format!("sha256:{:x}", Sha256::digest(&spirv)),
+        spirv_hash: format!("sha256:{}", sha256_hex(&spirv)),
         spirv,
         bindings,
     })
 }
 
-/// Extrai bindings do JSON de reflexão do Slang.
+/// Compila fonte Slang para SPIR-V com reflexão, usando a toolchain do
+/// ambiente (`SLANGC`/PATH, identidade conferida com cache) e teto
+/// [`COMPILE_TIMEOUT`].
 ///
 /// # Errors
-/// `SHADER_REFLECTION_INVALID` para JSON ou estrutura inesperada.
+/// `SHADER_TOOLCHAIN_MISSING`/`SHADER_TOOLCHAIN_VERSION`/
+/// `SHADER_TOOLCHAIN_CHECKSUM` na identidade, `SHADER_INCLUDE_FORBIDDEN`,
+/// `SHADER_COMPILE_TIMEOUT`, `SHADER_COMPILE_FAILED` com a saída do
+/// compilador, `SHADER_MULTIPLE_DESCRIPTOR_SETS`,
+/// `SHADER_REFLECTION_INVALID` se o JSON não parsear, `SHADER_IO`.
+pub fn compile(
+    source: &str,
+    entry: &str,
+    stage: &str,
+    work_dir: &Path,
+) -> Result<CompiledShader, ShaderDiagnostic> {
+    let identity = verify_toolchain()?;
+    compile_verified(
+        source,
+        entry,
+        stage,
+        work_dir,
+        &identity.path,
+        COMPILE_TIMEOUT,
+    )
+}
+
+/// Como [`compile`], mas com executável e teto explícitos (sem ler o
+/// ambiente; identidade conferida com o mesmo cache por caminho, sem
+/// `SLANGC_SHA256`).
+///
+/// # Errors
+/// Mesmos códigos de [`compile`].
+pub fn compile_with_toolchain(
+    source: &str,
+    entry: &str,
+    stage: &str,
+    work_dir: &Path,
+    slangc_path: &Path,
+    timeout: Duration,
+) -> Result<CompiledShader, ShaderDiagnostic> {
+    let identity = verify_cached(slangc_path, None, timeout)?;
+    compile_verified(source, entry, stage, work_dir, &identity.path, timeout)
+}
+
+/// Extrai bindings do JSON de reflexão do Slang.
+///
+/// Um único descriptor set é suportado: `binding.space` ausente ou `0`
+/// passa; `space != 0` é recusado formalmente (decisão da #71).
+///
+/// # Errors
+/// `SHADER_REFLECTION_INVALID` para JSON ou estrutura inesperada (inclui
+/// `space` não numérico); `SHADER_MULTIPLE_DESCRIPTOR_SETS` para
+/// `space != 0`.
 pub fn parse_reflection(json: &str) -> Result<Vec<Binding>, ShaderDiagnostic> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| diag("SHADER_REFLECTION_INVALID", e.to_string()))?;
@@ -154,6 +1001,17 @@ pub fn parse_reflection(json: &str) -> Result<Vec<Binding>, ShaderDiagnostic> {
             .pointer("/binding/index")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "parâmetro sem binding.index"))?;
+        if let Some(space) = param.pointer("/binding/space") {
+            let space = space
+                .as_u64()
+                .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "binding.space não numérico"))?;
+            if space != 0 {
+                return Err(diag(
+                    "SHADER_MULTIPLE_DESCRIPTOR_SETS",
+                    format!("parâmetro {name} no descriptor set {space}; só o set 0 é suportado"),
+                ));
+            }
+        }
         let kind = param
             .pointer("/type/kind")
             .and_then(|k| k.as_str())
@@ -192,8 +1050,14 @@ pub fn validate_bindings(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_reflection, validate_bindings, Binding};
+    use super::{
+        parse_reflection, pick_kill, read_capped, resolve_path, run_with_timeout, unique_run_dir,
+        validate_bindings, validate_includes, verify_cached, verify_tarball_sha256, wait_bounded,
+        Binding, RunError, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES,
+        SLANG_TARBALL_SHA256, SLANG_VERSION,
+    };
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
     #[test]
     fn reflection_parses_and_sorts() {
@@ -234,5 +1098,541 @@ mod tests {
             assert_eq!(err.code, "SHADER_BINDING_MISMATCH");
             assert!(err.message.contains("albedo"));
         }
+    }
+
+    #[test]
+    fn reflection_space_zero_ok_nonzero_refused_invalid_rejected() {
+        let zero = r#"{"parameters":[{"name":"p","binding":{"index":0,"space":0},"type":{"kind":"constantBuffer"}}]}"#;
+        assert!(parse_reflection(zero).is_ok());
+        let two = r#"{"parameters":[{"name":"p","binding":{"index":1,"space":2},"type":{"kind":"constantBuffer"}}]}"#;
+        let err = parse_reflection(two);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_MULTIPLE_DESCRIPTOR_SETS"));
+        let invalid = r#"{"parameters":[{"name":"p","binding":{"index":0,"space":"2"},"type":{"kind":"constantBuffer"}}]}"#;
+        let err = parse_reflection(invalid);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_REFLECTION_INVALID"));
+        let negative = r#"{"parameters":[{"name":"p","binding":{"index":0,"space":-1},"type":{"kind":"constantBuffer"}}]}"#;
+        let err = parse_reflection(negative);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_REFLECTION_INVALID"));
+    }
+
+    #[test]
+    fn tarball_checksum_mismatch_is_structured() {
+        let err = verify_tarball_sha256(b"tarball adulterado");
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_CHECKSUM"));
+        assert_eq!(SLANG_TARBALL_SHA256.len(), 64);
+    }
+
+    #[test]
+    fn includes_restricted_to_root() {
+        let root = std::env::temp_dir().join(format!("engine-shaders-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(root.join("sub")).is_ok());
+        assert!(std::fs::write(root.join("sub/common.slang"), "// ok").is_ok());
+        // Permitidos: relativo dentro da raiz, sem include, outras diretivas.
+        assert!(validate_includes("#include \"sub/common.slang\"\n", &root).is_ok());
+        assert!(validate_includes("float4 main() { return 0; }\n", &root).is_ok());
+        assert!(validate_includes("#define X 1\n#include_next <x>\n", &root).is_ok());
+        assert!(validate_includes("// #include <x>\n", &root).is_ok());
+        // Proibidos.
+        for src in [
+            "#include <common.slang>\n",
+            "#include \"/etc/passwd\"\n",
+            "#include \"../secret.slang\"\n",
+            "#include \"sub/../../secret.slang\"\n",
+            "#include \"\"\n",
+            "#include MACRO\n",
+            "#include \"unterminated\n",
+            "#include \"a.slang\" extra\n",
+            "# include \"..\\\\secret.slang\"\n",
+        ] {
+            let err = validate_includes(src, &root);
+            assert!(
+                matches!(err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"),
+                "deveria recusar: {src:?}"
+            );
+        }
+        // Symlink para fora da raiz.
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("engine-shaders-out-{}", std::process::id()));
+            assert!(std::fs::write(&outside, "// segredo").is_ok());
+            let link = root.join("link.slang");
+            let _ = std::fs::remove_file(&link);
+            assert!(std::os::unix::fs::symlink(&outside, &link).is_ok());
+            let err = validate_includes("#include \"link.slang\"\n", &root);
+            assert!(matches!(err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+            let _ = std::fs::remove_file(&outside);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn includes_transitive_escape_refused_and_cycle_terminates() {
+        let root =
+            std::env::temp_dir().join(format!("engine-shaders-inc-trans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(root.join("sub")).is_ok());
+        // Camada interna válida incluindo escape: recusado na travessia.
+        assert!(std::fs::write(
+            root.join("sub/inner.slang"),
+            "#include \"../secret.slang\"\n"
+        )
+        .is_ok());
+        let err = validate_includes("#include \"sub/inner.slang\"\n", &root);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+        // Escape absoluto na segunda camada também.
+        assert!(std::fs::write(root.join("sub/inner.slang"), "#include \"/etc/passwd\"\n").is_ok());
+        let err = validate_includes("#include \"sub/inner.slang\"\n", &root);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+        // Cadeia válida de duas camadas passa.
+        assert!(std::fs::write(root.join("sub/leaf.slang"), "// folha").is_ok());
+        assert!(std::fs::write(root.join("sub/inner.slang"), "#include \"leaf.slang\"\n").is_ok());
+        assert!(validate_includes("#include \"sub/inner.slang\"\n", &root).is_ok());
+        // Ciclo a <-> b (e auto-include) não trava.
+        assert!(std::fs::write(root.join("a.slang"), "#include \"b.slang\"\n").is_ok());
+        assert!(std::fs::write(
+            root.join("b.slang"),
+            "#include \"a.slang\"\n#include \"b.slang\"\n"
+        )
+        .is_ok());
+        assert!(validate_includes("#include \"a.slang\"\n", &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn includes_byte_budget_per_file_and_aggregate() {
+        let root =
+            std::env::temp_dir().join(format!("engine-shaders-inc-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        // Arquivo gigante (esparso, 64 MiB) acima do teto por arquivo:
+        // recusado lendo só teto+1 bytes, sem materializar o arquivo.
+        let giant = root.join("giant.slang");
+        let file = std::fs::File::create(&giant);
+        assert!(file.is_ok());
+        if let Ok(file) = file {
+            assert!(file.set_len(64 * 1024 * 1024).is_ok());
+        }
+        let err = validate_includes("#include \"giant.slang\"\n", &root);
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                && e.message.contains("orçamento de bytes")),
+            "gigante deveria estourar o orçamento: {err:?}"
+        );
+        // Agregado: arquivos individualmente válidos cuja soma estoura o
+        // orçamento total são recusados na travessia.
+        let chunk = format!("// {}\n", "x".repeat(1024 * 1024));
+        let per_file = (MAX_INCLUDE_FILE_BYTES - 1024) as usize;
+        let mut source = String::new();
+        let files_needed = (MAX_INCLUDE_TOTAL_BYTES as usize / per_file) + 1;
+        for i in 0..files_needed {
+            let name = format!("part{i}.slang");
+            let mut content = String::new();
+            while content.len() < per_file {
+                content.push_str(&chunk);
+            }
+            content.truncate(per_file);
+            assert!(std::fs::write(root.join(&name), content).is_ok());
+            source.push_str(&format!("#include \"{name}\"\n"));
+        }
+        let err = validate_includes(&source, &root);
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                && e.message.contains("orçamento de bytes")),
+            "soma deveria estourar o orçamento agregado: {err:?}"
+        );
+        // Cadeia válida dentro do orçamento passa (dois arquivos de 1 MiB).
+        assert!(std::fs::write(root.join("ok1.slang"), &chunk).is_ok());
+        assert!(std::fs::write(
+            root.join("ok0.slang"),
+            format!("#include \"ok1.slang\"\n{chunk}")
+        )
+        .is_ok());
+        assert!(validate_includes("#include \"ok0.slang\"\n", &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kill_pick_prefers_absolute_candidates_and_reports_absence() {
+        // Nenhum candidato existe: None (o chamador reporta a garantia
+        // como não confirmada em vez de declarar a árvore morta).
+        assert!(pick_kill(&KILL_CANDIDATES, |_| false).is_none());
+        // Só o segundo existe: ele é escolhido.
+        let picked = pick_kill(&KILL_CANDIDATES, |c| c.ends_with("usr/bin/kill"));
+        assert_eq!(picked, Some(std::path::Path::new("/usr/bin/kill")));
+        // Ambos existem: o primeiro vence; PATH nunca é consultado.
+        let picked = pick_kill(&KILL_CANDIDATES, |_| true);
+        assert_eq!(picked, Some(std::path::Path::new("/bin/kill")));
+        assert!(KILL_CANDIDATES.iter().all(|c| c.starts_with('/')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_exec_failure_never_confirms_tree_death() {
+        use super::{group_probe, kill_process_tree_with, GroupProbe, TreeKill};
+        use std::os::unix::process::CommandExt;
+
+        // Filho em grupo próprio, vivo durante todo o teste.
+        let spawned = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn();
+        assert!(spawned.is_ok(), "sleep deve existir no ambiente de teste");
+        if let Ok(mut child) = spawned {
+            let pgid = child.id();
+
+            // Utilitário que existe mas não executa (sem permissão +x):
+            // envio e verificação falham por erro de execução.
+            let dir =
+                std::env::temp_dir().join(format!("engine-shaders-kill-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let fake_kill = dir.join("kill");
+            assert!(std::fs::write(&fake_kill, b"nao executavel").is_ok());
+
+            // Verificação inconclusiva — nunca "grupo inexistente".
+            assert!(
+                matches!(group_probe(&fake_kill, pgid), GroupProbe::Inconclusive(_)),
+                "falha de execução deve ser inconclusiva"
+            );
+            // E a árvore não pode ser declarada morta/confirmada.
+            match kill_process_tree_with(&mut child, Some(&fake_kill)) {
+                TreeKill::Unconfirmed(reason) => {
+                    assert!(reason.contains("inconclusiv"), "motivo: {reason}");
+                }
+                TreeKill::Confirmed => {
+                    assert!(child.id() == 0, "confirmou morte sem executar o kill");
+                }
+            }
+
+            // Com o utilitário real: vivo antes, inexistente depois de
+            // morto e colhido — os outros dois estados da verificação.
+            let real_kill = pick_kill(&KILL_CANDIDATES, |c| c.is_file());
+            assert!(real_kill.is_some(), "kill real deve existir");
+            if let Some(real_kill) = real_kill {
+                assert!(matches!(group_probe(real_kill, pgid), GroupProbe::Alive));
+                let _ = child.kill();
+                let _ = child.wait();
+                assert!(matches!(group_probe(real_kill, pgid), GroupProbe::Gone));
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn read_capped_drains_and_truncates_with_marker() {
+        let data = vec![b'x'; 100_000];
+        let out = read_capped(&mut &data[..], 1024);
+        assert!(out.len() < 2048, "acumulou além do teto: {}", out.len());
+        assert!(String::from_utf8_lossy(&out).contains("saída truncada"));
+        // Dentro do orçamento: íntegro, sem marcador.
+        let small = b"versao ok";
+        let out = read_capped(&mut &small[..], 1024);
+        assert_eq!(out, small);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_cache_reverifies_replaced_binary_and_expected_hash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-cache-b1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-fake");
+        let install = |version: &str| {
+            let body = format!("#!/bin/sh\necho {version}\n");
+            assert!(std::fs::write(&fake, body).is_ok());
+            assert!(
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok()
+            );
+        };
+        install(SLANG_VERSION);
+        let first = verify_cached(&fake, None, Duration::from_secs(5));
+        assert!(first.is_ok());
+        let good_sha = first.map(|i| i.sha256).unwrap_or_default();
+        // Hit com hash esperado certo passa; com hash esperado diferente,
+        // checksum — sem servir a identidade cacheada.
+        assert!(verify_cached(&fake, Some(&good_sha), Duration::from_secs(5)).is_ok());
+        let zeros = "0".repeat(64);
+        let err = verify_cached(&fake, Some(&zeros), Duration::from_secs(5));
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_CHECKSUM"));
+        // Trocar o conteúdo no mesmo caminho reverifica: versão errada
+        // agora reprova em vez de servir o hit antigo.
+        install("1999.1");
+        let err = verify_cached(&fake, None, Duration::from_secs(5));
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_VERSION"));
+        // E voltar ao conteúdo bom reverifica e passa de novo.
+        install(SLANG_VERSION);
+        assert!(verify_cached(&fake, Some(&good_sha), Duration::from_secs(5)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_path_searches_path_and_keeps_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let tool = dir.join("slangc-cov-tool");
+        assert!(std::fs::write(&tool, b"fake").is_ok());
+        // PATH ampliado (nunca substituído): outros testes em paralelo
+        // seguem achando os utilitários do sistema.
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&original));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
+        let resolved = resolve_path(std::path::Path::new("slangc-cov-tool"));
+        std::env::set_var("PATH", &original);
+        assert_eq!(
+            resolved,
+            tool.canonicalize().unwrap_or_else(|_| tool.clone())
+        );
+        // Nome ausente no PATH e caminho com diretório ausente voltam
+        // como vieram (o diagnóstico de ausência vem depois).
+        assert_eq!(
+            resolve_path(std::path::Path::new("slangc-cov-ausente")),
+            std::path::PathBuf::from("slangc-cov-ausente")
+        );
+        assert_eq!(
+            resolve_path(std::path::Path::new("/nonexistent/dir/slangc")),
+            std::path::PathBuf::from("/nonexistent/dir/slangc")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_unconfirmed_paths_never_claim_death() {
+        use super::{group_probe, kill_process_tree_with, GroupProbe, TreeKill};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-killpaths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let install_kill = |name: &str, body: &str| {
+            let path = dir.join(name);
+            assert!(std::fs::write(&path, format!("#!/bin/sh\n{body}")).is_ok());
+            assert!(
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).is_ok()
+            );
+            path
+        };
+        let spawn_sleep = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+        };
+
+        // Sem utilitário kill: só o direto morre e o detalhe declara a
+        // garantia não confirmada.
+        let spawned = spawn_sleep();
+        assert!(spawned.is_ok());
+        if let Ok(mut child) = spawned {
+            match kill_process_tree_with(&mut child, None) {
+                TreeKill::Unconfirmed(reason) => {
+                    assert!(reason.contains("kill ausente"), "motivo: {reason}");
+                }
+                TreeKill::Confirmed => {
+                    assert!(child.id() == 0, "confirmou sem utilitário kill");
+                }
+            }
+            let detail = TreeKill::Unconfirmed("motivo x".to_owned()).detail();
+            assert!(detail.contains("NÃO confirmada"), "detalhe: {detail}");
+            assert!(detail.contains("podem sobreviver"), "detalhe: {detail}");
+            let _ = child.wait();
+        }
+
+        // Kill que recusa sinalizar mas sonda grupo vivo: sinal não
+        // entregue com grupo vivo é não confirmado, com o motivo.
+        let refusing = install_kill(
+            "kill-recusa",
+            "if [ \"$2\" = \"0\" ]; then exit 0; fi\necho 'Operation not permitted' >&2\nexit 1\n",
+        );
+        let spawned = spawn_sleep();
+        assert!(spawned.is_ok());
+        if let Ok(mut child) = spawned {
+            match kill_process_tree_with(&mut child, Some(&refusing)) {
+                TreeKill::Unconfirmed(reason) => {
+                    assert!(reason.contains("sinal não entregue"), "motivo: {reason}");
+                    assert!(
+                        reason.contains("Operation not permitted"),
+                        "motivo: {reason}"
+                    );
+                }
+                TreeKill::Confirmed => {
+                    assert!(child.id() == 0, "confirmou com sinal recusado");
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // Kill que falha com mensagem que não é ESRCH: sonda
+        // inconclusiva nomeando status e stderr, nunca "grupo morto".
+        let broken = install_kill("kill-quebrado", "echo 'erro qualquer' >&2\nexit 1\n");
+        match group_probe(&broken, 999_999) {
+            GroupProbe::Inconclusive(reason) => {
+                assert!(reason.contains("erro qualquer"), "motivo: {reason}");
+            }
+            GroupProbe::Alive | GroupProbe::Gone => {
+                assert!(
+                    broken.as_os_str().is_empty(),
+                    "sonda deveria ser inconclusiva"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_capped_stops_on_reader_error() {
+        struct ErrReader;
+        impl std::io::Read for ErrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe quebrado",
+                ))
+            }
+        }
+        // Erro de leitura encerra a drenagem com o que já foi acumulado
+        // (nada), sem travar nem inventar conteúdo.
+        assert!(read_capped(&mut ErrReader, 1024).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_bounded_gives_up_on_irreducible_child() {
+        let spawned = std::process::Command::new("sleep").arg("30").spawn();
+        assert!(spawned.is_ok());
+        if let Ok(mut child) = spawned {
+            wait_bounded(&mut child, Duration::from_millis(30));
+            // Estourou o orçamento sem bloquear: filho segue vivo.
+            assert!(matches!(child.try_wait(), Ok(None)));
+            let _ = child.kill();
+            wait_bounded(&mut child, Duration::from_secs(5));
+            assert!(matches!(child.try_wait(), Ok(Some(_))));
+        }
+    }
+
+    #[test]
+    fn run_with_timeout_spawn_error_is_structured() {
+        let result = run_with_timeout(
+            &mut std::process::Command::new("/nonexistent/slangc-cov"),
+            Duration::from_secs(5),
+        );
+        assert!(matches!(result, Err(RunError::Spawn(_))));
+    }
+
+    #[test]
+    fn unique_run_dir_error_is_structured() {
+        let file =
+            std::env::temp_dir().join(format!("engine-shaders-rundir-file-{}", std::process::id()));
+        assert!(std::fs::write(&file, b"x").is_ok());
+        // work_dir é arquivo: create_dir do filho falha com SHADER_IO.
+        let err = unique_run_dir(&file);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_IO"));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn includes_depth_ceiling_utf8_and_missing_root() {
+        let root =
+            std::env::temp_dir().join(format!("engine-shaders-inc-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        // Cadeia mais profunda que o teto: recusada na travessia, sem
+        // recursão infinita.
+        for i in 0..40 {
+            let content = if i == 39 {
+                "// folha".to_owned()
+            } else {
+                format!("#include \"f{}.slang\"\n", i + 1)
+            };
+            assert!(std::fs::write(root.join(format!("f{i}.slang")), content).is_ok());
+        }
+        let err = validate_includes("#include \"f0.slang\"\n", &root);
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                && e.message.contains("teto de travessia")),
+            "cadeia profunda deveria estourar o teto: {err:?}"
+        );
+        // Arquivo incluído com UTF-8 inválido: ilegível, recusado.
+        assert!(std::fs::write(root.join("bin.slang"), [0xff, 0xfe, 0xfd]).is_ok());
+        let err = validate_includes("#include \"bin.slang\"\n", &root);
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                && e.message.contains("ilegível")),
+            "UTF-8 inválido deveria ser ilegível: {err:?}"
+        );
+        // Include inexistente não é proibido aqui: quem diagnostica é o
+        // compilador. Raiz inexistente idem (fallback sem canonicalizar).
+        assert!(validate_includes("#include \"nao-existe.slang\"\n", &root).is_ok());
+        assert!(validate_includes(
+            "#include \"nao-existe.slang\"\n",
+            std::path::Path::new("/nonexistent/raiz-cov")
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn includes_unreadable_file_is_forbidden() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("engine-shaders-inc-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        let secret = root.join("secret.slang");
+        assert!(std::fs::write(&secret, "// segredo").is_ok());
+        assert!(std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).is_ok());
+        // Como root a permissão não barra a leitura; só assevera onde o
+        // sistema de arquivos realmente nega abrir o arquivo.
+        if std::fs::File::open(&secret).is_err() {
+            let err = validate_includes("#include \"secret.slang\"\n", &root);
+            assert!(
+                matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                    && e.message.contains("ilegível")),
+                "ilegível deveria ser recusado: {err:?}"
+            );
+        }
+        let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_cache_error_under_other_expected_reverifies() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-cache-reverify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-fake");
+        assert!(std::fs::write(&fake, format!("#!/bin/sh\necho {SLANG_VERSION}\n")).is_ok());
+        assert!(std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok());
+        // Erro de checksum cacheado sob hash esperado errado não pode
+        // envenenar chamada posterior sem hash esperado: reverifica.
+        let zeros = "0".repeat(64);
+        let err = verify_cached(&fake, Some(&zeros), Duration::from_secs(5));
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_CHECKSUM"));
+        let ok = verify_cached(&fake, None, Duration::from_secs(5));
+        assert!(ok.is_ok(), "reverificação deveria passar: {ok:?}");
+        // E com o hash certo sobre a identidade cacheada, serve do cache.
+        let sha = ok.map(|i| i.sha256).unwrap_or_default();
+        assert!(verify_cached(&fake, Some(&sha), Duration::from_secs(5)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,142 @@
+# 06 — Pipeline de shaders Slang
+
+Crate: `crates/shaders` (`engine-shaders`). Origem: fatia 1 da #10;
+hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27).
+A fatia 3 da #71 (isolamento de build de código gerado por IA e
+autenticidade de artefatos como gate do M5) fica para depois do C0 e
+não é coberta aqui.
+
+## Toolchain pinada
+
+- Versão: `SLANG_VERSION` em `crates/shaders/src/lib.rs` (hoje `2026.21`).
+- Tarball oficial linux-x86_64: `SLANG_TARBALL_URL`, com SHA-256 pinado
+  em `SLANG_TARBALL_SHA256`. Atualizar versão/URL/hash é mudança
+  explícita que invalida cache e goldens.
+- Quem baixa verifica o checksum antes de extrair/usar:
+  `verify_tarball_sha256`/`verify_tarball_file` no crate e
+  `sha256sum --check` no job de CI. Divergência é
+  `SHADER_TOOLCHAIN_CHECKSUM`, nunca aviso ignorável.
+- O binário é localizado via `SLANGC` ou PATH. Ausência é
+  `SHADER_TOOLCHAIN_MISSING`; não há fallback silencioso para outra
+  versão ou compilador.
+
+## Identidade do executável
+
+Conferida com cache por caminho resolvido por processo
+(`verify_toolchain`), chaveado também pelo conteúdo atual e pelo hash
+esperado: em cache hit o SHA-256 do arquivo é recalculado e confrontado
+com o hash verificado e com `SLANGC_SHA256` quando definido — conteúdo
+trocado no mesmo caminho força reverificação completa e hash esperado
+divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
+
+1. Lê o binário e calcula o SHA-256. Se `SLANGC_SHA256` estiver
+   definido no ambiente, divergência retorna
+   `SHADER_TOOLCHAIN_CHECKSUM` **antes** de executar qualquer coisa.
+2. Roda `slangc -version` com timeout e exige a versão pinada na saída;
+   divergência é `SHADER_TOOLCHAIN_VERSION`.
+
+`verify_toolchain_at(path, expected_sha256, timeout)` faz a mesma
+conferência sem cache. `compile_with_toolchain` recebe executável e teto
+explícitos e não lê o ambiente (sem `SLANGC_SHA256`), mas compartilha o
+cache por caminho.
+
+## Compilação
+
+- Cada compilação roda em diretório único `compile-<pid>-<nonce>`
+  dentro de `work_dir`, criado com `create_dir` e removido ao final
+  (inclusive em erro/timeout). Compilações concorrentes no mesmo
+  `work_dir` não compartilham arquivos.
+- Teto de tempo `COMPILE_TIMEOUT` (30 s) em `compile()`; o teto de
+  `compile_with_toolchain` é parâmetro. Esse teto é o deadline de
+  execução do filho, não o tempo máximo total de retorno: depois do
+  estouro ainda há esperas de limpeza, cada uma com limite próprio e
+  sequenciais — até 1 s confirmando a morte do grupo, até 2 s colhendo
+  o filho e até 2 s por pipe —, então o retorno pode passar do teto em
+  até ~7 s no pior caso (nunca sem limite). O mesmo vale para o caminho
+  em que o filho sai mas um descendente segura os pipes: folgas
+  limitadas, somando além do fim da execução. Em Unix o filho roda em
+  grupo de processos próprio e o estouro mata o grupo inteiro
+  (descendentes inclusive), retornando `SHADER_COMPILE_TIMEOUT`. O sinal
+  ao grupo vai pelo utilitário `kill` em caminho absoluto (`/bin/kill`
+  ou `/usr/bin/kill`, nunca pelo PATH — o workspace proíbe `unsafe` e
+  `libc` não é dependência direta) e a morte do grupo é sondada com
+  `kill -s 0` sob teto curto, colhendo o filho durante a espera. A sonda
+  tem três estados — grupo vivo, grupo inexistente (ESRCH, "No such
+  process") e inconclusiva (erro de execução, permissão ou saída
+  inesperada) — e só o estado inexistente autoriza declarar a morte
+  confirmada; falha do utilitário nunca é lida como morte. Se o
+  utilitário faltar/falhar ou a morte não confirmar, o detalhe do
+  diagnóstico declara a árvore **não confirmada** encerrada (com o
+  motivo), em vez de fingir a garantia; fora de Unix só o processo
+  direto é encerrado e o detalhe diz isso. Toda espera — filho e
+  pipes — tem deadline.
+- stdout/stderr são drenados por threads leitoras via canal, sem
+  deadlock de pipe, com orçamento de 1 MiB acumulados por stream:
+  excedente continua sendo drenado e descartado, com marcador de
+  truncamento anexado. O teto limita duração e volume em memória.
+- Saída: SPIR-V, `spirv_hash` (`sha256:<hex>`) e bindings refletidos
+  ordenados por slot. Falha do compilador é `SHADER_COMPILE_FAILED` com
+  o stderr dele.
+
+## `#include` restrito
+
+Só a forma `#include "..."` com caminho relativo dentro do diretório de
+compilação é aceita, e o compilador recebe `-I <diretório de
+compilação>`. A validação é transitiva: arquivos incluídos dentro da
+raiz são percorridos recursivamente e as mesmas regras valem em cada
+camada, com visitados contra ciclo e tetos de profundidade (32),
+arquivos distintos (256) e bytes — 2 MiB por arquivo e 8 MiB no
+agregado da travessia, lidos com `Read::take(orçamento + 1)` para
+arquivo gigante ser recusado sem ser lido inteiro. Retornam
+`SHADER_INCLUDE_FORBIDDEN`:
+
+- forma `<...>` ou macro (`#include MACRO`);
+- caminho absoluto, com `..`, com `\` ou com NUL;
+- sintaxe malformada ou texto após o fechamento das aspas;
+- alvo (ou ancestral existente) que é symlink para fora da raiz;
+- travessia acima dos tetos de profundidade/arquivos/bytes acima.
+
+`#include_next`, `#define` e demais diretivas não são include e não são
+validados por esta regra. Include relativo inexistente dentro da raiz
+passa na validação e falha como `SHADER_COMPILE_FAILED` do compilador.
+
+## Descriptor sets: decisão
+
+Um único descriptor set é suportado. Na reflexão, `binding.space`
+ausente ou `0` é aceito (o Slang omite `space` no set 0 e o emite
+quando diferente, ex.: `[[vk::binding(1, 2)]]` gera `"space": 2`);
+`space != 0` retorna `SHADER_MULTIPLE_DESCRIPTOR_SETS` nomeando o
+parâmetro e o set; `space` não numérico é `SHADER_REFLECTION_INVALID`.
+
+Motivo: o consumidor atual (validação de bindings do material) só
+conhece slot; expor `space` no `Binding` sem consumidor que o use
+criaria contrato morto. Recusar formalmente é honesto e reversível:
+quando houver consumidor multi-set, `Binding` ganha o campo em mudança
+explícita de contrato.
+
+## Códigos de diagnóstico
+
+| Código | Significado |
+| --- | --- |
+| `SHADER_TOOLCHAIN_MISSING` | `slangc` não encontrado/não executável |
+| `SHADER_TOOLCHAIN_VERSION` | `-version` não contém a versão pinada |
+| `SHADER_TOOLCHAIN_CHECKSUM` | SHA-256 do tarball ou do binário divergente |
+| `SHADER_INCLUDE_FORBIDDEN` | `#include` fora da raiz ou malformado |
+| `SHADER_COMPILE_TIMEOUT` | compilação (ou `-version`) acima do teto; detalhe diz se a árvore foi encerrada e confirmada ou não, e por quê |
+| `SHADER_COMPILE_FAILED` | compilador recusou a fonte (stderr na mensagem) |
+| `SHADER_MULTIPLE_DESCRIPTOR_SETS` | binding fora do descriptor set 0 |
+| `SHADER_REFLECTION_INVALID` | JSON de reflexão inesperado |
+| `SHADER_BINDING_MISMATCH` | bindings ≠ esperados pelo material |
+| `SHADER_IO` | falha de leitura/escrita local |
+
+## CI com Slang real
+
+O job `shaders-real-slangc` em `.github/workflows/ci-gates.yml` lê as
+constantes de `crates/shaders/src/lib.rs` (fonte única), baixa o
+tarball, verifica o SHA-256, exige `bin/slangc` executável reportando a
+versão pinada, registra versão e checksums no step summary e roda
+`real_slangc_compiles_fixture` com `SLANGC`, `SLANGC_SHA256` e
+`SLANGC_REAL_REQUIRED=1`. Qualquer etapa que falhar reprova o job; o
+fake determinístico continua restrito aos testes unitários/integração
+declarados. Sem `SLANGC_REAL_REQUIRED=1`, o teste real é no-op
+declarado (não finge cobertura).
