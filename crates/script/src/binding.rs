@@ -15,6 +15,9 @@
 /// Magnitude máxima de um impulso aceito.
 pub const MAX_IMPULSE: f64 = 1000.0;
 
+/// Teto de impulsos aceitos por tick (heap do host fora do limiter WASM).
+pub const MAX_IMPULSES_PER_TICK: usize = 4096;
+
 /// Contexto de um tick exposto ao guest.
 #[derive(Debug, Clone, Default)]
 pub struct TickContext {
@@ -57,10 +60,18 @@ impl BindingState {
         let Ok(entity) = usize::try_from(index) else {
             return 0;
         };
-        if entity >= self.context.positions.len() || ![x, y, z].iter().all(|v| v.is_finite()) {
+        if entity >= self.context.positions.len()
+            || self.impulses.len() >= MAX_IMPULSES_PER_TICK
+            || ![x, y, z].iter().all(|v| v.is_finite())
+        {
             return 0;
         }
-        let magnitude = (x * x + y * y + z * z).sqrt();
+        let m = x.abs().max(y.abs()).max(z.abs());
+        let magnitude = if m == 0.0 {
+            0.0
+        } else {
+            m * ((x / m) * (x / m) + (y / m) * (y / m) + (z / m) * (z / m)).sqrt()
+        };
         let scale = if magnitude > MAX_IMPULSE {
             MAX_IMPULSE / magnitude
         } else {
@@ -106,7 +117,19 @@ mod tests {
         assert_eq!(state.apply_impulse(0, f64::NAN, 0.0, 0.0), 0);
         assert_eq!(state.apply_impulse(0, 0.0, f64::INFINITY, 0.0), 0);
         assert!(state.impulses.is_empty());
+        assert_eq!(state.apply_impulse(0, 1e200, 0.0, 0.0), 1);
+        assert_eq!(state.impulses[0].vector, [1000.0, 0.0, 0.0]);
+        state.impulses.clear();
         assert_eq!(state.apply_impulse(0, 3.0, 4.0, 0.0), 1);
         assert_eq!(state.impulses[0].vector, [3.0, 4.0, 0.0]);
+    }
+
+    #[test]
+    fn impulse_count_is_capped() {
+        let mut state = state();
+        for _ in 0..super::MAX_IMPULSES_PER_TICK {
+            assert_eq!(state.apply_impulse(0, 1.0, 0.0, 0.0), 1);
+        }
+        assert_eq!(state.apply_impulse(0, 1.0, 0.0, 0.0), 0);
     }
 }

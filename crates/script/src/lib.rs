@@ -31,7 +31,7 @@ use wasmtime::{
     ValType,
 };
 
-pub use binding::{Impulse, TickContext, MAX_IMPULSE};
+pub use binding::{Impulse, TickContext, MAX_IMPULSE, MAX_IMPULSES_PER_TICK};
 pub use error::ScriptError;
 pub use limits::{Limits, MAX_MEMORY_BYTES, MAX_TABLE_ELEMENTS};
 
