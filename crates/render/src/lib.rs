@@ -60,7 +60,9 @@ impl Rgba8Frame {
         }
         let sum: f64 = self
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
             .sum();
         sum / (self.pixels.len() / 4) as f64 / 255.0
@@ -84,7 +86,9 @@ pub fn ssim(a: &Rgba8Frame, b: &Rgba8Frame) -> Result<f64, GateFailure> {
     let luma = |frame: &Rgba8Frame| -> Vec<f64> {
         frame
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| {
                 (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
                     / 255.0
@@ -186,6 +190,49 @@ pub fn reject_non_finite(values: &[f32]) -> Result<(), GateFailure> {
     }
 }
 
+/// Parseia o baseline versionado (chave=valor), sem atualização automática.
+///
+/// # Errors
+/// [`GateFailure`] métrica `baseline` em arquivo inválido.
+pub fn parse_baseline(text: &str) -> Result<Thresholds, GateFailure> {
+    let mut thresholds = Thresholds {
+        min_mean_luma: f64::NAN,
+        min_ssim: f64::NAN,
+    };
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(GateFailure {
+                metric: "baseline",
+                value: 0.0,
+                threshold: 0.0,
+            });
+        };
+        match key {
+            "min_mean_luma" => thresholds.min_mean_luma = value.parse().unwrap_or(f64::NAN),
+            "min_ssim" => thresholds.min_ssim = value.parse().unwrap_or(f64::NAN),
+            "ci_tier" if value == "CPU" => {}
+            _ => {
+                return Err(GateFailure {
+                    metric: "baseline",
+                    value: 0.0,
+                    threshold: 0.0,
+                })
+            }
+        }
+    }
+    if thresholds.min_mean_luma.is_nan() || thresholds.min_ssim.is_nan() {
+        return Err(GateFailure {
+            metric: "baseline",
+            value: 0.0,
+            threshold: 0.0,
+        });
+    }
+    Ok(thresholds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -196,7 +243,7 @@ mod tests {
         Rgba8Frame {
             width: 16,
             height: 16,
-            pixels: vec![value, value, value, 255].repeat(256),
+            pixels: [value, value, value, 255].repeat(256),
         }
     }
 
@@ -249,47 +296,4 @@ mod tests {
         other.width = 8;
         assert!(matches!(ssim(&frame(128), &other), Err(f) if f.metric == "dimension"));
     }
-}
-
-/// Parseia o baseline versionado (chave=valor), sem atualização automática.
-///
-/// # Errors
-/// [`GateFailure`] métrica `baseline` em arquivo inválido.
-pub fn parse_baseline(text: &str) -> Result<Thresholds, GateFailure> {
-    let mut thresholds = Thresholds {
-        min_mean_luma: f64::NAN,
-        min_ssim: f64::NAN,
-    };
-    for line in text
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-    {
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(GateFailure {
-                metric: "baseline",
-                value: 0.0,
-                threshold: 0.0,
-            });
-        };
-        match key {
-            "min_mean_luma" => thresholds.min_mean_luma = value.parse().unwrap_or(f64::NAN),
-            "min_ssim" => thresholds.min_ssim = value.parse().unwrap_or(f64::NAN),
-            "ci_tier" if value == "CPU" => {}
-            _ => {
-                return Err(GateFailure {
-                    metric: "baseline",
-                    value: 0.0,
-                    threshold: 0.0,
-                })
-            }
-        }
-    }
-    if thresholds.min_mean_luma.is_nan() || thresholds.min_ssim.is_nan() {
-        return Err(GateFailure {
-            metric: "baseline",
-            value: 0.0,
-            threshold: 0.0,
-        });
-    }
-    Ok(thresholds)
 }
