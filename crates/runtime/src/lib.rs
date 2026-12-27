@@ -352,10 +352,7 @@ mod tests {
     #[test]
     fn invalid_dt_is_converted_to_a_structured_physics_error() {
         let error = Runtime::new(scene_with_body(), 1, 0.0);
-        assert!(matches!(
-            error,
-            Err(RuntimeError::Physics { .. })
-        ));
+        assert!(matches!(error, Err(RuntimeError::Physics { .. })));
     }
 
     #[test]
