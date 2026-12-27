@@ -16,7 +16,7 @@ A identidade é o conjunto completo de entradas capazes de alterar os bytes ou a
 | `options` | todas as opções que possam afetar o resultado | mapa ordenado por chave |
 | `dependencies` | nome estável e hash de cada dependência relevante | ordenadas por nome; nomes únicos |
 
-Hashes de arquivos, toolchain e dependências usam o formato `sha256:` seguido por 64 dígitos hexadecimais minúsculos. Caminhos são relativos, usam `/`, não podem conter segmentos vazios, `.` ou `..`, nem começar por `/`. Os nomes e valores são comparados exatamente como fornecidos; o produtor deve resolver aliases e normalizar caminhos antes de construir a identidade.
+Hashes de arquivos, toolchain e dependências usam o formato `sha256:` seguido por 64 dígitos hexadecimais minúsculos. Caminhos são relativos, usam `/`, não podem conter barras invertidas, `:`, segmentos vazios, `.` ou `..`, nem começar por `/`. Os nomes e valores são comparados exatamente como fornecidos; o produtor deve resolver aliases e normalizar caminhos antes de construir a identidade.
 
 Não se deve omitir uma opção ou dependência só porque ela parece constante em uma máquina: se puder alterar o resultado entre builds, pertence à identidade. Variáveis ambientais, flags implícitas e versões de ferramentas auxiliares devem ser materializadas em `options`, `toolchain` ou `dependencies`.
 
