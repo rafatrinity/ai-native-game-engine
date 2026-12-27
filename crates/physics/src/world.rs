@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use engine_core::canonical_f64_bits;
+
 use crate::body::Body;
 use crate::error::{NanDiagnostic, PhysicsError};
 use crate::id::BodyId;
@@ -17,17 +19,6 @@ pub const MAX_SUBSTEPS: u32 = 64;
 
 const STATE_HEADER: &str = "engine-physics-state-v1";
 const NAN_CODE: &str = "PHYSICS_NON_FINITE_STATE";
-
-/// Canonicaliza f64 para bits estáveis: NaN -> quiet NaN padrão, -0.0 -> +0.0.
-fn canonical_f64_bits(value: f64) -> u64 {
-    if value.is_nan() {
-        0x7ff8_0000_0000_0000
-    } else if value == 0.0 {
-        0
-    } else {
-        value.to_bits()
-    }
-}
 
 /// Relatório retornado após executar uma chamada de [`World::step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,5 +549,15 @@ mod canonical_tests {
             0x7ff8_0000_0000_0000
         );
         assert_eq!(canonical_f64_bits(1.5), 1.5f64.to_bits());
+    }
+
+    #[test]
+    fn state_hash_treats_negative_zero_gravity_as_positive() {
+        let pos = super::World::new(crate::math::Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0, 1, 7);
+        let neg = super::World::new(crate::math::Vec3::new(-0.0, -9.81, -0.0), 1.0 / 60.0, 1, 7);
+        assert!(pos.is_ok() && neg.is_ok());
+        if let (Ok(pos), Ok(neg)) = (pos, neg) {
+            assert_eq!(pos.state_hash(), neg.state_hash());
+        }
     }
 }

@@ -677,7 +677,7 @@ fn wstr(h: &mut Sha256, v: &str) {
     h.update(v.as_bytes());
 }
 fn wf64(h: &mut Sha256, v: f64) {
-    h.update(v.to_bits().to_be_bytes());
+    h.update(engine_core::canonical_f64_be_bytes(v));
 }
 fn wopt_str(h: &mut Sha256, v: &Option<String>) {
     match v {
@@ -964,9 +964,23 @@ mod tests {
         );
         let mut neg = entity("root");
         neg.transform.position[0] = -0.0;
-        assert_ne!(
+        // #68: hash semântico canonicaliza -0.0 == +0.0 (mudança explícita,
+        // label allow-test-change no PR).
+        assert_eq!(
             Scene::from_entities(vec![entity("root")]).revision_hash(),
             Scene::from_entities(vec![neg]).revision_hash()
+        );
+    }
+
+    #[test]
+    fn revision_hash_canonicalizes_nan_payloads() {
+        let mut a = entity("root");
+        a.transform.position[0] = f64::from_bits(0x7ff8_0000_0000_0001);
+        let mut b = entity("root");
+        b.transform.position[0] = f64::from_bits(0xfff8_1234_5678_9abc);
+        assert_eq!(
+            Scene::from_entities(vec![a]).revision_hash(),
+            Scene::from_entities(vec![b]).revision_hash()
         );
     }
 

@@ -561,6 +561,47 @@ fn load_project_with_limits(
     })
 }
 
+/// Rotações no `state_hash`: por entidade em ordem de id, `id` UTF-8, byte
+/// `0x00` e os 4 componentes do quaternion como bits canônicos big-endian
+/// (#68; antes era texto JSON, onde `-0.0` diferia de `0.0`).
+fn append_canonical_rotations(
+    hash_input: &mut Vec<u8>,
+    rotations: &BTreeMap<String, Value>,
+) -> Result<(), ToolError> {
+    // Valida tudo antes de anexar: rotação malformada é erro estruturado,
+    // nunca fallback silencioso para 0.0 nem omissão no hash.
+    let mut validated: Vec<(&String, [f64; 4])> = Vec::with_capacity(rotations.len());
+    for (id, rotation) in rotations {
+        let invalid = || {
+            ToolError::new(
+                "PHYSICS_INVALID_TRANSFORM",
+                format!("Quaternion inválido na entidade '{id}'."),
+                Some("Informe um quaternion unitário com quatro componentes finitas."),
+            )
+        };
+        let components = rotation.as_array().ok_or_else(invalid)?;
+        if components.len() != 4 {
+            return Err(invalid());
+        }
+        let mut quaternion = [0.0; 4];
+        for (slot, component) in quaternion.iter_mut().zip(components) {
+            *slot = component
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or_else(invalid)?;
+        }
+        validated.push((id, quaternion));
+    }
+    for (id, quaternion) in validated {
+        hash_input.extend_from_slice(id.as_bytes());
+        hash_input.push(0);
+        for component in quaternion {
+            engine_core::write_canonical_f64_be(hash_input, component);
+        }
+    }
+    Ok(())
+}
+
 fn hash_project(raw: &BTreeMap<String, Vec<u8>>) -> String {
     let mut bytes = Vec::new();
     for (path, content) in raw {
@@ -952,13 +993,16 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
             })
         })
         .collect();
+    // Composição histórica do `state_hash` preservada nesta fatia (#68):
+    // estado físico canônico + `ir_hash` (hash de bytes do projeto) + cena
+    // + rotações canônicas. Separar `world_state_hash` de
+    // `simulation_result_hash` é decisão do ADR da fatia 3; até lá, o
+    // `-0.0` textual ainda muda este hash pelo componente de bytes, mesmo
+    // com a contribuição da rotação já canonicalizada.
     let mut hash_input = world.canonical_bytes();
     hash_input.extend_from_slice(hash_project(&loaded.raw).as_bytes());
     hash_input.extend_from_slice(scene_id.as_bytes());
-    for (id, rotation) in &rotations {
-        hash_input.extend_from_slice(id.as_bytes());
-        hash_input.extend_from_slice(rotation.to_string().as_bytes());
-    }
+    append_canonical_rotations(&mut hash_input, &rotations)?;
     let state_hash = sha256_prefixed(&hash_input);
     let mut diagnostics: Vec<Value> = step_diagnostics
         .iter()
@@ -1155,6 +1199,111 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn canonical_rotations_collapse_negative_zero_with_be_format() {
+        let mut neg: BTreeMap<String, Value> = BTreeMap::new();
+        neg.insert("hero".to_owned(), json!([-0.0, 0.0, -0.0, 1.0]));
+        let mut pos: BTreeMap<String, Value> = BTreeMap::new();
+        pos.insert("hero".to_owned(), json!([0.0, -0.0, 0.0, 1.0]));
+        let mut neg_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut neg_bytes, &neg).is_ok());
+        let mut pos_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut pos_bytes, &pos).is_ok());
+        assert_eq!(neg_bytes, pos_bytes);
+        // Formato: id UTF-8 + 0x00 + 4 componentes BE canônicos.
+        let mut expected = b"hero".to_vec();
+        expected.push(0);
+        expected.extend_from_slice(&[0u8; 24]);
+        expected.extend_from_slice(&1.0f64.to_bits().to_be_bytes());
+        assert_eq!(neg_bytes, expected);
+    }
+
+    #[test]
+    fn canonical_rotations_reject_malformed_quaternions() {
+        for rotation in [
+            json!("identity"),
+            json!([0.0, 0.0, 1.0]),
+            json!([0.0, 0.0, 0.0, 1.0, 0.0]),
+            json!([0.0, "0", 0.0, 1.0]),
+            json!([0.0, null, 0.0, 1.0]),
+        ] {
+            let mut rotations: BTreeMap<String, Value> = BTreeMap::new();
+            rotations.insert("hero".to_owned(), rotation);
+            let mut bytes = Vec::new();
+            let error = append_canonical_rotations(&mut bytes, &rotations).err();
+            assert_eq!(
+                error.as_ref().map(|value| value.code.as_ref()),
+                Some("PHYSICS_INVALID_TRANSFORM")
+            );
+            // Nada é anexado quando a validação falha.
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn physics_step_negative_zero_rotation_contribution_is_canonical() {
+        // A contribuição da rotação ao hash já é canônica: `-0.0` e `+0.0`
+        // geram exatamente os mesmos bytes (bits BE via engine-core).
+        let mut negative_rotation: BTreeMap<String, Value> = BTreeMap::new();
+        negative_rotation.insert("hero".to_owned(), json!([-0.0, -0.0, -0.0, 1.0]));
+        let mut positive_rotation: BTreeMap<String, Value> = BTreeMap::new();
+        positive_rotation.insert("hero".to_owned(), json!([0.0, 0.0, 0.0, 1.0]));
+        let mut negative_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut negative_bytes, &negative_rotation).is_ok());
+        let mut positive_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut positive_bytes, &positive_rotation).is_ok());
+        assert_eq!(negative_bytes, positive_bytes);
+
+        let (dir, root, _cleanup) = test_project();
+        let request = json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":42,"dt":0.0166667,"ticks":4});
+        let positive = dispatch_tool("physics_step", request.clone());
+        // Mesma cena, rotação equivalente diferindo só no sinal do zero.
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[-0.0,-0.0,-0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), scene).is_ok());
+        let negative = dispatch_tool("physics_step", request);
+        let field_of = |result: &Result<Value, Value>, field: &str| {
+            result
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get(field).cloned())
+        };
+        let positions_of = |result: &Result<Value, Value>| {
+            field_of(result, "entities").and_then(|entities| {
+                entities.as_array().map(|entities| {
+                    entities
+                        .iter()
+                        .filter_map(|entity| entity.get("position").cloned())
+                        .collect::<Vec<Value>>()
+                })
+            })
+        };
+        // A simulação é idêntica; só o texto do arquivo mudou.
+        assert!(positions_of(&positive).is_some());
+        assert_eq!(positions_of(&positive), positions_of(&negative));
+        assert!(field_of(&positive, "state_hash").is_some());
+        // O `state_hash` ainda difere: a composição histórica embute o
+        // `ir_hash` (hash de bytes), que distingue `-0.0` textual de `0.0`.
+        // Separar `world_state_hash` de `simulation_result_hash` é decisão
+        // do ADR da fatia 3 da #68 — até lá, esta diferença é esperada e
+        // não deve ser "corrigida" removendo o componente em silêncio.
+        assert_ne!(
+            field_of(&positive, "state_hash"),
+            field_of(&negative, "state_hash")
+        );
+    }
+
+    #[test]
+    fn ir_hash_distinguishes_negative_zero_bytes() {
+        let mut a: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        a.insert("scenes/main.scene.json".to_owned(), b"{\"x\":0.0}".to_vec());
+        let mut b: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        b.insert(
+            "scenes/main.scene.json".to_owned(),
+            b"{\"x\":-0.0}".to_vec(),
+        );
+        assert_ne!(hash_project(&a), hash_project(&b));
+    }
 
     #[test]
     fn registry_initialization_failure_is_structured() {
