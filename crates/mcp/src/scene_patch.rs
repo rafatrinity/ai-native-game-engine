@@ -1,8 +1,24 @@
 //! `scene_patch`: escrita atômica de uma cena com controle otimista e idempotência.
 //!
-//! - A revisão é persistida em `extensions["engine:revision"]` do documento da
-//!   cena (ausente = 0). A chave é namespaced porque o schema do IR v1 rejeita
-//!   chaves de `extensions` sem `:`.
+//! - A revisão global do projeto é persistida em `.engine-state.json`
+//!   (`{"revision": <u64>}`) na raiz do projeto, fora do IR e do `ir_hash`.
+//!   A leitura usa `max(estado, max(extensions["engine:revision"] das cenas))`
+//!   (ausente = 0). A escrita grava primeiro a cena e depois o estado lateral
+//!   via arquivo temporário e `rename`. A chave `engine:revision` é namespaced
+//!   porque o schema do IR v1 rejeita chaves de `extensions` sem `:`.
+//! - O estado lateral só é aceito como arquivo regular (symlink, FIFO e
+//!   dispositivo são recusados) de no máximo 4 KiB, lido de forma limitada.
+//!   Revisões acima de 2^53 − 1 (maior inteiro seguro em JSON) são inválidas,
+//!   venham do estado lateral ou de `extensions["engine:revision"]`. Em
+//!   2^53 − 1 a leitura é aceita, mas o próximo patch falha com
+//!   `SCENE_REVISION_INVALID` (esgotamento), sem saturar nem gravar nada.
+//! - Falha parcial entre as duas escritas é possível: a cena pode estar
+//!   gravada com a revisão nova e o estado lateral atrasado. A recuperação
+//!   vem do `max` das cenas em `project_revision`, então `project_validate`
+//!   devolve a revisão nova e um patch com ela é aceito. Como o sucesso não
+//!   foi registrado na idempotência, repetir a requisição original não é
+//!   replay: ela conflita (`SCENE_REVISION_CONFLICT`) porque a revisão já
+//!   avançou; o cliente deve reler o projeto antes de reaplicar.
 //! - O registro de idempotência vive na memória do processo: não sobrevive a
 //!   reinício nem é compartilhado entre processos. Teto de 1_024 entradas
 //!   (evicção da mais antiga) e TTL de 1 h desde a aplicação; replay dentro
@@ -24,13 +40,15 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
 
-use engine_ir::{validate_document, validate_project, Diagnostic, DocumentKind, Severity};
+use engine_ir::{
+    validate_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments, Severity,
+};
 use engine_scene::{Component, Entity, EntityId, Scene, Transform};
 use serde_json::{json, Map, Value};
 
@@ -38,6 +56,13 @@ use super::{hash_project, io_error, load_project, project_root, Clock, Deadline,
 
 const REVISION_KEY: &str = "engine:revision";
 const REVISION_POINTER: &str = "/extensions/engine:revision";
+const STATE_FILE: &str = ".engine-state.json";
+/// Teto de revisão: 2^53 − 1, maior inteiro representável com exatidão em
+/// JSON/JavaScript. Acima disso a revisão é inválida, não apenas improvável.
+const MAX_REVISION: u64 = 9_007_199_254_740_991;
+/// Teto de tamanho do estado lateral: o conteúdo legítimo é
+/// `{"revision": <inteiro>}`; 4 KiB é folga ampla e limita leitura abusiva.
+const STATE_FILE_MAX_BYTES: u64 = 4 * 1024;
 /// Teto de entradas do registro de idempotência.
 const IDEMPOTENCY_CAPACITY: usize = 1_024;
 /// TTL de uma entrada de idempotência desde a aplicação.
@@ -113,19 +138,262 @@ static APPLIED: Mutex<IdempotencyStore> = Mutex::new(IdempotencyStore {
 });
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
+// Injeção de falha só em teste: faz a próxima escrita do estado lateral
+// falhar depois da cena gravada, para provar a recuperação por `max` das
+// cenas. `thread_local` isola o teste dos demais rodando em paralelo.
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_STATE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Entidade conhecida e seu JSON de origem, para preservar `extensions` e
 /// não reescrever entidades que o patch não alterou.
 type Sources = BTreeMap<String, (Entity, Value)>;
 
-/// Revisão declarada por um documento de cena; `None` se o valor for inválido.
+/// Revisão declarada por um documento de cena; `None` se o valor for inválido
+/// (não inteiro, negativo ou acima de [`MAX_REVISION`]).
 pub(super) fn document_revision(document: &Value) -> Option<u64> {
     match document
         .get("extensions")
         .and_then(|extensions| extensions.get(REVISION_KEY))
     {
         None => Some(0),
-        Some(value) => value.as_u64(),
+        Some(value) => value.as_u64().filter(|revision| *revision <= MAX_REVISION),
     }
+}
+
+fn state_invalid(message: String, suggestion: Option<&str>) -> ToolError {
+    ToolError::new("SCENE_REVISION_INVALID", message, suggestion).file(STATE_FILE)
+}
+
+fn state_not_regular() -> ToolError {
+    state_invalid(
+        format!(
+            "{STATE_FILE} deve ser um arquivo regular; symlink, FIFO e dispositivo são recusados."
+        ),
+        Some(
+            "Substitua o caminho por um arquivo regular ou remova-o após verificar a revisão do projeto.",
+        ),
+    )
+}
+
+fn state_oversized() -> ToolError {
+    state_invalid(
+        format!("{STATE_FILE} excede o limite de {STATE_FILE_MAX_BYTES} bytes."),
+        Some(r#"Corrija .engine-state.json para o formato {"revision": <inteiro>}."#),
+    )
+}
+
+// Flags de abertura do estado lateral em Unix, sem dependência nova (`libc`
+// não é dependência direta deste crate): valores numéricos por plataforma,
+// passados via `OpenOptionsExt::custom_flags` da std.
+// - Linux/Android: O_NONBLOCK = 0o4000, O_NOFOLLOW = 0o400000, ELOOP = 40.
+// - Apple/BSD: O_NONBLOCK = 0x0004, O_NOFOLLOW = 0x0100, ELOOP = 62.
+// ENOTDIR = 20 em todas essas plataformas.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const STATE_OPEN_FLAGS: i32 = 0o4000 | 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const STATE_OPEN_FLAGS: i32 = 0x0004 | 0x0100;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ERRNO_ELOOP: i32 = 40;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const ERRNO_ELOOP: i32 = 62;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const ERRNO_ENOTDIR: i32 = 20;
+
+/// Abre o estado lateral sem janela entre checagem e abertura: em Unix
+/// (Linux/Android/Apple/BSD), `O_NOFOLLOW` recusa symlink na própria
+/// abertura e `O_NONBLOCK` impede bloquear num FIFO; o tipo e o tamanho
+/// são validados depois pelo descritor aberto, sem corrida com troca do
+/// caminho. `Ok(None)` = arquivo ausente (revisão 0).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn open_state_file(path: &Path) -> Result<Option<fs::File>, ToolError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(STATE_OPEN_FLAGS)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Symlink recusado na abertura (ELOOP) ou componente que não é
+        // diretório (ENOTDIR): estado inválido, não erro de IO cru.
+        Err(error) if matches!(error.raw_os_error(), Some(ERRNO_ELOOP | ERRNO_ENOTDIR)) => {
+            Err(state_not_regular())
+        }
+        Err(error) => Err(io_error(error).file(STATE_FILE)),
+    }
+}
+
+/// Fora das plataformas Unix acima (incl. não-Unix), mantém o caminho
+/// anterior: `symlink_metadata` recusa symlink/FIFO/dispositivo antes da
+/// abertura, mas resta a janela teórica entre checagem e `File::open`
+/// nessas plataformas; a validação pelo descritor em
+/// [`read_state_revision`] continua valendo após a abertura.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+fn open_state_file(path: &Path) -> Result<Option<fs::File>, ToolError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error).file(STATE_FILE)),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(state_not_regular());
+    }
+    if metadata.len() > STATE_FILE_MAX_BYTES {
+        return Err(state_oversized());
+    }
+    fs::File::open(path)
+        .map(Some)
+        .map_err(|error| io_error(error).file(STATE_FILE))
+}
+
+fn read_state_revision(root: &Path) -> Result<u64, ToolError> {
+    let path = root.join(STATE_FILE);
+    let Some(file) = open_state_file(&path)? else {
+        return Ok(0);
+    };
+    // Validação pelo descritor aberto: o que foi aberto é o que é lido,
+    // mesmo se o caminho for trocado depois da abertura.
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error(error).file(STATE_FILE))?;
+    if !metadata.file_type().is_file() {
+        return Err(state_not_regular());
+    }
+    if metadata.len() > STATE_FILE_MAX_BYTES {
+        return Err(state_oversized());
+    }
+    // Leitura limitada a limite+1: arquivo que crescer após a abertura
+    // também é recusado, sem carregar conteúdo ilimitado na memória.
+    let mut bytes = Vec::new();
+    file.take(STATE_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error(error).file(STATE_FILE))?;
+    if bytes.len() as u64 > STATE_FILE_MAX_BYTES {
+        return Err(state_oversized());
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        ToolError::new(
+            "SCENE_REVISION_INVALID",
+            format!("Falha ao ler {STATE_FILE}: {error}"),
+            Some("Corrija ou remova .engine-state.json após verificar a revisão do projeto."),
+        )
+        .file(STATE_FILE)
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        ToolError::new(
+            "SCENE_REVISION_INVALID",
+            "O estado lateral deve ser um objeto JSON com o campo 'revision'.",
+            Some(r#"Corrija .engine-state.json para o formato {"revision": <inteiro>}."#),
+        )
+        .file(STATE_FILE)
+    })?;
+    if object.len() != 1 || !object.contains_key("revision") {
+        return Err(ToolError::new(
+            "SCENE_REVISION_INVALID",
+            "O estado lateral deve conter exclusivamente o campo 'revision'.",
+            Some(r#"Corrija .engine-state.json para o formato {"revision": <inteiro>}."#),
+        )
+        .file(STATE_FILE));
+    }
+    let revision = object
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            state_invalid(
+                "A revisão em .engine-state.json deve ser um inteiro não negativo.".to_owned(),
+                Some("Corrija o campo revision para um inteiro >= 0."),
+            )
+            .pointer("/revision")
+        })?;
+    if revision > MAX_REVISION {
+        return Err(state_invalid(
+            format!("A revisão em .engine-state.json excede o máximo seguro de {MAX_REVISION} (2^53 - 1)."),
+            Some("Corrija o campo revision para um inteiro dentro do limite."),
+        )
+        .pointer("/revision"));
+    }
+    Ok(revision)
+}
+
+/// Revisão global do projeto: `max(estado lateral, max(revisões das cenas))`.
+pub(super) fn project_revision(root: &Path, project: &ProjectDocuments) -> Result<u64, ToolError> {
+    let mut revision = read_state_revision(root)?;
+    for (file, document) in &project.documents {
+        if DocumentKind::from_path(file) != Some(DocumentKind::Scene) {
+            continue;
+        }
+        let scene_revision = document_revision(document).ok_or_else(|| {
+            ToolError::new(
+                "SCENE_REVISION_INVALID",
+                format!(
+                    "A revisão da cena deve ser um inteiro entre 0 e {MAX_REVISION} (2^53 - 1)."
+                ),
+                None,
+            )
+            .file(file.clone())
+            .pointer(REVISION_POINTER)
+        })?;
+        revision = revision.max(scene_revision);
+    }
+    Ok(revision)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, ToolError> {
@@ -473,7 +741,12 @@ fn write_atomic(root: &Path, relative: &str, bytes: &[u8]) -> Result<(), ToolErr
         .map_err(io_error)?;
     let result = file
         .write_all(bytes)
-        .and_then(|()| file.set_permissions(fs::metadata(&target)?.permissions()))
+        // Alvo pode ainda não existir (primeira escrita do estado lateral).
+        .and_then(|()| match fs::metadata(&target) {
+            Ok(metadata) => file.set_permissions(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        })
         .and_then(|()| file.sync_all())
         .map_err(io_error);
     drop(file);
@@ -491,6 +764,19 @@ fn write_atomic(root: &Path, relative: &str, bytes: &[u8]) -> Result<(), ToolErr
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Escrita do estado lateral, separada da cena para a injeção de falha em
+/// teste exercitar a falha parcial entre as duas escritas. Passa pela mesma
+/// contenção anti-symlink da cena.
+fn write_state_atomic(root: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    #[cfg(test)]
+    if FAIL_NEXT_STATE_WRITE.with(|flag| flag.replace(false)) {
+        return Err(io_error(std::io::Error::other(
+            "falha injetada na escrita do estado lateral (teste)",
+        )));
+    }
+    write_atomic(root, STATE_FILE, bytes)
 }
 
 pub(super) fn scene_patch(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
@@ -567,15 +853,7 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
             )
         })?;
 
-    let revision = document_revision(&document).ok_or_else(|| {
-        ToolError::new(
-            "SCENE_REVISION_INVALID",
-            "A revisão da cena deve ser um inteiro não negativo.",
-            None,
-        )
-        .file(scene_path.clone())
-        .pointer(REVISION_POINTER)
-    })?;
+    let revision = project_revision(&loaded.root, &loaded.project)?;
     if request.get("expected_revision").and_then(Value::as_u64) != Some(revision) {
         return Err(conflict(format!(
             "expected_revision diverge da revisão atual ({revision})."
@@ -628,9 +906,19 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         ));
     }
 
+    // Em MAX_REVISION a leitura é válida, mas não há próxima revisão segura:
+    // falha estruturada antes de gravar, sem saturação silenciosa.
     let new_revision = revision
         .checked_add(1)
-        .ok_or_else(|| ToolError::new("SCENE_REVISION_INVALID", "Revisão esgotada.", None))?;
+        .filter(|next| *next <= MAX_REVISION)
+        .ok_or_else(|| {
+            ToolError::new(
+                "SCENE_REVISION_INVALID",
+                format!("Revisão esgotada: o projeto atingiu o máximo seguro de {MAX_REVISION} (2^53 - 1)."),
+                Some("A revisão não pode avançar; intervenção manual é necessária."),
+            )
+            .pointer("/expected_revision")
+        })?;
     let entities = scene
         .entities
         .iter()
@@ -671,9 +959,14 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         "diagnostics": diagnostics.iter().map(diagnostic_value).collect::<Vec<_>>()
     });
     // Não grava depois do deadline: timeout aqui não deixa escrita parcial
-    // nem resposta de sucesso atrasada.
+    // nem resposta de sucesso atrasada. Cena primeiro, estado depois: falha
+    // entre as duas é recuperada pela leitura max(estado, cenas).
     deadline.check()?;
     write_atomic(&root, &scene_path, &bytes)?;
+    let mut state_bytes =
+        serde_json::to_vec_pretty(&json!({ "revision": new_revision })).map_err(io_error)?;
+    state_bytes.push(b'\n');
+    write_state_atomic(&root, &state_bytes)?;
     Ok(response)
 }
 
@@ -988,5 +1281,435 @@ mod tests {
             Some("INTERNAL_TIMEOUT")
         );
         assert_eq!(fixture.read(), SCENE);
+    }
+
+    const SIDE_SCENE: &str = r#"{"schema_version":1,"scene":{"id":"side_room","name":"Side Room"},"entities":[{"id":"lamp","components":[]}]}"#;
+
+    struct MultiFixture {
+        dir: String,
+    }
+
+    impl Drop for MultiFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl MultiFixture {
+        fn new(manifest: &str, main_scene: &str, side_scene: Option<&str>) -> Self {
+            let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = format!(".mcp-multi-test-{}-{nonce}", std::process::id());
+            let fixture = Self { dir };
+            assert!(fs::create_dir_all(fixture.scenes()).is_ok());
+            assert!(fs::write(fixture.root().join("project.toml"), manifest).is_ok());
+            assert!(fs::write(fixture.scene("main.scene.json"), main_scene).is_ok());
+            if let Some(side) = side_scene {
+                assert!(fs::write(fixture.scene("side.scene.json"), side).is_ok());
+            }
+            fixture
+        }
+        fn two_scenes() -> Self {
+            let manifest = concat!(
+                "schema_version = 1\n",
+                "entry_scene = \"main_hall\"\n",
+                "[[scenes]]\n",
+                "id = \"main_hall\"\n",
+                "path = \"scenes/main.scene.json\"\n",
+                "[[scenes]]\n",
+                "id = \"side_room\"\n",
+                "path = \"scenes/side.scene.json\"\n",
+                "[project]\n",
+                "id = \"demo\"\n",
+                "name = \"Demo\"\n",
+                "version = \"0.1.0\"\n",
+                "[determinism]\n",
+                "tick_rate_hz = 60\n",
+            );
+            Self::new(manifest, SCENE, Some(SIDE_SCENE))
+        }
+        fn root(&self) -> PathBuf {
+            PathBuf::from(&self.dir)
+        }
+        fn scenes(&self) -> PathBuf {
+            self.root().join("scenes")
+        }
+        fn scene(&self, name: &str) -> PathBuf {
+            self.scenes().join(name)
+        }
+        fn state_path(&self) -> PathBuf {
+            self.root().join(".engine-state.json")
+        }
+        fn validate(&self) -> Value {
+            dispatch_tool(
+                "project_validate",
+                json!({"contract_version":1,"project_path":self.dir}),
+            )
+            .unwrap_or_else(|error| error)
+        }
+        fn request(&self, key: &str, scene_id: &str, revision: u64, operations: Value) -> Value {
+            json!({
+                "contract_version": 1,
+                "project_path": self.dir,
+                "scene_id": scene_id,
+                "base_ir_hash": self.validate()["ir_hash"],
+                "expected_revision": revision,
+                "idempotency_key": format!("{}-{key}", self.dir.trim_start_matches('.')),
+                "operations": operations
+            })
+        }
+    }
+
+    fn move_entity(entity_id: &str, x: f64) -> Value {
+        json!([{"op":"set_transform","entity_id":entity_id,"transform":{"position":[x,0.0,0.0]}}])
+    }
+
+    #[test]
+    fn multi_scene_revision_is_global_and_rejects_stale_other_scene_patch() {
+        let fixture = MultiFixture::two_scenes();
+        assert_eq!(fixture.validate()["revision"], 0);
+
+        let first = patch(fixture.request("a-1", "main_hall", 0, move_entity("hero", 1.0)));
+        assert_eq!(first["applied"], true, "{first}");
+        assert_eq!(first["new_revision"], 1);
+        assert_eq!(first["changed_files"], json!(["scenes/main.scene.json"]));
+        assert_eq!(fixture.validate()["revision"], 1);
+        assert_eq!(fixture.validate()["ir_hash"], first["new_ir_hash"]);
+
+        let state: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.state_path()).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert_eq!(state, json!({"revision": 1}));
+
+        let side_before = fs::read_to_string(fixture.scene("side.scene.json")).unwrap_or_default();
+        let stale = patch(fixture.request("b-stale", "side_room", 0, move_entity("lamp", 2.0)));
+        assert_eq!(stale["code"], "SCENE_REVISION_CONFLICT", "{stale}");
+        assert_eq!(stale["retryable"], true);
+        assert_eq!(
+            fs::read_to_string(fixture.scene("side.scene.json")).unwrap_or_default(),
+            side_before
+        );
+
+        let second = patch(fixture.request("b-ok", "side_room", 1, move_entity("lamp", 2.0)));
+        assert_eq!(second["applied"], true, "{second}");
+        assert_eq!(second["new_revision"], 2);
+        assert_eq!(fixture.validate()["revision"], 2);
+
+        let side_saved: Value = serde_json::from_str(
+            &fs::read_to_string(fixture.scene("side.scene.json")).unwrap_or_default(),
+        )
+        .unwrap_or(Value::Null);
+        assert_eq!(side_saved["extensions"]["engine:revision"], 2);
+        let state_after: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.state_path()).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert_eq!(state_after, json!({"revision": 2}));
+    }
+
+    #[test]
+    fn removing_highest_revision_scene_does_not_regress_global_revision() {
+        let fixture = MultiFixture::two_scenes();
+        let first = patch(fixture.request("m-1", "main_hall", 0, move_entity("hero", 1.0)));
+        assert_eq!(first["new_revision"], 1);
+        let second = patch(fixture.request("s-2", "side_room", 1, move_entity("lamp", 2.0)));
+        assert_eq!(second["new_revision"], 2);
+
+        let single_manifest = concat!(
+            "schema_version = 1\n",
+            "entry_scene = \"main_hall\"\n",
+            "[[scenes]]\n",
+            "id = \"main_hall\"\n",
+            "path = \"scenes/main.scene.json\"\n",
+            "[project]\n",
+            "id = \"demo\"\n",
+            "name = \"Demo\"\n",
+            "version = \"0.1.0\"\n",
+            "[determinism]\n",
+            "tick_rate_hz = 60\n",
+        );
+        assert!(fs::write(fixture.root().join("project.toml"), single_manifest).is_ok());
+        assert!(fs::remove_file(fixture.scene("side.scene.json")).is_ok());
+
+        assert_eq!(fixture.validate()["revision"], 2);
+
+        let stale = patch(fixture.request("m-stale", "main_hall", 1, move_entity("hero", 3.0)));
+        assert_eq!(stale["code"], "SCENE_REVISION_CONFLICT", "{stale}");
+
+        let next = patch(fixture.request("m-3", "main_hall", 2, move_entity("hero", 3.0)));
+        assert_eq!(next["applied"], true, "{next}");
+        assert_eq!(next["new_revision"], 3);
+        assert_eq!(fixture.validate()["revision"], 3);
+    }
+
+    #[test]
+    fn migrates_without_sidecar_state_and_excludes_state_from_ir_hash() {
+        let main_rev3 = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","components":[]}],"extensions":{"engine:revision":3}}"#;
+        let side_rev5 = r#"{"schema_version":1,"scene":{"id":"side_room","name":"Side Room"},"entities":[{"id":"lamp","components":[]}],"extensions":{"engine:revision":5}}"#;
+        let manifest = concat!(
+            "schema_version = 1\n",
+            "entry_scene = \"main_hall\"\n",
+            "[[scenes]]\n",
+            "id = \"main_hall\"\n",
+            "path = \"scenes/main.scene.json\"\n",
+            "[[scenes]]\n",
+            "id = \"side_room\"\n",
+            "path = \"scenes/side.scene.json\"\n",
+            "[project]\n",
+            "id = \"demo\"\n",
+            "name = \"Demo\"\n",
+            "version = \"0.1.0\"\n",
+            "[determinism]\n",
+            "tick_rate_hz = 60\n",
+        );
+        let fixture = MultiFixture::new(manifest, main_rev3, Some(side_rev5));
+        assert!(!fixture.state_path().exists());
+        assert_eq!(DocumentKind::from_path(".engine-state.json"), None);
+
+        let before = fixture.validate();
+        assert_eq!(before["revision"], 5);
+
+        assert!(fs::write(fixture.state_path(), r#"{"revision":2}"#).is_ok());
+        let with_lagging_state = fixture.validate();
+        assert_eq!(with_lagging_state["revision"], 5);
+        assert_eq!(with_lagging_state["ir_hash"], before["ir_hash"]);
+
+        assert!(fs::remove_file(fixture.state_path()).is_ok());
+        let stale = patch(fixture.request("mig-stale", "main_hall", 3, move_entity("hero", 4.0)));
+        assert_eq!(stale["code"], "SCENE_REVISION_CONFLICT", "{stale}");
+
+        let ok = patch(fixture.request("mig-ok", "main_hall", 5, move_entity("hero", 4.0)));
+        assert_eq!(ok["applied"], true, "{ok}");
+        assert_eq!(ok["new_revision"], 6);
+        assert_eq!(fixture.validate()["revision"], 6);
+        let state: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.state_path()).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert_eq!(state, json!({"revision": 6}));
+    }
+
+    #[test]
+    fn corrupted_sidecar_state_errors_without_writing() {
+        let fixture = MultiFixture::two_scenes();
+        let main_before = fs::read_to_string(fixture.scene("main.scene.json")).unwrap_or_default();
+        let base_hash = fixture.validate()["ir_hash"].clone();
+
+        for bad in [
+            "{broken",
+            "[]",
+            r#"{"other":1}"#,
+            r#"{"revision":-1}"#,
+            r#"{"revision":"2"}"#,
+            r#"{"revision":1,"extra":true}"#,
+        ] {
+            assert!(fs::write(fixture.state_path(), bad).is_ok());
+            let validation = fixture.validate();
+            assert_eq!(
+                validation["code"], "SCENE_REVISION_INVALID",
+                "{bad}: {validation}"
+            );
+            assert_eq!(
+                validation["file"], ".engine-state.json",
+                "{bad}: {validation}"
+            );
+
+            let error = patch(json!({
+                "contract_version": 1,
+                "project_path": fixture.dir,
+                "scene_id": "main_hall",
+                "base_ir_hash": base_hash,
+                "expected_revision": 0,
+                "idempotency_key": format!("{}-corrupt-{}", fixture.dir.trim_start_matches('.'), bad.len()),
+                "operations": move_entity("hero", 9.0)
+            }));
+            assert_eq!(error["code"], "SCENE_REVISION_INVALID", "{bad}: {error}");
+            assert_eq!(error["file"], ".engine-state.json", "{bad}: {error}");
+            assert_eq!(
+                fs::read_to_string(fixture.scene("main.scene.json")).unwrap_or_default(),
+                main_before
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.state_path()).unwrap_or_default(),
+                bad
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sidecar_state_is_rejected() {
+        let fixture = MultiFixture::two_scenes();
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let external = PathBuf::from(format!(
+            ".mcp-external-state-{}-{nonce}.json",
+            std::process::id()
+        ));
+        assert!(fs::write(&external, r#"{"revision":7}"#).is_ok());
+        let linked = std::os::unix::fs::symlink(
+            fs::canonicalize(&external).unwrap_or_else(|_| external.clone()),
+            fixture.state_path(),
+        );
+        assert!(linked.is_ok(), "{linked:?}");
+
+        let validation = fixture.validate();
+        assert_eq!(validation["code"], "SCENE_REVISION_INVALID", "{validation}");
+        assert_eq!(validation["file"], ".engine-state.json", "{validation}");
+        assert_eq!(
+            fs::read_to_string(&external).unwrap_or_default(),
+            r#"{"revision":7}"#
+        );
+        let _ = fs::remove_file(&external);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_sidecar_state_is_rejected_without_blocking() {
+        // FIFO estático no lugar do estado lateral: a abertura com
+        // O_NONBLOCK não pode bloquear esperando um escritor; o descritor
+        // aberto é recusado por não ser arquivo regular. Se este teste
+        // travar, a proteção regrediu.
+        let fixture = MultiFixture::two_scenes();
+        let created = std::process::Command::new("mkfifo")
+            .arg(fixture.state_path())
+            .status();
+        assert!(
+            matches!(created, Ok(status) if status.success()),
+            "{created:?}"
+        );
+
+        let validation = fixture.validate();
+        assert_eq!(validation["code"], "SCENE_REVISION_INVALID", "{validation}");
+        assert_eq!(validation["file"], ".engine-state.json", "{validation}");
+    }
+
+    #[test]
+    fn oversized_sidecar_state_is_rejected() {
+        let fixture = MultiFixture::two_scenes();
+        let mut oversized = String::from(r#"{"revision":1}"#);
+        oversized.push_str(&" ".repeat(STATE_FILE_MAX_BYTES as usize));
+        assert!(oversized.len() as u64 > STATE_FILE_MAX_BYTES);
+        assert!(fs::write(fixture.state_path(), &oversized).is_ok());
+
+        let validation = fixture.validate();
+        assert_eq!(validation["code"], "SCENE_REVISION_INVALID", "{validation}");
+        assert_eq!(validation["file"], ".engine-state.json", "{validation}");
+    }
+
+    #[test]
+    fn absurd_revision_is_rejected_in_state_and_scene() {
+        for absurd in [MAX_REVISION + 1, u64::MAX] {
+            let fixture = MultiFixture::two_scenes();
+            assert!(fs::write(fixture.state_path(), format!(r#"{{"revision":{absurd}}}"#)).is_ok());
+            let validation = fixture.validate();
+            assert_eq!(
+                validation["code"], "SCENE_REVISION_INVALID",
+                "{absurd}: {validation}"
+            );
+            assert_eq!(validation["file"], ".engine-state.json", "{validation}");
+            assert_eq!(validation["json_pointer"], "/revision", "{validation}");
+        }
+
+        let manifest = concat!(
+            "schema_version = 1\n",
+            "entry_scene = \"main_hall\"\n",
+            "[[scenes]]\n",
+            "id = \"main_hall\"\n",
+            "path = \"scenes/main.scene.json\"\n",
+            "[project]\n",
+            "id = \"demo\"\n",
+            "name = \"Demo\"\n",
+            "version = \"0.1.0\"\n",
+            "[determinism]\n",
+            "tick_rate_hz = 60\n",
+        );
+        for absurd in [MAX_REVISION + 1, u64::MAX] {
+            let scene = format!(
+                r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"hero","components":[]}}],"extensions":{{"engine:revision":{absurd}}}}}"#
+            );
+            let fixture = MultiFixture::new(manifest, &scene, None);
+            let validation = fixture.validate();
+            assert_eq!(
+                validation["code"], "SCENE_REVISION_INVALID",
+                "{absurd}: {validation}"
+            );
+            assert_eq!(validation["file"], "scenes/main.scene.json", "{validation}");
+            assert_eq!(
+                validation["json_pointer"], "/extensions/engine:revision",
+                "{validation}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_safe_revision_reads_but_next_patch_exhausts_without_writing() {
+        let manifest = concat!(
+            "schema_version = 1\n",
+            "entry_scene = \"main_hall\"\n",
+            "[[scenes]]\n",
+            "id = \"main_hall\"\n",
+            "path = \"scenes/main.scene.json\"\n",
+            "[project]\n",
+            "id = \"demo\"\n",
+            "name = \"Demo\"\n",
+            "version = \"0.1.0\"\n",
+            "[determinism]\n",
+            "tick_rate_hz = 60\n",
+        );
+        let scene = format!(
+            r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"hero","components":[]}}],"extensions":{{"engine:revision":{MAX_REVISION}}}}}"#
+        );
+        let fixture = MultiFixture::new(manifest, &scene, None);
+        let validation = fixture.validate();
+        assert_eq!(validation["revision"], json!(MAX_REVISION), "{validation}");
+
+        let error = patch(fixture.request(
+            "exhausted",
+            "main_hall",
+            MAX_REVISION,
+            move_entity("hero", 1.0),
+        ));
+        assert_eq!(error["code"], "SCENE_REVISION_INVALID", "{error}");
+        assert_eq!(
+            fs::read_to_string(fixture.scene("main.scene.json")).unwrap_or_default(),
+            scene
+        );
+        assert!(!fixture.state_path().exists());
+    }
+
+    #[test]
+    fn partial_write_failure_recovers_revision_from_scenes() {
+        let fixture = MultiFixture::two_scenes();
+        let first = patch(fixture.request("p-1", "main_hall", 0, move_entity("hero", 1.0)));
+        assert_eq!(first["new_revision"], 1, "{first}");
+
+        // A cena é gravada com a revisão 2, mas o estado lateral falha e
+        // continua em 1: falha parcial entre as duas escritas.
+        let original = fixture.request("p-2", "side_room", 1, move_entity("lamp", 2.0));
+        FAIL_NEXT_STATE_WRITE.with(|flag| flag.set(true));
+        let failed = patch(original.clone());
+        assert_eq!(failed["code"], "INTERNAL_IO_ERROR", "{failed}");
+        let state: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.state_path()).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert_eq!(state, json!({"revision": 1}));
+
+        // Recuperação: project_validate devolve a revisão nova pelo max das
+        // cenas, mesmo com o estado lateral atrasado.
+        assert_eq!(fixture.validate()["revision"], 2);
+
+        // Repetir a requisição original não é replay: a revisão avançou,
+        // então ela conflita em vez de reaplicar ou devolver sucesso.
+        let retry = patch(original);
+        assert_eq!(retry["code"], "SCENE_REVISION_CONFLICT", "{retry}");
+
+        let stale = patch(fixture.request("p-stale", "main_hall", 1, move_entity("hero", 3.0)));
+        assert_eq!(stale["code"], "SCENE_REVISION_CONFLICT", "{stale}");
+
+        let recovered = patch(fixture.request("p-3", "main_hall", 2, move_entity("hero", 3.0)));
+        assert_eq!(recovered["applied"], true, "{recovered}");
+        assert_eq!(recovered["new_revision"], 3);
+        assert_eq!(fixture.validate()["revision"], 3);
+        let state_after: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.state_path()).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        assert_eq!(state_after, json!({"revision": 3}));
     }
 }

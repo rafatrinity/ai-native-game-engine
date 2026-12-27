@@ -349,6 +349,7 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
 }
 
 struct Loaded {
+    root: PathBuf,
     project: ProjectDocuments,
     raw: BTreeMap<String, Vec<u8>>,
     diagnostics: Vec<Diagnostic>,
@@ -553,6 +554,7 @@ fn load_project_with_limits(
     };
     let diagnostics = validate_project(&project);
     Ok(Loaded {
+        root,
         project,
         raw,
         diagnostics,
@@ -608,14 +610,7 @@ fn project_validate(request: &Value, deadline: &Deadline) -> Result<Value, ToolE
         .iter()
         .map(|d: &Diagnostic| serde_json::to_value(d).unwrap_or(Value::Null))
         .collect();
-    let revision = loaded
-        .project
-        .documents
-        .iter()
-        .filter(|(file, _)| DocumentKind::from_path(file) == Some(DocumentKind::Scene))
-        .filter_map(|(_, document)| scene_patch::document_revision(document))
-        .max()
-        .unwrap_or(0);
+    let revision = scene_patch::project_revision(&loaded.root, &loaded.project)?;
     Ok(
         json!({"valid":valid,"revision":revision,"ir_hash":hash_project(&loaded.raw),"diagnostics":diagnostics,"stats":{"scenes":scenes,"entities":entities}}),
     )
