@@ -32,12 +32,9 @@ fn toolchain_and_compile_failures_are_structured() {
     assert!(matches!(missing, Err(e) if e.code == "SHADER_TOOLCHAIN_MISSING"));
     std::env::remove_var("SLANGC");
     // Com toolchain real, fonte inválida reprova com diagnóstico; sem ela, missing.
-    match compile("isto nao e slang {{{", "main", "fragment", &dir) {
-        Err(e) => assert!(
-            e.code == "SHADER_COMPILE_FAILED" || e.code == "SHADER_TOOLCHAIN_MISSING",
-            "{}",
-            e.code
-        ),
-        Ok(_) => assert!(false, "fonte inválida compilou"),
-    }
+    let invalid = compile("isto nao e slang {{{", "main", "fragment", &dir);
+    assert!(matches!(
+        invalid,
+        Err(e) if e.code == "SHADER_COMPILE_FAILED" || e.code == "SHADER_TOOLCHAIN_MISSING"
+    ));
 }
