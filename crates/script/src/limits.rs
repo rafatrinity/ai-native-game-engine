@@ -11,7 +11,7 @@ pub const MAX_TABLE_ELEMENTS: usize = 10_000;
 /// Orçamentos aplicados a cada instância e a cada execução.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Memória linear máxima em bytes; nunca acima de [`MAX_MEMORY_BYTES`].
+    /// Memória linear máxima em bytes, de 1 a [`MAX_MEMORY_BYTES`].
     pub max_memory_bytes: usize,
     /// Fuel concedido à instanciação e a cada chamada.
     pub fuel_per_call: u64,
@@ -31,7 +31,9 @@ impl Default for Limits {
 
 impl Limits {
     pub(crate) fn validate(&self) -> Result<(), ScriptError> {
-        let reason = if self.max_memory_bytes > MAX_MEMORY_BYTES {
+        let reason = if self.max_memory_bytes == 0 {
+            "max_memory_bytes deve ser maior que zero"
+        } else if self.max_memory_bytes > MAX_MEMORY_BYTES {
             "max_memory_bytes excede 64 MiB"
         } else if self.fuel_per_call == 0 {
             "fuel_per_call deve ser maior que zero"
