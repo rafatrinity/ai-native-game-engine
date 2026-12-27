@@ -72,6 +72,7 @@ impl From<PhysicsError> for RuntimeError {
 pub struct Runtime {
     world: World,
     hash_history: Vec<String>,
+    warnings: Vec<String>,
 }
 
 impl Runtime {
@@ -93,11 +94,16 @@ impl Runtime {
         // physics_step usa gravidade nula e um substep por tick sem config.
         let mut world = World::new(Vec3::ZERO, dt, 1, seed)?;
         let mut body_count = 0_usize;
+        let mut warnings = Vec::new();
 
         for entity in &scene.entities {
             for component in &entity.components {
                 let Component::RigidBody {
-                    body_type, mass_kg, ..
+                    body_type,
+                    mass_kg,
+                    physics_material,
+                    shape,
+                    collision_layer,
                 } = component
                 else {
                     continue;
@@ -130,6 +136,26 @@ impl Runtime {
                     }
                 };
 
+                // engine-physics simula pontos: campos declarados sem
+                // efeito nesta fatia viram aviso programatico, nunca
+                // descarte silencioso.
+                warnings.push(format!(
+                    "RUNTIME_SHAPE_POINT_APPROXIMATION: entity '{}' shape {:?} simulated as point",
+                    entity.id.as_str(),
+                    std::mem::discriminant(shape)
+                ));
+                if physics_material.is_some() {
+                    warnings.push(format!(
+                        "RUNTIME_PHYSICS_MATERIAL_IGNORED: entity '{}'",
+                        entity.id.as_str()
+                    ));
+                }
+                if collision_layer.is_some() {
+                    warnings.push(format!(
+                        "RUNTIME_COLLISION_LAYER_IGNORED: entity '{}'",
+                        entity.id.as_str()
+                    ));
+                }
                 let position = entity.transform.position;
                 let body = Body::from_inv_mass(
                     BodyId::new(entity.id.as_str())?,
@@ -149,7 +175,13 @@ impl Runtime {
         Ok(Self {
             world,
             hash_history: Vec::new(),
+            warnings,
         })
+    }
+
+    /// Avisos estruturados de campos do IR sem efeito nesta fatia.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Avança exatamente um tick fixo e devolve o hash SHA-256 pós-tick.

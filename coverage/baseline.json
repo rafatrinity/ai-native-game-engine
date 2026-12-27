@@ -1,11 +1,11 @@
 {
-  "total": 80.65,
+  "total": 81.61,
   "crates": {
     "ir": 74.51,
-    "physics": 82.85,
+    "physics": 84.37,
     "mcp": 82.75,
     "script": 76.25,
-    "scene": 84.85,
-    "runtime": 80.0
+    "scene": 84.99,
+    "runtime": 90.25
   }
 }
