@@ -47,13 +47,24 @@ cache por caminho.
   (inclusive em erro/timeout). Compilações concorrentes no mesmo
   `work_dir` não compartilham arquivos.
 - Teto de tempo `COMPILE_TIMEOUT` (30 s) em `compile()`; o teto de
-  `compile_with_toolchain` é parâmetro. Em Unix o filho roda em grupo de
-  processos próprio e o estouro mata o grupo inteiro (descendentes
-  inclusive), retornando `SHADER_COMPILE_TIMEOUT`. O sinal ao grupo vai
-  pelo utilitário `kill` em caminho absoluto (`/bin/kill` ou
-  `/usr/bin/kill`, nunca pelo PATH — o workspace proíbe `unsafe` e
-  `libc` não é dependência direta) e a morte do grupo é confirmada com
-  `kill -s 0` sob teto curto, colhendo o filho durante a espera. Se o
+  `compile_with_toolchain` é parâmetro. Esse teto é o deadline de
+  execução do filho, não o tempo máximo total de retorno: depois do
+  estouro ainda há esperas de limpeza, cada uma com limite próprio e
+  sequenciais — até 1 s confirmando a morte do grupo, até 2 s colhendo
+  o filho e até 2 s por pipe —, então o retorno pode passar do teto em
+  até ~7 s no pior caso (nunca sem limite). O mesmo vale para o caminho
+  em que o filho sai mas um descendente segura os pipes: folgas
+  limitadas, somando além do fim da execução. Em Unix o filho roda em
+  grupo de processos próprio e o estouro mata o grupo inteiro
+  (descendentes inclusive), retornando `SHADER_COMPILE_TIMEOUT`. O sinal
+  ao grupo vai pelo utilitário `kill` em caminho absoluto (`/bin/kill`
+  ou `/usr/bin/kill`, nunca pelo PATH — o workspace proíbe `unsafe` e
+  `libc` não é dependência direta) e a morte do grupo é sondada com
+  `kill -s 0` sob teto curto, colhendo o filho durante a espera. A sonda
+  tem três estados — grupo vivo, grupo inexistente (ESRCH, "No such
+  process") e inconclusiva (erro de execução, permissão ou saída
+  inesperada) — e só o estado inexistente autoriza declarar a morte
+  confirmada; falha do utilitário nunca é lida como morte. Se o
   utilitário faltar/falhar ou a morte não confirmar, o detalhe do
   diagnóstico declara a árvore **não confirmada** encerrada (com o
   motivo), em vez de fingir a garantia; fora de Unix só o processo

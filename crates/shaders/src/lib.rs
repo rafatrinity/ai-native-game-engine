@@ -200,7 +200,8 @@ fn pick_kill<'a>(candidates: &'a [&'a str], exists: impl Fn(&Path) -> bool) -> O
 
 /// Resultado de tentar encerrar a árvore de processos.
 enum TreeKill {
-    /// Grupo sinalizado e morte confirmada (`kill -s 0` no grupo falha).
+    /// Grupo sinalizado e morte confirmada: a verificação retornou
+    /// grupo inexistente (ESRCH), não apenas "algo falhou".
     Confirmed,
     /// Garantia não cumprida/confirmada; o detalhe vai no diagnóstico.
     Unconfirmed(String),
@@ -217,15 +218,49 @@ impl TreeKill {
     }
 }
 
-/// `true` se ainda existe processo no grupo `pgid` (`kill -s 0 -- -<pgid>`).
+/// Estado do grupo de processos segundo `kill -s 0 -- -<pgid>`.
+/// Três estados, porque "a verificação falhou" não é "o grupo morreu":
+/// só [`GroupProbe::Gone`] autoriza declarar a morte confirmada.
 #[cfg(unix)]
-fn group_alive(kill: &Path, pgid: u32) -> bool {
-    Command::new(kill)
+enum GroupProbe {
+    /// Exit 0: existe processo no grupo.
+    Alive,
+    /// Grupo inexistente (ESRCH): exit != 0 com "No such process" no
+    /// stderr — comportamento real do `kill` do procps, verificado
+    /// localmente (vivo: exit 0; inexistente: exit 1 + essa mensagem).
+    Gone,
+    /// Erro de execução, permissão (EPERM), uso inválido ou saída
+    /// inesperada: nada foi provado sobre o grupo. Mensagem de ESRCH
+    /// localizada também cai aqui — perde a confirmação, nunca a finge.
+    Inconclusive(String),
+}
+
+/// Sonda o grupo `pgid` com o utilitário `kill` em `kill`.
+#[cfg(unix)]
+fn group_probe(kill: &Path, pgid: u32) -> GroupProbe {
+    match Command::new(kill)
         .args(["-s", "0", "--", &format!("-{pgid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+    {
+        Ok(out) if out.status.success() => GroupProbe::Alive,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("No such process") {
+                GroupProbe::Gone
+            } else {
+                GroupProbe::Inconclusive(format!(
+                    "{} -s 0 no grupo {pgid} retornou {}: {}",
+                    kill.display(),
+                    out.status,
+                    stderr.trim()
+                ))
+            }
+        }
+        Err(e) => GroupProbe::Inconclusive(format!(
+            "não executou {} para sondar o grupo {pgid}: {e}",
+            kill.display()
+        )),
+    }
 }
 
 /// Mata o grupo de processos do filho (Unix) e confirma a morte; nas
@@ -238,50 +273,84 @@ fn group_alive(kill: &Path, pgid: u32) -> bool {
 fn kill_process_tree(child: &mut std::process::Child) -> TreeKill {
     #[cfg(unix)]
     {
-        let pgid = child.id();
-        if pgid <= 1 {
-            let _ = child.kill();
-            return TreeKill::Unconfirmed(format!("pgid inválido ({pgid})"));
-        }
-        let Some(kill) = pick_kill(&KILL_CANDIDATES, |c| c.is_file()) else {
-            let _ = child.kill();
-            return TreeKill::Unconfirmed(format!(
-                "utilitário kill ausente em {}",
-                KILL_CANDIDATES.join(" e ")
-            ));
-        };
-        let sent = Command::new(kill)
-            .args(["-s", "KILL", "--", &format!("-{pgid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !sent && group_alive(kill, pgid) {
-            let _ = child.kill();
-            return TreeKill::Unconfirmed(format!(
-                "{} falhou ao sinalizar o grupo {pgid}",
-                kill.display()
-            ));
-        }
-        // Sinal enviado (ou grupo já inexistente): confirma a morte com
-        // teto curto. Colhe o filho durante a espera: o líder zumbi não
-        // colhido manteria o grupo "vivo" até o wait do chamador.
-        let poll = Duration::from_millis(5);
-        let mut elapsed = Duration::ZERO;
-        while group_alive(kill, pgid) {
-            let _ = child.try_wait();
-            if elapsed >= Duration::from_secs(1) {
-                return TreeKill::Unconfirmed(format!("grupo {pgid} ainda vivo 1s após SIGKILL"));
-            }
-            std::thread::sleep(poll);
-            elapsed += poll;
-        }
-        TreeKill::Confirmed
+        let kill = pick_kill(&KILL_CANDIDATES, |c| c.is_file());
+        kill_process_tree_with(child, kill)
     }
     #[cfg(not(unix))]
     {
         let _ = child.kill();
         TreeKill::Unconfirmed("sem grupo de processos nesta plataforma".to_owned())
+    }
+}
+
+/// Núcleo Unix de [`kill_process_tree`] com o utilitário injetável, para
+/// o caminho de falha de execução ser testável. Só confirma a morte
+/// quando a sonda retorna [`GroupProbe::Gone`]; sonda inconclusiva é
+/// garantia não confirmada, com o motivo no diagnóstico.
+#[cfg(unix)]
+fn kill_process_tree_with(child: &mut std::process::Child, kill: Option<&Path>) -> TreeKill {
+    let pgid = child.id();
+    if pgid <= 1 {
+        let _ = child.kill();
+        return TreeKill::Unconfirmed(format!("pgid inválido ({pgid})"));
+    }
+    let Some(kill) = kill else {
+        let _ = child.kill();
+        return TreeKill::Unconfirmed(format!(
+            "utilitário kill ausente em {}",
+            KILL_CANDIDATES.join(" e ")
+        ));
+    };
+    // Envio do SIGKILL ao grupo. Falha aqui não decide nada sozinha:
+    // quem decide é a sonda (grupo pode já ter morrido — ESRCH — ou o
+    // utilitário pode nem executar, o que a sonda também acusa).
+    let sent = match Command::new(kill)
+        .args(["-s", "KILL", "--", &format!("-{pgid}")])
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "{} -s KILL no grupo {pgid} retornou {}: {}",
+            kill.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!(
+            "não executou {} para sinalizar o grupo {pgid}: {e}",
+            kill.display()
+        )),
+    };
+    // Confirma a morte com teto curto. Colhe o filho durante a espera:
+    // o líder zumbi não colhido manteria o grupo "vivo" até o wait do
+    // chamador.
+    let poll = Duration::from_millis(5);
+    let mut elapsed = Duration::ZERO;
+    loop {
+        match group_probe(kill, pgid) {
+            GroupProbe::Gone => return TreeKill::Confirmed,
+            GroupProbe::Inconclusive(reason) => {
+                let _ = child.kill();
+                return TreeKill::Unconfirmed(format!(
+                    "verificação de morte inconclusiva: {reason}"
+                ));
+            }
+            GroupProbe::Alive => {
+                if let Err(reason) = &sent {
+                    let _ = child.kill();
+                    return TreeKill::Unconfirmed(format!(
+                        "sinal não entregue e grupo {pgid} segue vivo: {reason}"
+                    ));
+                }
+                let _ = child.try_wait();
+                if elapsed >= Duration::from_secs(1) {
+                    return TreeKill::Unconfirmed(format!(
+                        "grupo {pgid} ainda vivo 1s após SIGKILL"
+                    ));
+                }
+                std::thread::sleep(poll);
+                elapsed += poll;
+            }
+        }
     }
 }
 
@@ -1195,6 +1264,61 @@ mod tests {
         let picked = pick_kill(&KILL_CANDIDATES, |_| true);
         assert_eq!(picked, Some(std::path::Path::new("/bin/kill")));
         assert!(KILL_CANDIDATES.iter().all(|c| c.starts_with('/')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_exec_failure_never_confirms_tree_death() {
+        use super::{group_probe, kill_process_tree_with, GroupProbe, TreeKill};
+        use std::os::unix::process::CommandExt;
+
+        // Filho em grupo próprio, vivo durante todo o teste.
+        let spawned = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn();
+        assert!(spawned.is_ok(), "sleep deve existir no ambiente de teste");
+        if let Ok(mut child) = spawned {
+            let pgid = child.id();
+
+            // Utilitário que existe mas não executa (sem permissão +x):
+            // envio e verificação falham por erro de execução.
+            let dir =
+                std::env::temp_dir().join(format!("engine-shaders-kill-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let fake_kill = dir.join("kill");
+            assert!(std::fs::write(&fake_kill, b"nao executavel").is_ok());
+
+            // Verificação inconclusiva — nunca "grupo inexistente".
+            assert!(
+                matches!(group_probe(&fake_kill, pgid), GroupProbe::Inconclusive(_)),
+                "falha de execução deve ser inconclusiva"
+            );
+            // E a árvore não pode ser declarada morta/confirmada.
+            match kill_process_tree_with(&mut child, Some(&fake_kill)) {
+                TreeKill::Unconfirmed(reason) => {
+                    assert!(reason.contains("inconclusiv"), "motivo: {reason}");
+                }
+                TreeKill::Confirmed => {
+                    assert!(child.id() == 0, "confirmou morte sem executar o kill");
+                }
+            }
+
+            // Com o utilitário real: vivo antes, inexistente depois de
+            // morto e colhido — os outros dois estados da verificação.
+            let real_kill = pick_kill(&KILL_CANDIDATES, |c| c.is_file());
+            assert!(real_kill.is_some(), "kill real deve existir");
+            if let Some(real_kill) = real_kill {
+                assert!(matches!(group_probe(real_kill, pgid), GroupProbe::Alive));
+                let _ = child.kill();
+                let _ = child.wait();
+                assert!(matches!(group_probe(real_kill, pgid), GroupProbe::Gone));
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
