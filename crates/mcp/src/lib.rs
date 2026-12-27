@@ -50,10 +50,9 @@ const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 /// Deadline interno quando a request não traz `timeout_ms`.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Relógio monotônico do transporte. O gate de determinismo proíbe
-/// `Clock` no núcleo; aqui ele só mede deadline/TTL/duração de log e
+/// Relógio monotônico do transporte (exceção documentada em
+/// `crates/mcp/clippy.toml`): só mede deadline/TTL/duração de log e
 /// nunca entra em simulação, hash ou estado persistido.
-#[allow(clippy::disallowed_types)]
 type Clock = std::time::Instant;
 
 /// Deadline cooperativo de uma chamada: os pontos de checagem chamam
