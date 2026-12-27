@@ -22,9 +22,12 @@ não é coberta aqui.
 
 ## Identidade do executável
 
-Conferida uma vez por caminho resolvido por processo (cache em
-`verify_toolchain`; trocar `SLANGC` para outro caminho verifica de novo,
-trocar o conteúdo no mesmo caminho não reverifica):
+Conferida com cache por caminho resolvido por processo
+(`verify_toolchain`), chaveado também pelo conteúdo atual e pelo hash
+esperado: em cache hit o SHA-256 do arquivo é recalculado e confrontado
+com o hash verificado e com `SLANGC_SHA256` quando definido — conteúdo
+trocado no mesmo caminho força reverificação completa e hash esperado
+divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
 
 1. Lê o binário e calcula o SHA-256. Se `SLANGC_SHA256` estiver
    definido no ambiente, divergência retorna
@@ -44,9 +47,22 @@ cache por caminho.
   (inclusive em erro/timeout). Compilações concorrentes no mesmo
   `work_dir` não compartilham arquivos.
 - Teto de tempo `COMPILE_TIMEOUT` (30 s) em `compile()`; o teto de
-  `compile_with_toolchain` é parâmetro. Estouro mata o processo filho e
-  retorna `SHADER_COMPILE_TIMEOUT`. stdout/stderr são drenados por
-  threads leitoras, sem deadlock de pipe.
+  `compile_with_toolchain` é parâmetro. Em Unix o filho roda em grupo de
+  processos próprio e o estouro mata o grupo inteiro (descendentes
+  inclusive), retornando `SHADER_COMPILE_TIMEOUT`. O sinal ao grupo vai
+  pelo utilitário `kill` em caminho absoluto (`/bin/kill` ou
+  `/usr/bin/kill`, nunca pelo PATH — o workspace proíbe `unsafe` e
+  `libc` não é dependência direta) e a morte do grupo é confirmada com
+  `kill -s 0` sob teto curto, colhendo o filho durante a espera. Se o
+  utilitário faltar/falhar ou a morte não confirmar, o detalhe do
+  diagnóstico declara a árvore **não confirmada** encerrada (com o
+  motivo), em vez de fingir a garantia; fora de Unix só o processo
+  direto é encerrado e o detalhe diz isso. Toda espera — filho e
+  pipes — tem deadline.
+- stdout/stderr são drenados por threads leitoras via canal, sem
+  deadlock de pipe, com orçamento de 1 MiB acumulados por stream:
+  excedente continua sendo drenado e descartado, com marcador de
+  truncamento anexado. O teto limita duração e volume em memória.
 - Saída: SPIR-V, `spirv_hash` (`sha256:<hex>`) e bindings refletidos
   ordenados por slot. Falha do compilador é `SHADER_COMPILE_FAILED` com
   o stderr dele.
@@ -55,12 +71,19 @@ cache por caminho.
 
 Só a forma `#include "..."` com caminho relativo dentro do diretório de
 compilação é aceita, e o compilador recebe `-I <diretório de
-compilação>`. Retornam `SHADER_INCLUDE_FORBIDDEN`:
+compilação>`. A validação é transitiva: arquivos incluídos dentro da
+raiz são percorridos recursivamente e as mesmas regras valem em cada
+camada, com visitados contra ciclo e tetos de profundidade (32),
+arquivos distintos (256) e bytes — 2 MiB por arquivo e 8 MiB no
+agregado da travessia, lidos com `Read::take(orçamento + 1)` para
+arquivo gigante ser recusado sem ser lido inteiro. Retornam
+`SHADER_INCLUDE_FORBIDDEN`:
 
 - forma `<...>` ou macro (`#include MACRO`);
 - caminho absoluto, com `..`, com `\` ou com NUL;
 - sintaxe malformada ou texto após o fechamento das aspas;
-- alvo (ou ancestral existente) que é symlink para fora da raiz.
+- alvo (ou ancestral existente) que é symlink para fora da raiz;
+- travessia acima dos tetos de profundidade/arquivos/bytes acima.
 
 `#include_next`, `#define` e demais diretivas não são include e não são
 validados por esta regra. Include relativo inexistente dentro da raiz
@@ -88,7 +111,7 @@ explícita de contrato.
 | `SHADER_TOOLCHAIN_VERSION` | `-version` não contém a versão pinada |
 | `SHADER_TOOLCHAIN_CHECKSUM` | SHA-256 do tarball ou do binário divergente |
 | `SHADER_INCLUDE_FORBIDDEN` | `#include` fora da raiz ou malformado |
-| `SHADER_COMPILE_TIMEOUT` | compilação (ou `-version`) acima do teto |
+| `SHADER_COMPILE_TIMEOUT` | compilação (ou `-version`) acima do teto; detalhe diz se a árvore foi encerrada e confirmada ou não, e por quê |
 | `SHADER_COMPILE_FAILED` | compilador recusou a fonte (stderr na mensagem) |
 | `SHADER_MULTIPLE_DESCRIPTOR_SETS` | binding fora do descriptor set 0 |
 | `SHADER_REFLECTION_INVALID` | JSON de reflexão inesperado |

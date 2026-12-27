@@ -22,12 +22,20 @@
 //! - `compile()` tem teto de [`COMPILE_TIMEOUT`]; em Unix o filho roda em
 //!   grupo de processos próprio e o estouro mata o grupo inteiro
 //!   (descendentes inclusive), com espera limitada também pelos pipes,
-//!   retornando `SHADER_COMPILE_TIMEOUT`.
+//!   retornando `SHADER_COMPILE_TIMEOUT`. O sinal ao grupo vai pelo
+//!   utilitário `kill` em caminho absoluto (`/bin/kill`, `/usr/bin/kill` —
+//!   nunca pelo PATH) e a morte do grupo é confirmada; se o utilitário
+//!   faltar/falhar ou a morte não confirmar, o detalhe do diagnóstico diz
+//!   isso explicitamente em vez de declarar a árvore encerrada.
+//!   stdout/stderr são drenados com orçamento de bytes por stream
+//!   (excedente é descartado com marcador de truncamento), então o teto
+//!   limita duração e volume.
 //! - `#include` restrito à raiz do diretório de compilação, transitivamente:
 //!   arquivos incluídos dentro da raiz são percorridos recursivamente
-//!   (visitados contra ciclo; tetos de profundidade e de arquivos) e as
-//!   mesmas regras valem em cada camada. Forma `<...>`, caminho absoluto,
-//!   `..`, NUL, sintaxe malformada ou symlink para fora da raiz retornam
+//!   (visitados contra ciclo; tetos de profundidade, de arquivos e de
+//!   bytes por arquivo e no agregado da travessia) e as mesmas regras
+//!   valem em cada camada. Forma `<...>`, caminho absoluto, `..`, NUL,
+//!   sintaxe malformada ou symlink para fora da raiz retornam
 //!   `SHADER_INCLUDE_FORBIDDEN`.
 //! - Reflexão: um único descriptor set. `binding.space` ausente ou `0` é
 //!   aceito; `space != 0` retorna `SHADER_MULTIPLE_DESCRIPTOR_SETS`
@@ -170,32 +178,145 @@ struct ProcOutput {
 
 enum RunError {
     Spawn(std::io::Error),
-    Timeout,
+    /// Teto estourado; o detalhe diz se a árvore de processos foi
+    /// encerrada e confirmada ou se essa garantia falhou (e por quê) —
+    /// nunca declara encerrado o que não foi confirmado.
+    Timeout(String),
 }
 
-/// Mata o grupo de processos do filho (Unix) ou só o filho (demais
-/// plataformas / fallback). O workspace proíbe `unsafe` e `libc` não é
-/// dependência direta, então o sinal ao grupo vai pelo utilitário `kill`
-/// do sistema (`kill -s KILL -- -<pgid>`; o `--` é indispensável — sem
-/// ele o `kill` externo interpreta `-<pgid>` como sinal e atinge o
-/// próprio grupo). Se ele faltar/falhar, `child.kill()` ao menos encerra
-/// o processo direto.
-fn kill_process_tree(child: &mut std::process::Child) {
+/// Caminhos absolutos aceitos para o utilitário `kill` (nunca PATH:
+/// quem controla o PATH não pode trocar o sinalizador da árvore).
+const KILL_CANDIDATES: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
+
+/// Primeiro candidato existente, na ordem de preferência. Função pura
+/// (existência injetada) para o caminho de falha ser testável sem
+/// depender do sistema de arquivos real.
+fn pick_kill<'a>(candidates: &'a [&'a str], exists: impl Fn(&Path) -> bool) -> Option<&'a Path> {
+    candidates
+        .iter()
+        .map(Path::new)
+        .find(|candidate| exists(candidate))
+}
+
+/// Resultado de tentar encerrar a árvore de processos.
+enum TreeKill {
+    /// Grupo sinalizado e morte confirmada (`kill -s 0` no grupo falha).
+    Confirmed,
+    /// Garantia não cumprida/confirmada; o detalhe vai no diagnóstico.
+    Unconfirmed(String),
+}
+
+impl TreeKill {
+    fn detail(&self) -> String {
+        match self {
+            Self::Confirmed => "árvore de processos encerrada e confirmada".to_owned(),
+            Self::Unconfirmed(reason) => format!(
+                "árvore de processos NÃO confirmada encerrada: {reason}; descendentes podem sobreviver"
+            ),
+        }
+    }
+}
+
+/// `true` se ainda existe processo no grupo `pgid` (`kill -s 0 -- -<pgid>`).
+#[cfg(unix)]
+fn group_alive(kill: &Path, pgid: u32) -> bool {
+    Command::new(kill)
+        .args(["-s", "0", "--", &format!("-{pgid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Mata o grupo de processos do filho (Unix) e confirma a morte; nas
+/// demais plataformas, ou se o utilitário faltar/falhar, encerra só o
+/// processo direto e reporta a garantia como não confirmada. O workspace
+/// proíbe `unsafe` e `libc` não é dependência direta, então o sinal ao
+/// grupo vai pelo utilitário `kill` em caminho absoluto
+/// (`kill -s KILL -- -<pgid>`; o `--` é indispensável — sem ele o `kill`
+/// externo interpreta `-<pgid>` como sinal e atinge o próprio grupo).
+fn kill_process_tree(child: &mut std::process::Child) -> TreeKill {
     #[cfg(unix)]
     {
         let pgid = child.id();
-        let sent = pgid > 1
-            && Command::new("kill")
-                .args(["-s", "KILL", "--", &format!("-{pgid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-        if sent {
-            return;
+        if pgid <= 1 {
+            let _ = child.kill();
+            return TreeKill::Unconfirmed(format!("pgid inválido ({pgid})"));
+        }
+        let Some(kill) = pick_kill(&KILL_CANDIDATES, |c| c.is_file()) else {
+            let _ = child.kill();
+            return TreeKill::Unconfirmed(format!(
+                "utilitário kill ausente em {}",
+                KILL_CANDIDATES.join(" e ")
+            ));
+        };
+        let sent = Command::new(kill)
+            .args(["-s", "KILL", "--", &format!("-{pgid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !sent && group_alive(kill, pgid) {
+            let _ = child.kill();
+            return TreeKill::Unconfirmed(format!(
+                "{} falhou ao sinalizar o grupo {pgid}",
+                kill.display()
+            ));
+        }
+        // Sinal enviado (ou grupo já inexistente): confirma a morte com
+        // teto curto. Colhe o filho durante a espera: o líder zumbi não
+        // colhido manteria o grupo "vivo" até o wait do chamador.
+        let poll = Duration::from_millis(5);
+        let mut elapsed = Duration::ZERO;
+        while group_alive(kill, pgid) {
+            let _ = child.try_wait();
+            if elapsed >= Duration::from_secs(1) {
+                return TreeKill::Unconfirmed(format!("grupo {pgid} ainda vivo 1s após SIGKILL"));
+            }
+            std::thread::sleep(poll);
+            elapsed += poll;
+        }
+        TreeKill::Confirmed
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        TreeKill::Unconfirmed("sem grupo de processos nesta plataforma".to_owned())
+    }
+}
+
+/// Orçamento de bytes acumulados por stream (stdout/stderr) do filho:
+/// o teto de tempo limita duração, este limita volume em memória.
+const MAX_STREAM_BYTES: usize = 1024 * 1024;
+
+/// Lê `reader` até o fim drenando sempre (sem deadlock de pipe), mas só
+/// acumula até `cap` bytes; excedente é descartado e um marcador de
+/// truncamento é anexado ao final.
+fn read_capped(reader: &mut impl Read, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if n > room {
+                    buf.extend_from_slice(&chunk[..room]);
+                    truncated = true;
+                } else {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(_) => break,
         }
     }
-    let _ = child.kill();
+    if truncated {
+        buf.extend_from_slice(
+            format!("\n[saída truncada: orçamento de {cap} bytes por stream excedido]").as_bytes(),
+        );
+    }
+    buf
 }
 
 /// Espera o filho sair com teto (poll de `try_wait` com `Duration`
@@ -247,17 +368,15 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = out_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
+        let buf = out_pipe
+            .as_mut()
+            .map_or_else(Vec::new, |pipe| read_capped(pipe, MAX_STREAM_BYTES));
         let _ = out_tx.send(buf);
     });
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = err_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
+        let buf = err_pipe
+            .as_mut()
+            .map_or_else(Vec::new, |pipe| read_capped(pipe, MAX_STREAM_BYTES));
         let _ = err_tx.send(buf);
     });
     // Folga para colher pipes após matar a árvore / após o filho sair com
@@ -270,21 +389,24 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if elapsed >= timeout {
-                    kill_process_tree(&mut child);
+                    let tree = kill_process_tree(&mut child);
                     wait_bounded(&mut child, grace);
                     let _ = recv_bounded(&out_rx, grace);
                     let _ = recv_bounded(&err_rx, grace);
-                    return Err(RunError::Timeout);
+                    return Err(RunError::Timeout(tree.detail()));
                 }
                 std::thread::sleep(poll);
                 elapsed += poll;
             }
             Err(e) => {
-                kill_process_tree(&mut child);
+                let tree = kill_process_tree(&mut child);
                 wait_bounded(&mut child, grace);
                 let _ = recv_bounded(&out_rx, grace);
                 let _ = recv_bounded(&err_rx, grace);
-                return Err(RunError::Spawn(e));
+                return Err(RunError::Spawn(std::io::Error::new(
+                    e.kind(),
+                    format!("{e}; {}", tree.detail()),
+                )));
             }
         }
     };
@@ -296,12 +418,12 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
     let (stdout, stderr) = match (stdout, stderr) {
         (Some(out), Some(err)) => (out, err),
         (out, err) => {
-            kill_process_tree(&mut child);
+            let tree = kill_process_tree(&mut child);
             let out = out.or_else(|| recv_bounded(&out_rx, grace));
             let err = err.or_else(|| recv_bounded(&err_rx, grace));
             match (out, err) {
                 (Some(out), Some(err)) => (out, err),
-                _ => return Err(RunError::Timeout),
+                _ => return Err(RunError::Timeout(tree.detail())),
             }
         }
     };
@@ -357,9 +479,9 @@ pub fn verify_toolchain_at(
     let output = run_with_timeout(Command::new(&resolved).arg("-version"), timeout).map_err(
         |e| match e {
             RunError::Spawn(e) => missing_diag(&e),
-            RunError::Timeout => diag(
+            RunError::Timeout(detail) => diag(
                 "SHADER_COMPILE_TIMEOUT",
-                format!("slangc -version excedeu {timeout:?}"),
+                format!("slangc -version excedeu {timeout:?}; {detail}"),
             ),
         },
     )?;
@@ -505,6 +627,41 @@ fn include_forbidden(detail: &str) -> ShaderDiagnostic {
 const MAX_INCLUDE_DEPTH: usize = 32;
 /// Teto de arquivos distintos percorridos numa validação de includes.
 const MAX_INCLUDE_FILES: usize = 256;
+/// Teto de bytes de um único arquivo incluído lido na travessia. Fonte
+/// Slang legítima é texto de KBs; 2 MiB é folga ampla sem virar vetor de
+/// memória.
+const MAX_INCLUDE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Orçamento agregado de bytes lidos numa travessia transitiva inteira
+/// (arquivos distintos; repetido via `visited` não relê nem recobra).
+const MAX_INCLUDE_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Lê um arquivo incluído com orçamento: lê no máximo
+/// `min(teto por arquivo, orçamento restante) + 1` bytes via
+/// `Read::take`, então arquivo gigante é recusado sem ser lido inteiro.
+/// Devolve o texto e os bytes cobrados do orçamento agregado.
+fn read_include_bounded(
+    real: &Path,
+    line: &str,
+    budget_remaining: u64,
+) -> Result<(String, u64), ShaderDiagnostic> {
+    let limit = MAX_INCLUDE_FILE_BYTES.min(budget_remaining);
+    let file = std::fs::File::open(real)
+        .map_err(|e| include_forbidden(&format!("#include ilegível {}: {e}", real.display())))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| include_forbidden(&format!("#include ilegível {}: {e}", real.display())))?;
+    if bytes.len() as u64 > limit {
+        return Err(include_forbidden(&format!(
+            "#include excede orçamento de bytes (por arquivo {MAX_INCLUDE_FILE_BYTES}, agregado {MAX_INCLUDE_TOTAL_BYTES}): {}",
+            line.trim()
+        )));
+    }
+    let charged = bytes.len() as u64;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| include_forbidden(&format!("#include ilegível {}: {e}", real.display())))?;
+    Ok((text, charged))
+}
 
 /// Extrai o alvo de uma linha `#include`, se ela for a diretiva exata
 /// (`include_next`, `define` etc. não são include). `Err` para forma
@@ -585,14 +742,17 @@ fn check_symlink_contained(
 /// raiz, como o compilador faz com o diretório do arquivo e o `-I`) e
 /// percorre recursivamente os arquivos incluídos que existirem dentro da
 /// raiz, aplicando as mesmas regras em cada camada. `visited` (caminhos
-/// canônicos) impede ciclo de travar a validação; profundidade e número
-/// de arquivos têm teto ([`MAX_INCLUDE_DEPTH`]/[`MAX_INCLUDE_FILES`]).
+/// canônicos) impede ciclo de travar a validação; profundidade, número
+/// de arquivos e bytes (por arquivo e no agregado) têm teto
+/// ([`MAX_INCLUDE_DEPTH`]/[`MAX_INCLUDE_FILES`]/
+/// [`MAX_INCLUDE_FILE_BYTES`]/[`MAX_INCLUDE_TOTAL_BYTES`]).
 fn validate_includes_in(
     source: &str,
     dir: &Path,
     canonical_root: &Path,
     depth: usize,
     visited: &mut BTreeSet<PathBuf>,
+    budget_remaining: &mut u64,
 ) -> Result<(), ShaderDiagnostic> {
     for line in source.lines() {
         let Some(target) = parse_include(line) else {
@@ -618,11 +778,17 @@ fn validate_includes_in(
                     line.trim()
                 )));
             }
-            let nested = std::fs::read_to_string(&real).map_err(|e| {
-                include_forbidden(&format!("#include ilegível {}: {e}", real.display()))
-            })?;
+            let (nested, charged) = read_include_bounded(&real, line, *budget_remaining)?;
+            *budget_remaining -= charged;
             let nested_dir = real.parent().unwrap_or(canonical_root).to_path_buf();
-            validate_includes_in(&nested, &nested_dir, canonical_root, depth + 1, visited)?;
+            validate_includes_in(
+                &nested,
+                &nested_dir,
+                canonical_root,
+                depth + 1,
+                visited,
+                budget_remaining,
+            )?;
         }
     }
     Ok(())
@@ -633,7 +799,15 @@ fn validate_includes_in(
 fn validate_includes(source: &str, root: &Path) -> Result<(), ShaderDiagnostic> {
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut visited = BTreeSet::new();
-    validate_includes_in(source, &canonical_root, &canonical_root, 0, &mut visited)
+    let mut budget_remaining = MAX_INCLUDE_TOTAL_BYTES;
+    validate_includes_in(
+        source,
+        &canonical_root,
+        &canonical_root,
+        0,
+        &mut visited,
+        &mut budget_remaining,
+    )
 }
 
 fn compile_verified(
@@ -665,9 +839,9 @@ fn compile_verified(
     )
     .map_err(|e| match e {
         RunError::Spawn(e) => missing_diag(&e),
-        RunError::Timeout => diag(
+        RunError::Timeout(detail) => diag(
             "SHADER_COMPILE_TIMEOUT",
-            format!("compilação excedeu {timeout:?}"),
+            format!("compilação excedeu {timeout:?}; {detail}"),
         ),
     })?;
     if !output.success {
@@ -808,8 +982,9 @@ pub fn validate_bindings(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_reflection, validate_bindings, validate_includes, verify_cached,
-        verify_tarball_sha256, Binding, SLANG_TARBALL_SHA256, SLANG_VERSION,
+        parse_reflection, pick_kill, read_capped, validate_bindings, validate_includes,
+        verify_cached, verify_tarball_sha256, Binding, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES,
+        MAX_INCLUDE_TOTAL_BYTES, SLANG_TARBALL_SHA256, SLANG_VERSION,
     };
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -953,6 +1128,85 @@ mod tests {
         .is_ok());
         assert!(validate_includes("#include \"a.slang\"\n", &root).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn includes_byte_budget_per_file_and_aggregate() {
+        let root =
+            std::env::temp_dir().join(format!("engine-shaders-inc-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        // Arquivo gigante (esparso, 64 MiB) acima do teto por arquivo:
+        // recusado lendo só teto+1 bytes, sem materializar o arquivo.
+        let giant = root.join("giant.slang");
+        let file = std::fs::File::create(&giant);
+        assert!(file.is_ok());
+        if let Ok(file) = file {
+            assert!(file.set_len(64 * 1024 * 1024).is_ok());
+        }
+        let err = validate_includes("#include \"giant.slang\"\n", &root);
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                && e.message.contains("orçamento de bytes")),
+            "gigante deveria estourar o orçamento: {err:?}"
+        );
+        // Agregado: arquivos individualmente válidos cuja soma estoura o
+        // orçamento total são recusados na travessia.
+        let chunk = format!("// {}\n", "x".repeat(1024 * 1024));
+        let per_file = (MAX_INCLUDE_FILE_BYTES - 1024) as usize;
+        let mut source = String::new();
+        let files_needed = (MAX_INCLUDE_TOTAL_BYTES as usize / per_file) + 1;
+        for i in 0..files_needed {
+            let name = format!("part{i}.slang");
+            let mut content = String::new();
+            while content.len() < per_file {
+                content.push_str(&chunk);
+            }
+            content.truncate(per_file);
+            assert!(std::fs::write(root.join(&name), content).is_ok());
+            source.push_str(&format!("#include \"{name}\"\n"));
+        }
+        let err = validate_includes(&source, &root);
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"
+                && e.message.contains("orçamento de bytes")),
+            "soma deveria estourar o orçamento agregado: {err:?}"
+        );
+        // Cadeia válida dentro do orçamento passa (dois arquivos de 1 MiB).
+        assert!(std::fs::write(root.join("ok1.slang"), &chunk).is_ok());
+        assert!(std::fs::write(
+            root.join("ok0.slang"),
+            format!("#include \"ok1.slang\"\n{chunk}")
+        )
+        .is_ok());
+        assert!(validate_includes("#include \"ok0.slang\"\n", &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kill_pick_prefers_absolute_candidates_and_reports_absence() {
+        // Nenhum candidato existe: None (o chamador reporta a garantia
+        // como não confirmada em vez de declarar a árvore morta).
+        assert!(pick_kill(&KILL_CANDIDATES, |_| false).is_none());
+        // Só o segundo existe: ele é escolhido.
+        let picked = pick_kill(&KILL_CANDIDATES, |c| c.ends_with("usr/bin/kill"));
+        assert_eq!(picked, Some(std::path::Path::new("/usr/bin/kill")));
+        // Ambos existem: o primeiro vence; PATH nunca é consultado.
+        let picked = pick_kill(&KILL_CANDIDATES, |_| true);
+        assert_eq!(picked, Some(std::path::Path::new("/bin/kill")));
+        assert!(KILL_CANDIDATES.iter().all(|c| c.starts_with('/')));
+    }
+
+    #[test]
+    fn read_capped_drains_and_truncates_with_marker() {
+        let data = vec![b'x'; 100_000];
+        let out = read_capped(&mut &data[..], 1024);
+        assert!(out.len() < 2048, "acumulou além do teto: {}", out.len());
+        assert!(String::from_utf8_lossy(&out).contains("saída truncada"));
+        // Dentro do orçamento: íntegro, sem marcador.
+        let small = b"versao ok";
+        let out = read_capped(&mut &small[..], 1024);
+        assert_eq!(out, small);
     }
 
     #[cfg(unix)]

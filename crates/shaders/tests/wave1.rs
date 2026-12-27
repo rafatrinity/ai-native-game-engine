@@ -305,3 +305,27 @@ fn compile_timeout_kills_descendant_holding_stdout() {
     assert!(!alive, "descendente {pid} sobreviveu ao timeout");
     assert!(residue(&work).is_empty(), "resíduo: {:?}", residue(&work));
 }
+
+#[test]
+fn compile_timeout_detail_confirms_tree_kill() {
+    let dir = unique_dir("tree-detail");
+    let fake = install_fake(&dir, SLANG_VERSION, None, 5);
+    let work = unique_dir("tree-detail-work");
+    let err = compile_with_toolchain(
+        SOURCE,
+        "main",
+        "fragment",
+        &work,
+        &fake,
+        Duration::from_millis(300),
+    );
+    // O diagnóstico declara o estado real da árvore: encerrada e
+    // confirmada aqui; se o utilitário kill faltasse/falhasse, o detalhe
+    // diria NÃO confirmada em vez de fingir a garantia.
+    assert!(
+        matches!(&err, Err(e) if e.code == "SHADER_COMPILE_TIMEOUT"
+            && e.message.contains("árvore de processos encerrada e confirmada")),
+        "detalhe do timeout deveria confirmar a árvore: {err:?}"
+    );
+    assert!(residue(&work).is_empty(), "resíduo: {:?}", residue(&work));
+}
