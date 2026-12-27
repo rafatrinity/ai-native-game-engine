@@ -196,7 +196,7 @@ fn validate_file(file: &ArtifactInputFile, field: &str) -> Result<(), ArtifactCo
     validate_non_empty(&file.path, &format!("{field}.path"))?;
     if file.path.starts_with('/')
         || file.path.contains('\\')
-        || file.path.split('/').any(|part| part == ".." || part.is_empty())
+        || file.path.split('/').any(|part| part == ".." || part == "." || part.is_empty())
     {
         return Err(contract_error(
             "ARTIFACT_INVALID_PATH",
@@ -319,7 +319,10 @@ mod tests {
         right.dependencies.reverse();
         assert_eq!(left.hash()?, right.hash()?);
         right.dependencies.push(right.dependencies[0].clone());
-        let error = right.hash().expect_err("duplicate dependency must fail");
+        let error = match right.hash() {
+            Ok(_) => return Err(contract_error("TEST_EXPECTED_ERROR", "dependencies", "duplicate dependency was accepted")),
+            Err(error) => error,
+        };
         assert_eq!(error.code, "ARTIFACT_DUPLICATE_DEPENDENCY");
         Ok(())
     }
@@ -334,12 +337,18 @@ mod tests {
 
         let mut incomplete = identity();
         incomplete.toolchain.checksum.clear();
-        let error = ArtifactProvenance::new(incomplete).expect_err("missing checksum must fail");
+        let error = match ArtifactProvenance::new(incomplete) {
+            Ok(_) => return Err(contract_error("TEST_EXPECTED_ERROR", "toolchain.checksum", "missing checksum was accepted")),
+            Err(error) => error,
+        };
         assert_eq!(error.code, "ARTIFACT_INCOMPLETE_PROVENANCE");
 
         let mut tampered = manifest;
         tampered.artifact_hash = DIGEST_B.into();
-        let error = tampered.validate().expect_err("tampered hash must fail");
+        let error = match tampered.validate() {
+            Ok(()) => return Err(contract_error("TEST_EXPECTED_ERROR", "artifact_hash", "tampered hash was accepted")),
+            Err(error) => error,
+        };
         assert_eq!(error.code, "ARTIFACT_PROVENANCE_HASH_MISMATCH");
         Ok(())
     }
@@ -348,9 +357,9 @@ mod tests {
     fn malformed_digest_and_unsafe_paths_are_rejected() {
         let mut invalid = identity();
         invalid.source.sha256 = "sha256:ABC".into();
-        assert_eq!(invalid.validate().expect_err("digest").code, "ARTIFACT_INVALID_DIGEST");
+        assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_DIGEST"));
         let mut invalid = identity();
         invalid.source.path = "../outside.glsl".into();
-        assert_eq!(invalid.validate().expect_err("path").code, "ARTIFACT_INVALID_PATH");
+        assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_PATH"));
     }
 }
