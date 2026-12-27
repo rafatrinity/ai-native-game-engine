@@ -13,6 +13,7 @@ const IDENTITY_DOMAIN: &str = "engine-artifact-identity-v1";
 
 /// A source file or include participating in an artifact identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactInputFile {
     /// Stable, project-relative path using forward slashes.
     pub path: String,
@@ -22,6 +23,7 @@ pub struct ArtifactInputFile {
 
 /// A named dependency whose own artifact identity is part of this artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactDependency {
     /// Stable dependency identifier.
     pub name: String,
@@ -31,6 +33,7 @@ pub struct ArtifactDependency {
 
 /// Complete set of inputs that determine a generated artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactIdentity {
     /// Source file and its content digest.
     pub source: ArtifactInputFile,
@@ -50,6 +53,7 @@ pub struct ArtifactIdentity {
 
 /// Immutable toolchain identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactToolchain {
     /// Toolchain name (for example, shaderc).
     pub name: String,
@@ -61,6 +65,7 @@ pub struct ArtifactToolchain {
 
 /// Serializable provenance record emitted with a generated artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactProvenance {
     /// Encoding version for forward compatibility.
     pub identity_version: u32,
@@ -72,6 +77,7 @@ pub struct ArtifactProvenance {
 
 /// Structured contract validation error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactContractError {
     /// Stable machine-readable error code.
     pub code: String,
@@ -224,7 +230,8 @@ impl ArtifactProvenance {
 
 fn validate_file(file: &ArtifactInputFile, field: &str) -> Result<(), ArtifactContractError> {
     validate_non_empty(&file.path, &format!("{field}.path"))?;
-    if file.path.starts_with('/')
+    if file.path.trim() != file.path
+        || file.path.starts_with('/')
         || file.path.contains('\\')
         || file.path.contains(':')
         || file
@@ -497,5 +504,80 @@ mod tests {
         let mut invalid = identity();
         invalid.source.path = "C:/absolute.glsl".into();
         assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_PATH"));
+    }
+    #[test]
+    fn every_validation_branch_rejects_with_structured_code() {
+        let cases: Vec<(ArtifactIdentity, &str)> = {
+            let mut v: Vec<(ArtifactIdentity, &str)> = Vec::new();
+            let mut i = identity();
+            i.toolchain.name.clear();
+            v.push((i, "ARTIFACT_INCOMPLETE_PROVENANCE"));
+            let mut i = identity();
+            i.toolchain.version = "  ".into();
+            v.push((i, "ARTIFACT_INCOMPLETE_PROVENANCE"));
+            let mut i = identity();
+            i.target.clear();
+            v.push((i, "ARTIFACT_INCOMPLETE_PROVENANCE"));
+            let mut i = identity();
+            i.defines.insert(String::new(), "1".into());
+            v.push((i, "ARTIFACT_INCOMPLETE_PROVENANCE"));
+            let mut i = identity();
+            i.options.insert(String::new(), "1".into());
+            v.push((i, "ARTIFACT_INCOMPLETE_PROVENANCE"));
+            let mut i = identity();
+            i.dependencies[0].name.clear();
+            v.push((i, "ARTIFACT_INCOMPLETE_PROVENANCE"));
+            let mut i = identity();
+            i.dependencies[0].artifact_hash = "md5:abc".into();
+            v.push((i, "ARTIFACT_INVALID_DIGEST"));
+            let mut i = identity();
+            i.includes.push(i.includes[0].clone());
+            v.push((i, "ARTIFACT_DUPLICATE_INCLUDE"));
+            let mut i = identity();
+            i.includes[0].path = " include/x.glsl".into();
+            v.push((i, "ARTIFACT_INVALID_PATH"));
+            let mut i = identity();
+            i.source.path = "src//main.glsl".into();
+            v.push((i, "ARTIFACT_INVALID_PATH"));
+            let mut i = identity();
+            i.source.path = "src\\main.glsl".into();
+            v.push((i, "ARTIFACT_INVALID_PATH"));
+            let mut i = identity();
+            i.source.sha256 = "sha256:".into();
+            v.push((i, "ARTIFACT_INVALID_DIGEST"));
+            v
+        };
+        for (invalid, code) in cases {
+            assert!(
+                matches!(invalid.validate(), Err(e) if e.code == code),
+                "esperado {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_fields_version_and_garbage() -> Result<(), ArtifactContractError> {
+        let manifest = ArtifactProvenance::new(identity())?;
+        let mut json = serde_json::to_value(&manifest)
+            .map_err(|e| contract_error("TEST_SERIALIZATION", "manifest", &e.to_string()))?;
+        if let Some(object) = json.as_object_mut() {
+            object.insert("surprise".into(), serde_json::json!(1));
+        }
+        let bytes = serde_json::to_vec(&json)
+            .map_err(|e| contract_error("TEST_SERIALIZATION", "manifest", &e.to_string()))?;
+        assert!(
+            matches!(ArtifactProvenance::from_json(&bytes), Err(e) if e.code == "ARTIFACT_INVALID_MANIFEST")
+        );
+        assert!(
+            matches!(ArtifactProvenance::from_json(b"not json"), Err(e) if e.code == "ARTIFACT_INVALID_MANIFEST")
+        );
+        let mut future = manifest;
+        future.identity_version = 99;
+        assert!(
+            matches!(future.validate(), Err(e) if e.code == "ARTIFACT_UNSUPPORTED_IDENTITY_VERSION")
+        );
+        let error = contract_error("X_CODE", "field", "message");
+        assert_eq!(format!("{error}"), "X_CODE at field: message");
+        Ok(())
     }
 }
