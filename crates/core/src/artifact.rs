@@ -269,6 +269,12 @@ mod tests {
     fn every_identity_component_changes_the_hash() -> Result<(), ArtifactContractError> {
         let original = identity();
         let baseline = original.hash()?;
+        // Freeze the v1 encoding: changing field order or canonical JSON layout
+        // requires an explicit identity-version change.
+        assert_eq!(
+            baseline,
+            "sha256:a2491cab257cf4cac567e45676827328890ca7efd440e3e22d48d69d97ebd487"
+        );
 
         let mut changed = original.clone();
         changed.source.path.push_str(".changed");
