@@ -356,7 +356,10 @@ mod tests {
             }
         }
         let incomplete_bytes = serde_json::to_vec(&incomplete_json).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
-        let parse_error = ArtifactProvenance::from_json(&incomplete_bytes).expect_err("missing manifest field must fail");
+        let parse_error = match ArtifactProvenance::from_json(&incomplete_bytes) {
+            Ok(_) => return Err(contract_error("TEST_EXPECTED_ERROR", "manifest", "missing field was accepted")),
+            Err(error) => error,
+        };
         assert_eq!(parse_error.code, "ARTIFACT_INVALID_MANIFEST");
 
         let mut incomplete = identity();
