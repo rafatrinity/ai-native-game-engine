@@ -322,6 +322,57 @@ mod tests {
     }
 
     #[test]
+    fn runtime_error_codes_and_messages_are_stable() {
+        let errors = [
+            RuntimeError::InvalidScene {
+                diagnostics: vec!["scene diagnostic".to_owned()],
+            },
+            RuntimeError::NoBodies,
+            RuntimeError::UnsupportedBodyType {
+                entity_id: "moving".to_owned(),
+            },
+            RuntimeError::Physics {
+                message: "invalid dt".to_owned(),
+            },
+            RuntimeError::NonFiniteState,
+        ];
+        let codes = [
+            "RUNTIME_INVALID_SCENE",
+            "RUNTIME_NO_BODIES",
+            "RUNTIME_UNSUPPORTED_BODY_TYPE",
+            "RUNTIME_PHYSICS_ERROR",
+            "RUNTIME_NON_FINITE_STATE",
+        ];
+        for (error, expected_code) in errors.iter().zip(codes) {
+            assert_eq!(error.code(), expected_code);
+            assert!(!error.message().is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_dt_is_converted_to_a_structured_physics_error() {
+        let error = Runtime::new(scene_with_body(), 1, 0.0);
+        assert!(matches!(
+            error,
+            Err(RuntimeError::Physics { .. })
+        ));
+    }
+
+    #[test]
+    fn dynamic_body_without_mass_uses_the_mcp_default() {
+        let mut entity = Entity::new(EntityId::from_raw("dynamic"));
+        entity.components.push(Component::RigidBody {
+            body_type: BodyType::Dynamic,
+            mass_kg: None,
+            physics_material: None,
+            shape: Shape::Sphere { radius: 1.0 },
+            collision_layer: None,
+        });
+        let runtime = Runtime::new(Scene::from_entities(vec![entity]), 3, 0.01);
+        assert!(runtime.is_ok());
+    }
+
+    #[test]
     fn static_body_has_no_mass_requirement() {
         let mut entity = Entity::new(EntityId::from_raw("wall"));
         entity.components.push(Component::RigidBody {
