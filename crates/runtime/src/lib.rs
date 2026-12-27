@@ -30,7 +30,11 @@ pub enum RuntimeError {
     /// A física detectou estado não finito durante o tick.
     NonFiniteState,
     /// Um hook falhou; o estado do runtime permanece no tick anterior.
-    HookFailed {\n        phase: HookPhase,\n        hook_index: usize,\n        error: HookError,\n    },
+    HookFailed {
+        phase: HookPhase,
+        hook_index: usize,
+        error: HookError,
+    },
 }
 
 impl RuntimeError {
@@ -99,7 +103,10 @@ pub struct HookError {
 impl HookError {
     /// Cria um erro de hook.
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {\n            code: code.into(),\n            message: message.into(),\n        }
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
     }
 }
 
@@ -114,13 +121,21 @@ pub struct TickContext {
 
 impl TickContext {
     /// Tick que está prestes a ser executado (base 1).
-    pub fn tick(&self) -> u64 {\n        self.tick\n    }
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
     /// Duração fixa do tick em segundos.
-    pub fn dt(&self) -> f64 {\n        self.dt\n    }
+    pub fn dt(&self) -> f64 {
+        self.dt
+    }
     /// Seed determinística do runtime.
-    pub fn seed(&self) -> u64 {\n        self.seed\n    }
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
     /// Hash do estado confirmado antes deste tick.
-    pub fn previous_state_hash(&self) -> &str {\n        &self.previous_state_hash\n    }
+    pub fn previous_state_hash(&self) -> &str {
+        &self.previous_state_hash
+    }
 }
 
 /// Contrato de extensão para lógica de script antes da física.
@@ -140,11 +155,17 @@ pub struct RenderBody {
 
 impl RenderBody {
     /// ID estável do corpo.
-    pub fn id(&self) -> &str {\n        &self.id\n    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// Posição em unidades do mundo.
-    pub fn position(&self) -> [f64; 3] {\n        self.position\n    }
+    pub fn position(&self) -> [f64; 3] {
+        self.position
+    }
     /// Velocidade em unidades por segundo.
-    pub fn velocity(&self) -> [f64; 3] {\n        self.velocity\n    }
+    pub fn velocity(&self) -> [f64; 3] {
+        self.velocity
+    }
 }
 
 /// Snapshot imutável do estado confirmado para consumo pelo renderer.
@@ -160,9 +181,13 @@ impl RenderSnapshot {
     /// Tick representado pelo snapshot.
     pub fn tick(&self) -> u64 { self.tick }
     /// Corpos em ordem lexicográfica de ID estável.
-    pub fn bodies(&self) -> &[RenderBody] {\n        &self.bodies\n    }
+    pub fn bodies(&self) -> &[RenderBody] {
+        &self.bodies
+    }
     /// Hash SHA-256 do conteúdo canônico do snapshot.
-    pub fn hash(&self) -> &str {\n        &self.hash\n    }
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
 
     fn from_world(world: &World) -> Self {
         let bodies = world
@@ -645,7 +670,10 @@ mod tests {
     struct FailingPost;
     impl PostTickHook for FailingPost {
         fn after_tick(&self, _snapshot: &RenderSnapshot) -> Result<(), HookError> {
-            Err(HookError::new(\n                "SCRIPT_REJECTED",\n                "intentional test failure",\n            ))
+            Err(HookError::new(
+                "SCRIPT_REJECTED",
+                "intentional test failure",
+            ))
         }
     }
 
@@ -660,10 +688,22 @@ mod tests {
     fn hooks_execute_in_registration_order_around_physics() {
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut runtime = Runtime::new(scene_with_body(), 41, 0.01).expect("runtime");
-        runtime.add_pre_tick_hook(RecordingPre {\n            name: "pre-a",\n            log: Rc::clone(&log),\n        });
-        runtime.add_pre_tick_hook(RecordingPre {\n            name: "pre-b",\n            log: Rc::clone(&log),\n        });
-        runtime.add_post_tick_hook(RecordingPost {\n            name: "post-a",\n            log: Rc::clone(&log),\n        });
-        runtime.add_post_tick_hook(RecordingPost {\n            name: "post-b",\n            log: Rc::clone(&log),\n        });
+        runtime.add_pre_tick_hook(RecordingPre {
+            name: "pre-a",
+            log: Rc::clone(&log),
+        });
+        runtime.add_pre_tick_hook(RecordingPre {
+            name: "pre-b",
+            log: Rc::clone(&log),
+        });
+        runtime.add_post_tick_hook(RecordingPost {
+            name: "post-a",
+            log: Rc::clone(&log),
+        });
+        runtime.add_post_tick_hook(RecordingPost {
+            name: "post-b",
+            log: Rc::clone(&log),
+        });
 
         runtime.step().expect("tick");
         assert_eq!(&*log.borrow(), &["pre-a", "pre-b", "post-a", "post-b"]);
@@ -729,12 +769,21 @@ mod tests {
     fn identical_inputs_and_registered_hooks_produce_identical_hashes() {
         let mut first = Runtime::new(scene_with_body(), 45, 0.01).expect("first");
         let mut second = Runtime::new(scene_with_body(), 45, 0.01).expect("second");
-        first.add_pre_tick_hook(RecordingPre {\n            name: "same",\n            log: Rc::new(RefCell::new(Vec::new())),\n        });
-        second.add_pre_tick_hook(RecordingPre {\n            name: "same",\n            log: Rc::new(RefCell::new(Vec::new())),\n        });
+        first.add_pre_tick_hook(RecordingPre {
+            name: "same",
+            log: Rc::new(RefCell::new(Vec::new())),
+        });
+        second.add_pre_tick_hook(RecordingPre {
+            name: "same",
+            log: Rc::new(RefCell::new(Vec::new())),
+        });
         let first_hashes = first.run(8).expect("first run");
         let second_hashes = second.run(8).expect("second run");
         assert_eq!(first_hashes, second_hashes);
-        assert_eq!(\n            first.render_snapshot().hash(),\n            second.render_snapshot().hash()\n        );
+        assert_eq!(
+            first.render_snapshot().hash(),
+            second.render_snapshot().hash()
+        );
     }
 
 }
