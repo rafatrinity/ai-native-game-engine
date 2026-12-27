@@ -400,6 +400,7 @@ dependencies = [
  "engine-ir",
  "engine-physics",
  "engine-runtime",
+ "engine-scene",
  "jsonschema",
  "serde_json",
 ]
