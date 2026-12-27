@@ -48,6 +48,11 @@ pub struct Rgba8Frame {
 }
 
 impl Rgba8Frame {
+    /// Buffer tem exatamente width*height*4 bytes.
+    pub fn is_well_formed(&self) -> bool {
+        self.pixels.len() == (self.width as usize) * (self.height as usize) * 4
+    }
+
     /// Luminância média normalizada (Rec. 709) em [0,1].
     pub fn mean_luma(&self) -> f64 {
         if self.pixels.is_empty() {
@@ -134,6 +139,13 @@ pub fn evaluate(
     baseline: &Rgba8Frame,
     thresholds: Thresholds,
 ) -> Result<Evidence, GateFailure> {
+    if !frame.is_well_formed() || !baseline.is_well_formed() {
+        return Err(GateFailure {
+            metric: "dimension",
+            value: frame.pixels.len() as f64,
+            threshold: (frame.width as usize * frame.height as usize * 4) as f64,
+        });
+    }
     let mean_luma = frame.mean_luma();
     if mean_luma < thresholds.min_mean_luma {
         return Err(GateFailure {
@@ -176,7 +188,9 @@ pub fn reject_non_finite(values: &[f32]) -> Result<(), GateFailure> {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate, reject_non_finite, ssim, CiTier, Rgba8Frame, Thresholds};
+    use super::{
+        evaluate, parse_baseline, reject_non_finite, ssim, CiTier, Rgba8Frame, Thresholds,
+    };
 
     fn frame(value: u8) -> Rgba8Frame {
         Rgba8Frame {
@@ -203,6 +217,22 @@ mod tests {
     }
 
     #[test]
+    fn baseline_file_is_parsed_and_buffer_validated() {
+        let thresholds = parse_baseline(include_str!("../tests/golden/cpu_smoke_baseline.txt"));
+        assert!(thresholds.is_ok());
+        if let Ok(thresholds) = thresholds {
+            assert_eq!(thresholds.min_ssim, 0.98);
+        }
+        assert!(parse_baseline("min_ssim=0.9").is_err());
+        let mut truncated = frame(128);
+        truncated.pixels.truncate(4);
+        assert!(matches!(
+            evaluate(&truncated, &frame(128), Thresholds { min_mean_luma: 0.01, min_ssim: 0.98 }),
+            Err(f) if f.metric == "dimension"
+        ));
+    }
+
+    #[test]
     fn nan_and_ssim_divergence_fail_naming_metric() {
         assert!(matches!(
             reject_non_finite(&[0.0, f32::NAN]),
@@ -219,4 +249,47 @@ mod tests {
         other.width = 8;
         assert!(matches!(ssim(&frame(128), &other), Err(f) if f.metric == "dimension"));
     }
+}
+
+/// Parseia o baseline versionado (chave=valor), sem atualização automática.
+///
+/// # Errors
+/// [`GateFailure`] métrica `baseline` em arquivo inválido.
+pub fn parse_baseline(text: &str) -> Result<Thresholds, GateFailure> {
+    let mut thresholds = Thresholds {
+        min_mean_luma: f64::NAN,
+        min_ssim: f64::NAN,
+    };
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(GateFailure {
+                metric: "baseline",
+                value: 0.0,
+                threshold: 0.0,
+            });
+        };
+        match key {
+            "min_mean_luma" => thresholds.min_mean_luma = value.parse().unwrap_or(f64::NAN),
+            "min_ssim" => thresholds.min_ssim = value.parse().unwrap_or(f64::NAN),
+            "ci_tier" if value == "CPU" => {}
+            _ => {
+                return Err(GateFailure {
+                    metric: "baseline",
+                    value: 0.0,
+                    threshold: 0.0,
+                })
+            }
+        }
+    }
+    if thresholds.min_mean_luma.is_nan() || thresholds.min_ssim.is_nan() {
+        return Err(GateFailure {
+            metric: "baseline",
+            value: 0.0,
+            threshold: 0.0,
+        });
+    }
+    Ok(thresholds)
 }
