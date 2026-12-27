@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-const CRATES: [&str; 9] = [
-    "ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script",
+const CRATES: [&str; 10] = [
+    "ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders",
 ];
 
-const FORBIDDEN_EDGES: [(&str, &[&str]); 9] = [
+const FORBIDDEN_EDGES: [(&str, &[&str]); 10] = [
     (
         "ir",
         &[
@@ -39,6 +39,12 @@ const FORBIDDEN_EDGES: [(&str, &[&str]); 9] = [
     (
         "script",
         &["physics", "scene", "render", "runtime", "mcp", "export"],
+    ),
+    (
+        "shaders",
+        &[
+            "core", "physics", "scene", "render", "runtime", "mcp", "export", "script",
+        ],
     ),
 ];
 
