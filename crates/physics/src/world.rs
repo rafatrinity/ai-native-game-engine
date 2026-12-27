@@ -542,3 +542,21 @@ fn parse_body_line(line: &str, allow_non_finite: bool) -> Result<Body, PhysicsEr
         Body::from_inv_mass(id, position, velocity, inv_mass)
     }
 }
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::canonical_f64_bits;
+    #[test]
+    fn canonical_bits_cover_nan_and_negative_zero() {
+        assert_eq!(canonical_f64_bits(-0.0), 0);
+        assert_eq!(
+            canonical_f64_bits(f64::from_bits(0x7ff8_0000_0000_0001)),
+            0x7ff8_0000_0000_0000
+        );
+        assert_eq!(
+            canonical_f64_bits(f64::from_bits(0x7ff0_0000_0000_0001)),
+            0x7ff8_0000_0000_0000
+        );
+        assert_eq!(canonical_f64_bits(1.5), 1.5f64.to_bits());
+    }
+}
