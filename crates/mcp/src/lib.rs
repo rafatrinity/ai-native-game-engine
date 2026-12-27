@@ -561,6 +561,22 @@ fn load_project_with_limits(
     })
 }
 
+/// Rotações no `state_hash`: por entidade em ordem de id, `id` UTF-8, byte
+/// `0x00` e os 4 componentes do quaternion como bits canônicos big-endian
+/// (#68; antes era texto JSON, onde `-0.0` diferia de `0.0`).
+fn append_canonical_rotations(hash_input: &mut Vec<u8>, rotations: &BTreeMap<String, Value>) {
+    for (id, rotation) in rotations {
+        hash_input.extend_from_slice(id.as_bytes());
+        hash_input.push(0);
+        if let Some(components) = rotation.as_array() {
+            for component in components.iter().take(4) {
+                let value = component.as_f64().unwrap_or(0.0);
+                engine_core::write_canonical_f64_be(hash_input, value);
+            }
+        }
+    }
+}
+
 fn hash_project(raw: &BTreeMap<String, Vec<u8>>) -> String {
     let mut bytes = Vec::new();
     for (path, content) in raw {
@@ -955,10 +971,7 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
     let mut hash_input = world.canonical_bytes();
     hash_input.extend_from_slice(hash_project(&loaded.raw).as_bytes());
     hash_input.extend_from_slice(scene_id.as_bytes());
-    for (id, rotation) in &rotations {
-        hash_input.extend_from_slice(id.as_bytes());
-        hash_input.extend_from_slice(rotation.to_string().as_bytes());
-    }
+    append_canonical_rotations(&mut hash_input, &rotations);
     let state_hash = sha256_prefixed(&hash_input);
     let mut diagnostics: Vec<Value> = step_diagnostics
         .iter()
@@ -1155,6 +1168,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn canonical_rotations_collapse_negative_zero_with_be_format() {
+        let mut neg: BTreeMap<String, Value> = BTreeMap::new();
+        neg.insert("hero".to_owned(), json!([-0.0, 0.0, -0.0, 1.0]));
+        let mut pos: BTreeMap<String, Value> = BTreeMap::new();
+        pos.insert("hero".to_owned(), json!([0.0, -0.0, 0.0, 1.0]));
+        let mut neg_bytes = Vec::new();
+        append_canonical_rotations(&mut neg_bytes, &neg);
+        let mut pos_bytes = Vec::new();
+        append_canonical_rotations(&mut pos_bytes, &pos);
+        assert_eq!(neg_bytes, pos_bytes);
+        // Formato: id UTF-8 + 0x00 + 4 componentes BE canônicos.
+        let mut expected = b"hero".to_vec();
+        expected.push(0);
+        expected.extend_from_slice(&[0u8; 24]);
+        expected.extend_from_slice(&1.0f64.to_bits().to_be_bytes());
+        assert_eq!(neg_bytes, expected);
+    }
+
+    #[test]
+    fn ir_hash_distinguishes_negative_zero_bytes() {
+        let mut a: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        a.insert("scenes/main.scene.json".to_owned(), b"{\"x\":0.0}".to_vec());
+        let mut b: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        b.insert(
+            "scenes/main.scene.json".to_owned(),
+            b"{\"x\":-0.0}".to_vec(),
+        );
+        assert_ne!(hash_project(&a), hash_project(&b));
+    }
 
     #[test]
     fn registry_initialization_failure_is_structured() {

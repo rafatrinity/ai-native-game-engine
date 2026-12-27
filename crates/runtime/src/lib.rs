@@ -213,11 +213,11 @@ impl RenderSnapshot {
             canonical.push_str(&format!(
                 "body {} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}\n",
                 body.id,
-                body.position[0].to_bits(),
-                body.position[1].to_bits(),
-                body.position[2].to_bits(),
-                body.velocity[0].to_bits(),
-                body.velocity[1].to_bits(),
+                engine_core::canonical_f64_bits(body.position[0]),
+                engine_core::canonical_f64_bits(body.position[1]),
+                engine_core::canonical_f64_bits(body.position[2]),
+                engine_core::canonical_f64_bits(body.velocity[0]),
+                engine_core::canonical_f64_bits(body.velocity[1]),
                 body.velocity[2].to_bits()
             ));
         }
@@ -557,6 +557,36 @@ mod tests {
             let second_hashes = second.run(12);
             assert_eq!(first_hashes, second_hashes);
             assert_eq!(first.state_hash(), second.state_hash());
+        }
+    }
+
+    #[test]
+    fn render_snapshot_hash_canonicalizes_negative_zero() {
+        let mut neg_scene = scene_with_body();
+        let mut pos_scene = scene_with_body();
+        // Posição x em -0.0 vs +0.0: hash semântico idêntico (#68).
+        for (scene, x) in [(&mut neg_scene, -0.0), (&mut pos_scene, 0.0)] {
+            let mut entity = Entity::new(EntityId::from_raw("crate"));
+            entity.transform = Transform {
+                position: [x, 2.0, 3.0],
+                ..Transform::default()
+            };
+            entity.components.push(Component::RigidBody {
+                body_type: BodyType::Dynamic,
+                mass_kg: Some(2.0),
+                physics_material: None,
+                shape: Shape::Box {
+                    size: [1.0, 1.0, 1.0],
+                },
+                collision_layer: None,
+            });
+            *scene = Scene::from_entities(vec![entity]);
+        }
+        let neg = Runtime::new(neg_scene, 7, 0.02);
+        let pos = Runtime::new(pos_scene, 7, 0.02);
+        assert!(neg.is_ok() && pos.is_ok());
+        if let (Ok(neg), Ok(pos)) = (neg, pos) {
+            assert_eq!(neg.render_snapshot().hash(), pos.render_snapshot().hash());
         }
     }
 

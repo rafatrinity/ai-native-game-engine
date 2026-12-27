@@ -402,6 +402,7 @@ dependencies = [
 name = "engine-mcp"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "engine-ir",
  "engine-physics",
  "engine-runtime",
@@ -431,6 +432,7 @@ dependencies = [
 name = "engine-runtime"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "engine-physics",
  "engine-scene",
 ]
@@ -439,6 +441,7 @@ dependencies = [
 name = "engine-scene"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "engine-ir",
  "serde",
  "serde_json",
