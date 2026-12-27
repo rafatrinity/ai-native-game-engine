@@ -293,6 +293,12 @@ mod tests {
         let mut changed = original.clone();
         changed.options.insert("optimization".into(), "size".into());
         assert_ne!(baseline, changed.hash()?);
+        let mut changed = original.clone();
+        changed.options.insert("new-option".into(), "enabled".into());
+        assert_ne!(baseline, changed.hash()?);
+        let mut changed = original.clone();
+        changed.dependencies[0].name.push_str("-v2");
+        assert_ne!(baseline, changed.hash()?);
         let mut changed = original;
         changed.dependencies[0].artifact_hash = DIGEST_A.into();
         assert_ne!(baseline, changed.hash()?);
