@@ -218,7 +218,7 @@ impl RenderSnapshot {
                 engine_core::canonical_f64_bits(body.position[2]),
                 engine_core::canonical_f64_bits(body.velocity[0]),
                 engine_core::canonical_f64_bits(body.velocity[1]),
-                body.velocity[2].to_bits()
+                engine_core::canonical_f64_bits(body.velocity[2])
             ));
         }
         let hash = sha256_prefixed(canonical.as_bytes());
@@ -465,7 +465,8 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{Runtime, RuntimeError};
+    use super::{RenderSnapshot, Runtime, RuntimeError};
+    use engine_physics::{Body, BodyId, Vec3, World};
     use engine_scene::{BodyType, Component, Entity, EntityId, Scene, Shape, Transform};
 
     fn scene_with_body() -> Scene {
@@ -562,32 +563,28 @@ mod tests {
 
     #[test]
     fn render_snapshot_hash_canonicalizes_negative_zero() {
-        let mut neg_scene = scene_with_body();
-        let mut pos_scene = scene_with_body();
-        // Posição x em -0.0 vs +0.0: hash semântico idêntico (#68).
-        for (scene, x) in [(&mut neg_scene, -0.0), (&mut pos_scene, 0.0)] {
-            let mut entity = Entity::new(EntityId::from_raw("crate"));
-            entity.transform = Transform {
-                position: [x, 2.0, 3.0],
-                ..Transform::default()
-            };
-            entity.components.push(Component::RigidBody {
-                body_type: BodyType::Dynamic,
-                mass_kg: Some(2.0),
-                physics_material: None,
-                shape: Shape::Box {
-                    size: [1.0, 1.0, 1.0],
-                },
-                collision_layer: None,
-            });
-            *scene = Scene::from_entities(vec![entity]);
-        }
-        let neg = Runtime::new(neg_scene, 7, 0.02);
-        let pos = Runtime::new(pos_scene, 7, 0.02);
-        assert!(neg.is_ok() && pos.is_ok());
-        if let (Ok(neg), Ok(pos)) = (neg, pos) {
-            assert_eq!(neg.render_snapshot().hash(), pos.render_snapshot().hash());
-        }
+        // Os 6 componentes (posição e velocidade) em -0.0 vs +0.0: hash
+        // semântico idêntico (#68). Mundo montado direto porque o runtime
+        // zera a velocidade inicial a partir da cena.
+        let snapshot_hash = |zero: f64| {
+            let mut world = World::new(Vec3::ZERO, 0.02, 1, 7);
+            assert!(world.is_ok());
+            world.as_mut().ok().and_then(|world| {
+                let body = Body::new(
+                    BodyId::new("crate").ok()?,
+                    Vec3::new(zero, zero, zero),
+                    Vec3::new(zero, zero, zero),
+                    2.0,
+                )
+                .ok()?;
+                world.insert_body(body).ok()?;
+                Some(RenderSnapshot::from_world(world).hash().to_owned())
+            })
+        };
+        let neg = snapshot_hash(-0.0);
+        let pos = snapshot_hash(0.0);
+        assert!(neg.is_some());
+        assert_eq!(neg, pos);
     }
 
     #[test]
@@ -673,7 +670,7 @@ mod tests {
         assert!(runtime.is_ok());
     }
 
-    use super::{HookError, HookPhase, PostTickHook, PreTickHook, RenderSnapshot, TickContext};
+    use super::{HookError, HookPhase, PostTickHook, PreTickHook, TickContext};
     use std::cell::RefCell;
     use std::rc::Rc;
 
