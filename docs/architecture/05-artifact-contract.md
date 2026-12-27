@@ -54,6 +54,7 @@ Implementação: `crates/core/src/artifact.rs`.
 - `ArtifactIdentity::validate()`: valida completude e restrições canônicas.
 - `ArtifactIdentity::hash()`: retorna a chave SHA-256 canônica.
 - `ArtifactProvenance::new(identity)`: cria manifesto somente para identidade válida.
+- `ArtifactProvenance::from_json(bytes)`: desserializa e valida, convertendo falhas de parsing em erro estruturado.
 - `ArtifactProvenance::validate()`: rejeita versão, identidade ou hash inconsistentes.
 
 Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_INVALID_DIGEST`, `ARTIFACT_INVALID_PATH`, `ARTIFACT_DUPLICATE_INCLUDE`, `ARTIFACT_DUPLICATE_DEPENDENCY`, `ARTIFACT_UNSUPPORTED_IDENTITY_VERSION` e `ARTIFACT_PROVENANCE_HASH_MISMATCH`.
