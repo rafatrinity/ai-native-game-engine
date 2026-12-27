@@ -25,8 +25,13 @@ versão maior + ADR, como no IR.
 
 - **`scene_patch` é tudo-ou-nada:** todas as `operations` aplicam sobre a
   revisão esperada ou nenhuma aplica. Falha de validação não grava arquivo.
-- **Controle otimista:** `base_ir_hash` + `expected_revision` são
-  obrigatórios. Divergência retorna `SCENE_REVISION_CONFLICT`
+- **Controle otimista:** `base_ir_hash` (hash dos bytes dos documentos IR
+  do projeto) e `expected_revision` (revisão global do projeto) são
+  obrigatórios. A revisão global persiste em `.engine-state.json`
+  (`{"revision": <u64>}`) na raiz do projeto, fora do IR e do `ir_hash`; a
+  leitura usa `max(estado, max(extensions["engine:revision"] das cenas))` e a
+  escrita atualiza primeiro a cena e depois `.engine-state.json` via
+  temp+rename. Divergência retorna `SCENE_REVISION_CONFLICT`
   (`retryable: true`) sem aplicar nada — o agente relê e reaplica.
 - **Idempotência:** `scene_patch` e `export_build` exigem
   `idempotency_key`. Repetir a mesma chave com o mesmo payload devolve o
