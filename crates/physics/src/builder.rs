@@ -133,34 +133,49 @@ impl std::fmt::Display for BuildWorldError {
 
 impl std::error::Error for BuildWorldError {}
 
+/// Valida os metadados do corpo (tipo e massa) e devolve a massa
+/// inversa: dinâmico com massa default de 1 kg, estático com massa
+/// inversa zero (massa declarada ignorada), cinemático como erro
+/// estruturado. Separada da montagem para consumidores que coletam
+/// corpos de documentos (MCP v1) manterem a precedência histórica —
+/// tipo/massa antes da transformação da mesma entidade — reusando a
+/// mesma regra, sem duplicá-la.
+pub fn validate_body_metadata(
+    entity_id: &str,
+    kind: BodyKind,
+    mass_kg: Option<f64>,
+) -> Result<f64, BuildWorldError> {
+    match kind {
+        BodyKind::Kinematic => Err(BuildWorldError::UnsupportedBodyType {
+            entity_id: entity_id.to_owned(),
+        }),
+        BodyKind::Static => Ok(0.0),
+        BodyKind::Dynamic => {
+            let mass = mass_kg.unwrap_or(1.0);
+            if !mass.is_finite() || mass <= 0.0 {
+                return Err(BuildWorldError::InvalidMass {
+                    entity_id: entity_id.to_owned(),
+                });
+            }
+            Ok(1.0 / mass)
+        }
+    }
+}
+
 /// Monta o mundo pela única semântica compartilhada: massa dinâmica
 /// default de 1 kg, estático com massa inversa zero, cinemático como
 /// erro estruturado, velocidade inicial zero e corpos ordenados por ID
-/// (`BTreeMap` do [`World`]).
+/// (`BTreeMap` do [`World`]). A configuração é validada primeiro:
+/// config inválida sem corpos é erro de config, não [`BuildWorldError::NoBodies`].
 pub fn build_world(config: &WorldConfig, bodies: &[BodySpec]) -> Result<World, BuildWorldError> {
+    config.validate()?;
     if bodies.is_empty() {
         return Err(BuildWorldError::NoBodies);
     }
     let mut world = World::new(config.gravity, config.dt, config.substeps, config.seed)
         .map_err(BuildWorldError::World)?;
     for spec in bodies {
-        let inverse_mass = match spec.kind {
-            BodyKind::Kinematic => {
-                return Err(BuildWorldError::UnsupportedBodyType {
-                    entity_id: spec.id.clone(),
-                });
-            }
-            BodyKind::Static => 0.0,
-            BodyKind::Dynamic => {
-                let mass = spec.mass_kg.unwrap_or(1.0);
-                if !mass.is_finite() || mass <= 0.0 {
-                    return Err(BuildWorldError::InvalidMass {
-                        entity_id: spec.id.clone(),
-                    });
-                }
-                1.0 / mass
-            }
-        };
+        let inverse_mass = validate_body_metadata(&spec.id, spec.kind, spec.mass_kg)?;
         let body = BodyId::new(&spec.id)
             .and_then(|id| Body::from_inv_mass(id, spec.position, Vec3::ZERO, inverse_mass))
             .map_err(|source| BuildWorldError::Body {
@@ -219,6 +234,20 @@ mod tests {
             let body = world.bodies().values().next();
             assert!(body.is_some_and(|body| body.position().y < 1.0));
         }
+    }
+
+    #[test]
+    fn invalid_config_precedes_no_bodies() {
+        // B2 do PR #77: config inválida + sem corpos é erro de config,
+        // não NoBodies — a validação da config abre a montagem.
+        assert!(matches!(
+            build_world(&WorldConfig::new(0.0, 1), &[]),
+            Err(BuildWorldError::World(_))
+        ));
+        assert!(matches!(
+            build_world(&WorldConfig::new(0.01, 1).with_substeps(0), &[]),
+            Err(BuildWorldError::World(_))
+        ));
     }
 
     #[test]

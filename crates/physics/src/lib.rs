@@ -19,7 +19,9 @@ pub mod sha256;
 pub mod world;
 
 pub use body::Body;
-pub use builder::{build_world, BodyKind, BodySpec, BuildWorldError, WorldConfig};
+pub use builder::{
+    build_world, validate_body_metadata, BodyKind, BodySpec, BuildWorldError, WorldConfig,
+};
 pub use error::{NanDiagnostic, PhysicsError};
 pub use id::{is_valid_stable_id, BodyId, MAX_BODY_ID_LEN};
 pub use math::Vec3;

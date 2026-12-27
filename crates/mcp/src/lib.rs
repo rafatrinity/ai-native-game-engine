@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
 use engine_physics::{
-    build_world, sha256_prefixed, BodyKind, BodySpec, BuildWorldError, Vec3, World, WorldConfig,
+    build_world, sha256_prefixed, validate_body_metadata, BodyKind, BodySpec, BuildWorldError,
+    Vec3, World, WorldConfig,
 };
 use serde_json::{json, Value};
 
@@ -847,6 +848,13 @@ fn build_mcp_world(
                 Some("kinematic") => BodyKind::Kinematic,
                 _ => BodyKind::Dynamic,
             };
+            let mass_kg = component.get("mass_kg").and_then(Value::as_f64);
+            // Precedência histórica por entidade: tipo cinemático e
+            // massa inválida vencem posição/quaternion inválidos da
+            // mesma entidade. A regra é a do construtor único, reusada
+            // aqui antes de coletar a transformação.
+            validate_body_metadata(id, kind, mass_kg)
+                .map_err(|error| map_build_world_error(error, scene_id))?;
             let transform = entity.get("transform");
             let position = vec3(
                 transform.and_then(|v| v.get("position")),
@@ -874,7 +882,7 @@ fn build_mcp_world(
                 id: id.to_owned(),
                 position,
                 kind,
-                mass_kg: component.get("mass_kg").and_then(Value::as_f64),
+                mass_kg,
             });
             rotations.insert(id.to_owned(), rotation);
         }
@@ -1593,6 +1601,60 @@ mod tests {
             error.as_ref().map(|error| error.message.as_ref()),
             Some("substeps inválido (0): deve estar em 1..=64")
         );
+    }
+
+    #[test]
+    fn body_metadata_errors_precede_transform_errors_per_entity() {
+        // B1 do PR #77: precedência histórica por entidade — tipo
+        // cinemático e massa inválida vencem posição/quaternion
+        // inválidos da mesma entidade.
+        let config = WorldConfig::new(1.0 / 60.0, 99);
+        let cases = [
+            (
+                // Cinemático + posição inválida.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0],"rotation":[0.0,0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"kinematic",
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_UNSUPPORTED_BODY_TYPE",
+            ),
+            (
+                // Cinemático + quaternion inválido.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"kinematic",
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_UNSUPPORTED_BODY_TYPE",
+            ),
+            (
+                // Massa inválida + posição inválida.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0],"rotation":[0.0,0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":0.0,
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_INVALID_MASS",
+            ),
+            (
+                // Massa inválida + quaternion inválido.
+                json!({"entities":[
+                    {"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,1.0]},
+                     "components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":-1.0,
+                                    "shape":{"kind":"sphere","radius":0.5}}]}
+                ]}),
+                "PHYSICS_INVALID_MASS",
+            ),
+        ];
+        for (scene, expected_code) in cases {
+            let error =
+                build_mcp_world(&scene, "scenes/main.scene.json", "main_hall", &config).err();
+            assert_eq!(
+                error.as_ref().map(|error| error.code.as_ref()),
+                Some(expected_code)
+            );
+        }
     }
 
     #[test]

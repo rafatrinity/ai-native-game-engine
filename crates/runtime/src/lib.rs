@@ -536,6 +536,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_config_precedes_no_bodies() {
+        // Herda do construtor único (B2 do PR #77): config inválida com
+        // cena sem corpos é erro de física/config, não NoBodies.
+        let error = Runtime::new_with_config(Scene::new(), RuntimeWorldConfig::new(0.0, 1));
+        assert!(matches!(error, Err(RuntimeError::Physics { .. })));
+    }
+
+    #[test]
     fn invalid_scene_is_rejected_before_simulation() {
         let entity = Entity::new(EntityId::from_raw("bad id"));
         let error = Runtime::new(Scene::from_entities(vec![entity]), 1, 0.01);
