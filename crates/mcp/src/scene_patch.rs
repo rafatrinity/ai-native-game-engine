@@ -166,39 +166,168 @@ fn state_invalid(message: String, suggestion: Option<&str>) -> ToolError {
     ToolError::new("SCENE_REVISION_INVALID", message, suggestion).file(STATE_FILE)
 }
 
-fn read_state_revision(root: &Path) -> Result<u64, ToolError> {
-    let path = root.join(STATE_FILE);
-    // `symlink_metadata` não segue o link: symlink, FIFO e dispositivo são
-    // recusados antes de qualquer leitura, mesmo apontando para arquivo válido.
-    let metadata = match fs::symlink_metadata(&path) {
+fn state_not_regular() -> ToolError {
+    state_invalid(
+        format!(
+            "{STATE_FILE} deve ser um arquivo regular; symlink, FIFO e dispositivo são recusados."
+        ),
+        Some(
+            "Substitua o caminho por um arquivo regular ou remova-o após verificar a revisão do projeto.",
+        ),
+    )
+}
+
+fn state_oversized() -> ToolError {
+    state_invalid(
+        format!("{STATE_FILE} excede o limite de {STATE_FILE_MAX_BYTES} bytes."),
+        Some(r#"Corrija .engine-state.json para o formato {"revision": <inteiro>}."#),
+    )
+}
+
+// Flags de abertura do estado lateral em Unix, sem dependência nova (`libc`
+// não é dependência direta deste crate): valores numéricos por plataforma,
+// passados via `OpenOptionsExt::custom_flags` da std.
+// - Linux/Android: O_NONBLOCK = 0o4000, O_NOFOLLOW = 0o400000, ELOOP = 40.
+// - Apple/BSD: O_NONBLOCK = 0x0004, O_NOFOLLOW = 0x0100, ELOOP = 62.
+// ENOTDIR = 20 em todas essas plataformas.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const STATE_OPEN_FLAGS: i32 = 0o4000 | 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const STATE_OPEN_FLAGS: i32 = 0x0004 | 0x0100;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ERRNO_ELOOP: i32 = 40;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const ERRNO_ELOOP: i32 = 62;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const ERRNO_ENOTDIR: i32 = 20;
+
+/// Abre o estado lateral sem janela entre checagem e abertura: em Unix
+/// (Linux/Android/Apple/BSD), `O_NOFOLLOW` recusa symlink na própria
+/// abertura e `O_NONBLOCK` impede bloquear num FIFO; o tipo e o tamanho
+/// são validados depois pelo descritor aberto, sem corrida com troca do
+/// caminho. `Ok(None)` = arquivo ausente (revisão 0).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn open_state_file(path: &Path) -> Result<Option<fs::File>, ToolError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(STATE_OPEN_FLAGS)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Symlink recusado na abertura (ELOOP) ou componente que não é
+        // diretório (ENOTDIR): estado inválido, não erro de IO cru.
+        Err(error) if matches!(error.raw_os_error(), Some(ERRNO_ELOOP | ERRNO_ENOTDIR)) => {
+            Err(state_not_regular())
+        }
+        Err(error) => Err(io_error(error).file(STATE_FILE)),
+    }
+}
+
+/// Fora das plataformas Unix acima (incl. não-Unix), mantém o caminho
+/// anterior: `symlink_metadata` recusa symlink/FIFO/dispositivo antes da
+/// abertura, mas resta a janela teórica entre checagem e `File::open`
+/// nessas plataformas; a validação pelo descritor em
+/// [`read_state_revision`] continua valendo após a abertura.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+fn open_state_file(path: &Path) -> Result<Option<fs::File>, ToolError> {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(error).file(STATE_FILE)),
     };
     if !metadata.file_type().is_file() {
-        return Err(state_invalid(
-            format!("{STATE_FILE} deve ser um arquivo regular; symlink, FIFO e dispositivo são recusados."),
-            Some("Substitua o caminho por um arquivo regular ou remova-o após verificar a revisão do projeto."),
-        ));
+        return Err(state_not_regular());
     }
     if metadata.len() > STATE_FILE_MAX_BYTES {
-        return Err(state_invalid(
-            format!("{STATE_FILE} excede o limite de {STATE_FILE_MAX_BYTES} bytes."),
-            Some(r#"Corrija .engine-state.json para o formato {"revision": <inteiro>}."#),
-        ));
+        return Err(state_oversized());
     }
-    // Leitura limitada a limite+1: arquivo que crescer entre o metadata e a
-    // leitura também é recusado, sem carregar conteúdo ilimitado na memória.
-    let file = fs::File::open(&path).map_err(|error| io_error(error).file(STATE_FILE))?;
+    fs::File::open(path)
+        .map(Some)
+        .map_err(|error| io_error(error).file(STATE_FILE))
+}
+
+fn read_state_revision(root: &Path) -> Result<u64, ToolError> {
+    let path = root.join(STATE_FILE);
+    let Some(file) = open_state_file(&path)? else {
+        return Ok(0);
+    };
+    // Validação pelo descritor aberto: o que foi aberto é o que é lido,
+    // mesmo se o caminho for trocado depois da abertura.
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error(error).file(STATE_FILE))?;
+    if !metadata.file_type().is_file() {
+        return Err(state_not_regular());
+    }
+    if metadata.len() > STATE_FILE_MAX_BYTES {
+        return Err(state_oversized());
+    }
+    // Leitura limitada a limite+1: arquivo que crescer após a abertura
+    // também é recusado, sem carregar conteúdo ilimitado na memória.
     let mut bytes = Vec::new();
     file.take(STATE_FILE_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| io_error(error).file(STATE_FILE))?;
     if bytes.len() as u64 > STATE_FILE_MAX_BYTES {
-        return Err(state_invalid(
-            format!("{STATE_FILE} excede o limite de {STATE_FILE_MAX_BYTES} bytes."),
-            Some(r#"Corrija .engine-state.json para o formato {"revision": <inteiro>}."#),
-        ));
+        return Err(state_oversized());
     }
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
         ToolError::new(
@@ -1428,6 +1557,27 @@ mod tests {
             r#"{"revision":7}"#
         );
         let _ = fs::remove_file(&external);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_sidecar_state_is_rejected_without_blocking() {
+        // FIFO estático no lugar do estado lateral: a abertura com
+        // O_NONBLOCK não pode bloquear esperando um escritor; o descritor
+        // aberto é recusado por não ser arquivo regular. Se este teste
+        // travar, a proteção regrediu.
+        let fixture = MultiFixture::two_scenes();
+        let created = std::process::Command::new("mkfifo")
+            .arg(fixture.state_path())
+            .status();
+        assert!(
+            matches!(created, Ok(status) if status.success()),
+            "{created:?}"
+        );
+
+        let validation = fixture.validate();
+        assert_eq!(validation["code"], "SCENE_REVISION_INVALID", "{validation}");
+        assert_eq!(validation["file"], ".engine-state.json", "{validation}");
     }
 
     #[test]
