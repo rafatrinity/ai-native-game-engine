@@ -4,7 +4,7 @@
 //! a Runtime::step avança exatamente um tick de duração dt; não há
 //! relógio de parede, acumulador de frame ou estado global.
 
-use engine_physics::{Body, BodyId, PhysicsError, Vec3, World};
+use engine_physics::{sha256_prefixed, Body, BodyId, PhysicsError, Vec3, World};
 use engine_scene::{BodyType, Component, Scene};
 
 /// Falhas estruturadas ao construir ou avançar um runtime.
@@ -29,6 +29,8 @@ pub enum RuntimeError {
     },
     /// A física detectou estado não finito durante o tick.
     NonFiniteState,
+    /// Um hook falhou; o estado do runtime permanece no tick anterior.
+    HookFailed { phase: HookPhase, hook_index: usize, error: HookError },
 }
 
 impl RuntimeError {
@@ -40,6 +42,7 @@ impl RuntimeError {
             Self::UnsupportedBodyType { .. } => "RUNTIME_UNSUPPORTED_BODY_TYPE",
             Self::Physics { .. } => "RUNTIME_PHYSICS_ERROR",
             Self::NonFiniteState => "RUNTIME_NON_FINITE_STATE",
+            Self::HookFailed { .. } => "RUNTIME_HOOK_FAILED",
         }
     }
 
@@ -55,6 +58,9 @@ impl RuntimeError {
             }
             Self::Physics { message } => format!("Falha na física: {message}"),
             Self::NonFiniteState => "A física detectou estado não finito.".to_owned(),
+            Self::HookFailed { phase, hook_index, error } => format!(
+                "Hook {phase:?} #{hook_index} falhou ({}): {}", error.code, error.message
+            ),
         }
     }
 }
@@ -67,12 +73,128 @@ impl From<PhysicsError> for RuntimeError {
     }
 }
 
-/// Runtime headless determinístico com passo de simulação fixo.
+/// Fase do ciclo de vida em que um hook é executado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPhase {
+    /// Antes da integração física do tick.
+    PreTick,
+    /// Depois da integração física, antes do commit do tick.
+    PostTick,
+}
+
+/// Falha tipada retornada por um hook implementado por script/render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookError {
+    /// Código estável definido pelo implementador do hook.
+    pub code: String,
+    /// Diagnóstico legível.
+    pub message: String,
+}
+
+impl HookError {
+    /// Cria um erro de hook.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { code: code.into(), message: message.into() }
+    }
+}
+
+/// Contexto imutável disponibilizado aos hooks pré-tick.
 #[derive(Debug, Clone, PartialEq)]
+pub struct TickContext {
+    tick: u64,
+    dt: f64,
+    seed: u64,
+    previous_state_hash: String,
+}
+
+impl TickContext {
+    /// Tick que está prestes a ser executado (base 1).
+    pub fn tick(&self) -> u64 { self.tick }
+    /// Duração fixa do tick em segundos.
+    pub fn dt(&self) -> f64 { self.dt }
+    /// Seed determinística do runtime.
+    pub fn seed(&self) -> u64 { self.seed }
+    /// Hash do estado confirmado antes deste tick.
+    pub fn previous_state_hash(&self) -> &str { &self.previous_state_hash }
+}
+
+/// Contrato de extensão para lógica de script antes da física.
+/// Hooks são chamados na ordem em que foram registrados.
+pub trait PreTickHook {
+    /// Inspeciona o estado confirmado e pode abortar o tick.
+    fn before_tick(&self, context: &TickContext) -> Result<(), HookError>;
+}
+
+/// Corpo exposto na visão somente-leitura destinada ao renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderBody {
+    id: String,
+    position: [f64; 3],
+    velocity: [f64; 3],
+}
+
+impl RenderBody {
+    /// ID estável do corpo.
+    pub fn id(&self) -> &str { &self.id }
+    /// Posição em unidades do mundo.
+    pub fn position(&self) -> [f64; 3] { self.position }
+    /// Velocidade em unidades por segundo.
+    pub fn velocity(&self) -> [f64; 3] { self.velocity }
+}
+
+/// Snapshot imutável do estado confirmado para consumo pelo renderer.
+/// Os campos são privados e só há acessores compartilhados/por valor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderSnapshot {
+    tick: u64,
+    bodies: Vec<RenderBody>,
+    hash: String,
+}
+
+impl RenderSnapshot {
+    /// Tick representado pelo snapshot.
+    pub fn tick(&self) -> u64 { self.tick }
+    /// Corpos em ordem lexicográfica de ID estável.
+    pub fn bodies(&self) -> &[RenderBody] { &self.bodies }
+    /// Hash SHA-256 do conteúdo canônico do snapshot.
+    pub fn hash(&self) -> &str { &self.hash }
+
+    fn from_world(world: &World) -> Self {
+        let bodies = world.bodies().values().map(|body| {
+            RenderBody {
+                id: body.id().as_str().to_owned(),
+                position: body.position().to_array(),
+                velocity: body.velocity().to_array(),
+            }
+        }).collect::<Vec<_>>();
+        let mut canonical = format!("runtime-render-snapshot-v1\\ntick={}\\nbodies={}\\n", world.tick(), bodies.len());
+        for body in &bodies {
+            canonical.push_str(&format!(
+                "body {} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}\\n",
+                body.id,
+                body.position[0].to_bits(), body.position[1].to_bits(), body.position[2].to_bits(),
+                body.velocity[0].to_bits(), body.velocity[1].to_bits(), body.velocity[2].to_bits()
+            ));
+        }
+        let hash = sha256_prefixed(canonical.as_bytes());
+        Self { tick: world.tick(), bodies, hash }
+    }
+}
+
+/// Contrato de extensão para scripts após a integração e para render.
+/// Hooks pós-tick recebem snapshot sem capacidade de mutar o runtime.
+pub trait PostTickHook {
+    /// Inspeciona o resultado candidato e pode abortar seu commit.
+    fn after_tick(&self, snapshot: &RenderSnapshot) -> Result<(), HookError>;
+}
+
+/// Runtime headless determinístico com passo de simulação fixo.
 pub struct Runtime {
     world: World,
     hash_history: Vec<String>,
     warnings: Vec<String>,
+    pre_tick_hooks: Vec<Box<dyn PreTickHook>>,
+    post_tick_hooks: Vec<Box<dyn PostTickHook>>,
 }
 
 impl Runtime {
@@ -176,6 +298,8 @@ impl Runtime {
             world,
             hash_history: Vec::new(),
             warnings,
+            pre_tick_hooks: Vec::new(),
+            post_tick_hooks: Vec::new(),
         })
     }
 
@@ -184,12 +308,55 @@ impl Runtime {
         &self.warnings
     }
 
-    /// Avança exatamente um tick fixo e devolve o hash SHA-256 pós-tick.
+    /// Registra hook pré-tick. A ordem de registro é a ordem de execução.
+    pub fn add_pre_tick_hook(&mut self, hook: impl PreTickHook + 'static) {
+        self.pre_tick_hooks.push(Box::new(hook));
+    }
+
+    /// Registra hook pós-tick. A ordem de registro é a ordem de execução.
+    pub fn add_post_tick_hook(&mut self, hook: impl PostTickHook + 'static) {
+        self.post_tick_hooks.push(Box::new(hook));
+    }
+
+    /// Cria uma visão imutável do último estado confirmado.
+    pub fn render_snapshot(&self) -> RenderSnapshot {
+        RenderSnapshot::from_world(&self.world)
+    }
+
+    /// Avança um tick transacionalmente e devolve o hash SHA-256 pós-tick.
+    ///
+    /// Ordem determinística: hooks pré-tick por ordem de registro; uma
+    /// integração física; hooks pós-tick por ordem de registro; commit.
+    /// A física opera numa cópia candidata. Qualquer erro (hook ou física)
+    /// descarta essa cópia, sem avançar tick, hash ou histórico do runtime.
     pub fn step(&mut self) -> Result<String, RuntimeError> {
-        let report = self.world.step(1)?;
+        let context = TickContext {
+            tick: self.world.tick().checked_add(1).ok_or_else(|| RuntimeError::Physics {
+                message: "contador de ticks excedido".to_owned(),
+            })?,
+            dt: self.world.dt(),
+            seed: self.world.seed(),
+            previous_state_hash: self.world.state_hash(),
+        };
+        for (index, hook) in self.pre_tick_hooks.iter().enumerate() {
+            hook.before_tick(&context).map_err(|error| RuntimeError::HookFailed {
+                phase: HookPhase::PreTick, hook_index: index, error
+            })?;
+        }
+
+        let mut candidate = self.world.clone();
+        let report = candidate.step(1)?;
         if report.nan_detected {
             return Err(RuntimeError::NonFiniteState);
         }
+        let snapshot = RenderSnapshot::from_world(&candidate);
+        for (index, hook) in self.post_tick_hooks.iter().enumerate() {
+            hook.after_tick(&snapshot).map_err(|error| RuntimeError::HookFailed {
+                phase: HookPhase::PostTick, hook_index: index, error
+            })?;
+        }
+
+        self.world = candidate;
         let hash = report.state_hash;
         self.hash_history.push(hash.clone());
         Ok(hash)
