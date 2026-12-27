@@ -43,6 +43,32 @@ versão maior + ADR, como no IR.
   (`retryable: true` para leituras, `false` para escritas sem chave
   confirmada).
 
+## Limites do servidor local (hardening, issue #67)
+
+Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
+
+- Linha JSON-RPC de até 1 MiB; acima, erro `-32600` com
+  `data.code = INTERNAL_REQUEST_TOO_LARGE` e o servidor segue servindo.
+- `physics_step` de até 100_000 ticks por chamada
+  (`PHYSICS_INVALID_TICKS` acima disso).
+- Scan de projeto de até 10_000 arquivos e 64 MiB somados de documentos
+  (`IR_PROJECT_TOO_LARGE` acima disso).
+- Deadline por chamada: `timeout_ms` da request ou teto interno de 30 s,
+  checado cooperativamente no scan, no despacho e a cada tick; estourar
+  cancela o trabalho com `INTERNAL_TIMEOUT`, não só a resposta.
+- Idempotência de `scene_patch`: teto de 1_024 entradas (evicção da mais
+  antiga) e TTL de 1 h desde a aplicação. A janela de retry segura é o
+  TTL; depois de expirar/evictar, a chave pode ser reusada como nova.
+- Single-writer: escritas são serializadas dentro do processo; não há
+  lock entre processos. A escrita exige contenção na raiz do projeto e
+  recusa symlink em qualquer componente do caminho
+  (`SCENE_WRITE_PATH_UNSAFE`).
+- Campos declarados do IR sem efeito na simulação (shape, material
+  físico, camada de colisão) geram warnings estruturados no
+  `physics_step`, nunca descarte silencioso.
+- Log JSON por chamada de ferramenta em `stderr` (ferramenta, duração,
+  ok/erro, id de correlação, sem payload); `stdout` carrega só JSON-RPC.
+
 ## Erros estruturados
 
 Toda falha e todo diagnóstico usam `schemas/mcp/v1/error.schema.json`:

@@ -10,6 +10,7 @@
 //! (o validador de schema roda offline, com registry embutido).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -105,6 +106,17 @@ impl DocumentKind {
             Some(Self::TestScenario)
         } else {
             None
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Project => 0,
+            Self::Scene => 1,
+            Self::Material => 2,
+            Self::Physics => 3,
+            Self::TestCamera => 4,
+            Self::TestScenario => 5,
         }
     }
 
@@ -229,36 +241,13 @@ pub fn validate_document(kind: DocumentKind, file: &str, value: &Value) -> Vec<D
     if let Some(d) = version_diagnostic(file, value) {
         return vec![d];
     }
-    let registry = match build_registry() {
-        Ok(r) => r,
-        Err(d) => return d,
-    };
-    let schema: Value = match serde_json::from_str(kind.schema_json()) {
-        Ok(s) => s,
-        Err(e) => {
-            return vec![Diagnostic::error(
-                "INTERNAL_SCHEMA_INVALID",
-                file,
-                None,
-                format!("schema embutido nao parseia: {e}"),
-                None,
-            )]
-        }
-    };
-    let validator = match jsonschema::options()
-        .with_registry(&registry)
-        .offline()
-        .build(&schema)
-    {
+    let validator = match cached_validator(kind) {
         Ok(v) => v,
-        Err(e) => {
-            return vec![Diagnostic::error(
-                "INTERNAL_SCHEMA_INVALID",
-                file,
-                None,
-                format!("schema embutido nao compila: {e}"),
-                None,
-            )]
+        Err(mut diagnostics) => {
+            for diagnostic in &mut diagnostics {
+                diagnostic.file = Some(file.to_string());
+            }
+            return diagnostics;
         }
     };
     let mut diagnostics: Vec<Diagnostic> = validator
@@ -324,6 +313,55 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, Vec<Diagnostic>> {
             None,
         )]
     })
+}
+
+/// Registry embutido construído uma única vez por processo (issue #67:
+/// validar documento não pode recompilar os schemas a cada chamada).
+fn cached_registry() -> Result<&'static jsonschema::Registry<'static>, Vec<Diagnostic>> {
+    static REGISTRY: OnceLock<Result<jsonschema::Registry<'static>, Vec<Diagnostic>>> =
+        OnceLock::new();
+    match REGISTRY.get_or_init(build_registry) {
+        Ok(registry) => Ok(registry),
+        Err(diagnostics) => Err(diagnostics.clone()),
+    }
+}
+
+/// Validador compilado por tipo de documento, cacheado com `OnceLock` no
+/// mesmo padrão do registry do MCP.
+fn cached_validator(kind: DocumentKind) -> Result<&'static jsonschema::Validator, Vec<Diagnostic>> {
+    static VALIDATORS: OnceLock<[Result<jsonschema::Validator, Vec<Diagnostic>>; 6]> =
+        OnceLock::new();
+    let validators = VALIDATORS.get_or_init(|| {
+        ALL_KINDS.map(|kind| {
+            let registry = cached_registry()?;
+            let schema: Value = serde_json::from_str(kind.schema_json()).map_err(|e| {
+                vec![Diagnostic::error(
+                    "INTERNAL_SCHEMA_INVALID",
+                    "schemas/ir/v1",
+                    None,
+                    format!("schema embutido nao parseia: {e}"),
+                    None,
+                )]
+            })?;
+            jsonschema::options()
+                .with_registry(registry)
+                .offline()
+                .build(&schema)
+                .map_err(|e| {
+                    vec![Diagnostic::error(
+                        "INTERNAL_SCHEMA_INVALID",
+                        "schemas/ir/v1",
+                        None,
+                        format!("schema embutido nao compila: {e}"),
+                        None,
+                    )]
+                })
+        })
+    });
+    match &validators[kind.index()] {
+        Ok(validator) => Ok(validator),
+        Err(diagnostics) => Err(diagnostics.clone()),
+    }
 }
 
 /// Parse + validação de schema em um passo.
@@ -1007,6 +1045,18 @@ default_target = "linux-x64"
             manifest_path: "project.toml".to_string(),
             manifest,
             documents,
+        }
+    }
+
+    #[test]
+    fn schema_registry_and_validators_are_cached_once() {
+        let first = must(cached_registry());
+        let second = must(cached_registry());
+        assert!(std::ptr::eq(first, second));
+        for kind in ALL_KINDS {
+            let first = must(cached_validator(kind));
+            let second = must(cached_validator(kind));
+            assert!(std::ptr::eq(first, second), "{kind:?}");
         }
     }
 
