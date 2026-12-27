@@ -583,4 +583,119 @@ mod tests {
         let runtime = Runtime::new(Scene::from_entities(vec![entity]), 2, 0.01);
         assert!(runtime.is_ok());
     }
+
+    use super::{HookError, HookPhase, PostTickHook, PreTickHook, RenderSnapshot, TickContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingPre {
+        name: &'static str,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl PreTickHook for RecordingPre {
+        fn before_tick(&self, context: &TickContext) -> Result<(), HookError> {
+            assert_eq!(context.tick(), 1);
+            self.log.borrow_mut().push(self.name);
+            Ok(())
+        }
+    }
+
+    struct RecordingPost {
+        name: &'static str,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl PostTickHook for RecordingPost {
+        fn after_tick(&self, snapshot: &RenderSnapshot) -> Result<(), HookError> {
+            assert_eq!(snapshot.tick(), 1);
+            assert!(snapshot.hash().starts_with("sha256:"));
+            self.log.borrow_mut().push(self.name);
+            Ok(())
+        }
+    }
+
+    struct FailingPost;
+    impl PostTickHook for FailingPost {
+        fn after_tick(&self, _snapshot: &RenderSnapshot) -> Result<(), HookError> {
+            Err(HookError::new("SCRIPT_REJECTED", "intentional test failure"))
+        }
+    }
+
+    struct FailingPre;
+    impl PreTickHook for FailingPre {
+        fn before_tick(&self, _context: &TickContext) -> Result<(), HookError> {
+            Err(HookError::new("SCRIPT_INVALID", "intentional pre failure"))
+        }
+    }
+
+    #[test]
+    fn hooks_execute_in_registration_order_around_physics() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = Runtime::new(scene_with_body(), 41, 0.01).expect("runtime");
+        runtime.add_pre_tick_hook(RecordingPre { name: "pre-a", log: Rc::clone(&log) });
+        runtime.add_pre_tick_hook(RecordingPre { name: "pre-b", log: Rc::clone(&log) });
+        runtime.add_post_tick_hook(RecordingPost { name: "post-a", log: Rc::clone(&log) });
+        runtime.add_post_tick_hook(RecordingPost { name: "post-b", log: Rc::clone(&log) });
+
+        runtime.step().expect("tick");
+        assert_eq!(&*log.borrow(), &["pre-a", "pre-b", "post-a", "post-b"]);
+        assert_eq!(runtime.tick(), 1);
+    }
+
+    #[test]
+    fn post_hook_failure_discards_candidate_tick_and_hash_history() {
+        let mut runtime = Runtime::new(scene_with_body(), 42, 0.01).expect("runtime");
+        let hash_before = runtime.state_hash();
+        runtime.add_post_tick_hook(FailingPost);
+
+        let error = runtime.step().expect_err("post hook must abort");
+        assert!(matches!(error, RuntimeError::HookFailed {
+            phase: HookPhase::PostTick, hook_index: 0, ..
+        }));
+        assert_eq!(error.code(), "RUNTIME_HOOK_FAILED");
+        assert_eq!(runtime.tick(), 0);
+        assert_eq!(runtime.state_hash(), hash_before);
+        assert!(runtime.hash_history().is_empty());
+    }
+
+    #[test]
+    fn pre_hook_failure_aborts_before_physics() {
+        let mut runtime = Runtime::new(scene_with_body(), 43, 0.01).expect("runtime");
+        let hash_before = runtime.state_hash();
+        runtime.add_pre_tick_hook(FailingPre);
+        let error = runtime.step().expect_err("pre hook must abort");
+        assert!(matches!(error, RuntimeError::HookFailed {
+            phase: HookPhase::PreTick, hook_index: 0, ..
+        }));
+        assert_eq!(runtime.tick(), 0);
+        assert_eq!(runtime.state_hash(), hash_before);
+    }
+
+    #[test]
+    fn render_snapshot_is_read_only_stable_and_hashed() {
+        let mut runtime = Runtime::new(scene_with_body(), 44, 0.01).expect("runtime");
+        let before = runtime.render_snapshot();
+        assert_eq!(before.tick(), 0);
+        assert_eq!(before.bodies().len(), 1);
+        assert_eq!(before.bodies()[0].id(), "crate");
+        assert!(before.hash().starts_with("sha256:"));
+        let old_hash = before.hash().to_owned();
+
+        runtime.step().expect("tick");
+        assert_eq!(before.tick(), 0);
+        assert_eq!(before.hash(), old_hash);
+        assert_ne!(runtime.render_snapshot().hash(), old_hash);
+    }
+
+    #[test]
+    fn identical_inputs_and_registered_hooks_produce_identical_hashes() {
+        let mut first = Runtime::new(scene_with_body(), 45, 0.01).expect("first");
+        let mut second = Runtime::new(scene_with_body(), 45, 0.01).expect("second");
+        first.add_pre_tick_hook(RecordingPre { name: "same", log: Rc::new(RefCell::new(Vec::new())) });
+        second.add_pre_tick_hook(RecordingPre { name: "same", log: Rc::new(RefCell::new(Vec::new())) });
+        let first_hashes = first.run(8).expect("first run");
+        let second_hashes = second.run(8).expect("second run");
+        assert_eq!(first_hashes, second_hashes);
+        assert_eq!(first.render_snapshot().hash(), second.render_snapshot().hash());
+    }
+
 }
