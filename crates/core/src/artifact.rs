@@ -171,6 +171,15 @@ impl ArtifactProvenance {
         Ok(Self { identity_version: ARTIFACT_IDENTITY_VERSION, identity, artifact_hash })
     }
 
+    /// Deserialize and validate a manifest, returning a structured contract error.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, ArtifactContractError> {
+        let manifest: Self = serde_json::from_slice(bytes).map_err(|error| {
+            contract_error("ARTIFACT_INVALID_MANIFEST", "manifest", &error.to_string())
+        })?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
     /// Reject incomplete, unsupported, or tampered provenance.
     pub fn validate(&self) -> Result<(), ArtifactContractError> {
         if self.identity_version != ARTIFACT_IDENTITY_VERSION {
@@ -196,12 +205,13 @@ fn validate_file(file: &ArtifactInputFile, field: &str) -> Result<(), ArtifactCo
     validate_non_empty(&file.path, &format!("{field}.path"))?;
     if file.path.starts_with('/')
         || file.path.contains('\\')
+        || file.path.contains(':')
         || file.path.split('/').any(|part| part == ".." || part == "." || part.is_empty())
     {
         return Err(contract_error(
             "ARTIFACT_INVALID_PATH",
             format!("{field}.path"),
-            "path must be relative, use forward slashes, and contain no empty or parent segments",
+            "path must be relative, use forward slashes, and contain no empty, current, or parent segments",
         ));
     }
     validate_digest(&file.sha256, &format!("{field}.sha256"))
@@ -338,8 +348,16 @@ mod tests {
         let manifest = ArtifactProvenance::new(identity())?;
         manifest.validate()?;
         let encoded = serde_json::to_vec(&manifest).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
-        let decoded: ArtifactProvenance = serde_json::from_slice(&encoded).map_err(|error| contract_error("TEST_DESERIALIZATION", "manifest", &error.to_string()))?;
-        decoded.validate()?;
+        let decoded = ArtifactProvenance::from_json(&encoded)?;
+        let mut incomplete_json = serde_json::to_value(&decoded).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
+        if let Some(toolchain) = incomplete_json.get_mut("identity").and_then(|identity| identity.get_mut("toolchain")) {
+            if let Some(object) = toolchain.as_object_mut() {
+                object.remove("checksum");
+            }
+        }
+        let incomplete_bytes = serde_json::to_vec(&incomplete_json).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
+        let parse_error = ArtifactProvenance::from_json(&incomplete_bytes).expect_err("missing manifest field must fail");
+        assert_eq!(parse_error.code, "ARTIFACT_INVALID_MANIFEST");
 
         let mut incomplete = identity();
         incomplete.toolchain.checksum.clear();
@@ -366,6 +384,9 @@ mod tests {
         assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_DIGEST"));
         let mut invalid = identity();
         invalid.source.path = "../outside.glsl".into();
+        assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_PATH"));
+        let mut invalid = identity();
+        invalid.source.path = "C:/absolute.glsl".into();
         assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_PATH"));
     }
 }
