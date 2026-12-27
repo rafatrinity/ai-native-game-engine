@@ -1,0 +1,4 @@
+# baseline visual CPU 16x16 (fatia 1 da #48); mudanca exige revisao explicita
+ci_tier=CPU
+min_mean_luma=0.01
+min_ssim=0.98
