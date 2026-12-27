@@ -50,6 +50,28 @@ impl World {
     /// Cria um novo mundo validando gravidade finita, `dt > 0` finito e
     /// `substeps` no intervalo `1..=64`, com `seed` explícita obrigatória.
     pub fn new(gravity: Vec3, dt: f64, substeps: u32, seed: u64) -> Result<Self, PhysicsError> {
+        Self::validate_config(gravity, dt, substeps)?;
+        Ok(Self {
+            gravity,
+            dt,
+            substeps,
+            seed,
+            rng: DeterministicRng::new(seed),
+            tick: 0,
+            halted: false,
+            bodies: BTreeMap::new(),
+        })
+    }
+
+    /// Valida gravidade, `dt` e substeps sem construir um mundo. É a
+    /// mesma validação aplicada por [`World::new`], separada para quem
+    /// precisa preservar a precedência histórica de erros antes de
+    /// coletar corpos (MCP v1).
+    pub(crate) fn validate_config(
+        gravity: Vec3,
+        dt: f64,
+        substeps: u32,
+    ) -> Result<(), PhysicsError> {
         if !gravity.is_finite() {
             return Err(PhysicsError::InvalidGravity {
                 gravity: gravity.to_array(),
@@ -67,16 +89,7 @@ impl World {
         if !sub_dt.is_finite() || sub_dt <= 0.0 {
             return Err(PhysicsError::InvalidDt { dt });
         }
-        Ok(Self {
-            gravity,
-            dt,
-            substeps,
-            seed,
-            rng: DeterministicRng::new(seed),
-            tick: 0,
-            halted: false,
-            bodies: BTreeMap::new(),
-        })
+        Ok(())
     }
 
     /// Insere um corpo no mundo. Rejeita IDs duplicados com [`PhysicsError::DuplicateBody`].

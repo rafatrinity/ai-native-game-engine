@@ -52,6 +52,15 @@ impl WorldConfig {
         self.substeps = substeps;
         self
     }
+
+    /// Valida gravidade, `dt` e substeps sem montar corpos. A `seed`
+    /// aceita qualquer `u64`. Consumidores que coletam corpos depois
+    /// da configuração (MCP v1) usam isto para manter
+    /// `PHYSICS_INVALID_WORLD` antes de erros de corpo/rotação, sem
+    /// duplicar a construção nem a regra de validação.
+    pub fn validate(&self) -> Result<(), BuildWorldError> {
+        World::validate_config(self.gravity, self.dt, self.substeps).map_err(BuildWorldError::World)
+    }
 }
 
 /// Tipo de corpo declarado no IR, na forma comum aos dois caminhos.
