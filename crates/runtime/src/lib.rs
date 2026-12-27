@@ -87,7 +87,9 @@ impl Runtime {
 
         for entity in &scene.entities {
             for component in &entity.components {
-                let Component::RigidBody { body_type, mass_kg, .. } = component
+                let Component::RigidBody {
+                    body_type, mass_kg, ..
+                } = component
                 else {
                     continue;
                 };
