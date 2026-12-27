@@ -18,6 +18,7 @@
 //! Uma *chamada* que aborta devolve erro e mantém a instância utilizável, mas
 //! **não desfaz** escritas em memória ou globais feitas antes do aborto.
 
+mod binding;
 mod error;
 mod limits;
 mod state;
@@ -26,13 +27,15 @@ mod ticker;
 use std::sync::Arc;
 
 use wasmtime::{
-    Config, Engine, ExternType, FuncType, Instance, Linker, Module, ResourceLimiter, Store, Trap,
+    Caller, Config, Engine, ExternType, Instance, Linker, Module, ResourceLimiter, Store, Trap,
     ValType,
 };
 
+pub use binding::{Impulse, TickContext, MAX_IMPULSE};
 pub use error::ScriptError;
 pub use limits::{Limits, MAX_MEMORY_BYTES, MAX_TABLE_ELEMENTS};
 
+use binding::BindingState;
 use state::StateRegion;
 use ticker::Ticker;
 
@@ -47,6 +50,7 @@ pub const ABI_VERSION: i32 = 1;
 struct Guard {
     max_memory_bytes: usize,
     violation: Option<ScriptError>,
+    binding: BindingState,
 }
 
 impl Guard {
@@ -153,15 +157,41 @@ impl ScriptHost {
         check_imports(&module)?;
 
         let mut linker: Linker<Guard> = Linker::new(&self.engine);
-        linker
-            .func_wrap(ABI_IMPORT.0, ABI_IMPORT.1, || ABI_VERSION)
-            .map_err(|error| ScriptError::HostInit {
+        let wrap = |result: wasmtime::Result<&mut Linker<Guard>>| -> Result<(), ScriptError> {
+            result.map(|_| ()).map_err(|error| ScriptError::HostInit {
                 reason: format!("{error:#}"),
-            })?;
+            })
+        };
+        wrap(linker.func_wrap(ABI_IMPORT.0, ABI_IMPORT.1, || ABI_VERSION))?;
+        wrap(
+            linker.func_wrap("engine_v1", "tick", |caller: Caller<'_, Guard>| {
+                i32::try_from(caller.data().binding.context.tick).unwrap_or(i32::MAX)
+            }),
+        )?;
+        wrap(
+            linker.func_wrap("engine_v1", "entity_count", |caller: Caller<'_, Guard>| {
+                i32::try_from(caller.data().binding.context.positions.len()).unwrap_or(i32::MAX)
+            }),
+        )?;
+        wrap(linker.func_wrap(
+            "engine_v1",
+            "position",
+            |caller: Caller<'_, Guard>, index: i32, axis: i32| {
+                caller.data().binding.position(index, axis)
+            },
+        ))?;
+        wrap(linker.func_wrap(
+            "engine_v1",
+            "apply_impulse",
+            |mut caller: Caller<'_, Guard>, index: i32, x: f64, y: f64, z: f64| {
+                caller.data_mut().binding.apply_impulse(index, x, y, z)
+            },
+        ))?;
 
         let guard = Guard {
             max_memory_bytes: self.limits.max_memory_bytes,
             violation: None,
+            binding: BindingState::default(),
         };
         let mut store = Store::new(&self.engine, guard);
         store.limiter(|guard| guard);
@@ -263,6 +293,28 @@ impl ScriptInstance {
             })
         })
     }
+
+    /// Executa o export `on_tick: (i32) -> i32` com o binding ativo.
+    ///
+    /// Devolve os impulsos aceitos somente em sucesso; erro descarta
+    /// todos (sem avanço parcial).
+    ///
+    /// # Errors
+    /// Export ausente, violação de limite ou trap.
+    pub fn run_tick(&mut self, context: TickContext) -> Result<Vec<Impulse>, ScriptError> {
+        let tick = i32::try_from(context.tick).unwrap_or(i32::MAX);
+        self.store.data_mut().binding = BindingState {
+            context,
+            impulses: Vec::new(),
+        };
+        match self.call("on_tick", tick) {
+            Ok(_) => Ok(std::mem::take(&mut self.store.data_mut().binding.impulses)),
+            Err(error) => {
+                self.store.data_mut().binding.impulses.clear();
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Renova fuel, prazo e registro de violação antes de executar código guest.
@@ -306,13 +358,27 @@ fn check_imports(module: &Module) -> Result<(), ScriptError> {
     for import in module.imports() {
         let namespace = import.module().to_owned();
         let name = import.name().to_owned();
-        if (import.module(), import.name()) != ABI_IMPORT {
+        let expected: Option<(&[ValType], &[ValType])> = match (import.module(), import.name()) {
+            ("engine_v1", "abi_version" | "tick" | "entity_count") => Some((&[], &[ValType::I32])),
+            ("engine_v1", "position") => Some((&[ValType::I32, ValType::I32], &[ValType::F64])),
+            ("engine_v1", "apply_impulse") => Some((
+                &[ValType::I32, ValType::F64, ValType::F64, ValType::F64],
+                &[ValType::I32],
+            )),
+            _ => None,
+        };
+        let Some((params, results)) = expected else {
             return Err(ScriptError::ForbiddenImport {
                 module: namespace,
                 name,
             });
-        }
-        if !matches!(import.ty(), ExternType::Func(ty) if is_nullary_i32(&ty)) {
+        };
+        let signature_ok = matches!(import.ty(), ExternType::Func(ty)
+            if ty.params().len() == params.len()
+                && ty.results().len() == results.len()
+                && ty.params().zip(params).all(|(a, b)| a.matches(b))
+                && ty.results().zip(results).all(|(a, b)| a.matches(b)));
+        if !signature_ok {
             return Err(ScriptError::ImportMismatch {
                 module: namespace,
                 name,
@@ -320,9 +386,4 @@ fn check_imports(module: &Module) -> Result<(), ScriptError> {
         }
     }
     Ok(())
-}
-
-fn is_nullary_i32(ty: &FuncType) -> bool {
-    let mut results = ty.results();
-    ty.params().len() == 0 && matches!((results.next(), results.next()), (Some(ValType::I32), None))
 }
