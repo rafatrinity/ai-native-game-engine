@@ -57,12 +57,13 @@ Implementação: `crates/core/src/artifact.rs`.
 - `ArtifactProvenance::from_json(bytes)`: desserializa e valida, convertendo falhas de parsing em erro estruturado.
 - `ArtifactProvenance::validate()`: rejeita versão, identidade ou hash inconsistentes.
 
-Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_INVALID_DIGEST`, `ARTIFACT_INVALID_PATH`, `ARTIFACT_DUPLICATE_INCLUDE`, `ARTIFACT_DUPLICATE_DEPENDENCY`, `ARTIFACT_UNSUPPORTED_IDENTITY_VERSION` e `ARTIFACT_PROVENANCE_HASH_MISMATCH`.
+Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_INVALID_MANIFEST`, `ARTIFACT_INVALID_DIGEST`, `ARTIFACT_INVALID_PATH`, `ARTIFACT_DUPLICATE_INCLUDE`, `ARTIFACT_DUPLICATE_DEPENDENCY`, `ARTIFACT_UNSUPPORTED_IDENTITY_VERSION` e `ARTIFACT_PROVENANCE_HASH_MISMATCH`.
 
 ## Verificações
 
 `cargo test -p engine-core` cobre:
 - mudança independente dos componentes de identidade;
+- golden hash estático para congelar a codificação canônica v1;
 - invariância à ordem de includes e defines;
 - invariância à ordem de dependências e rejeição de duplicatas;
 - round-trip de serialização do manifesto;
