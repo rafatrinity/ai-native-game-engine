@@ -1,9 +1,22 @@
 //! Núcleo MCP v1 local: despacho validado e transporte JSON-RPC 2.0 por stdio.
+//!
+//! Limites de hardening (issue #67, sem mudar o schema v1): linha stdio de
+//! até 1 MiB, `physics_step` de até 100_000 ticks, scan de projeto de até
+//! 10_000 arquivos e 64 MiB somados, e deadline por chamada (`timeout_ms`
+//! da request ou teto interno de 30 s) checado cooperativamente no scan, no
+//! despacho e a cada tick da simulação. Estourar o deadline cancela o
+//! trabalho com `INTERNAL_TIMEOUT`, não só a resposta. O servidor é
+//! single-writer: escritas são serializadas neste processo (ver
+//! `scene_patch`); não há lock entre processos. Cada chamada de ferramenta
+//! gera uma linha de log JSON em `stderr` (ferramenta, duração, ok/erro, id
+//! de correlação, sem payload); `stdout` carrega só JSON-RPC.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments};
 use engine_physics::{sha256_prefixed, Body, BodyId, Vec3, World};
@@ -25,6 +38,106 @@ const PATCH_REQUEST: &str = include_str!("../../../schemas/mcp/v1/scene-patch.re
 const PATCH_RESPONSE: &str =
     include_str!("../../../schemas/mcp/v1/scene-patch.response.schema.json");
 const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
+
+/// Teto de bytes por linha do transporte stdio (sem o `\n`).
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Teto de ticks por chamada de `physics_step`.
+const MAX_TICKS: u64 = 100_000;
+/// Teto de arquivos encontrados no scan de um projeto.
+const MAX_SCAN_FILES: usize = 10_000;
+/// Teto de bytes somados dos documentos lidos no scan de um projeto.
+const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Deadline interno quando a request não traz `timeout_ms`.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Relógio monotônico do transporte (exceção documentada em
+/// `crates/mcp/clippy.toml`): só mede deadline/TTL/duração de log e
+/// nunca entra em simulação, hash ou estado persistido.
+type Clock = std::time::Instant;
+
+/// Deadline cooperativo de uma chamada: os pontos de checagem chamam
+/// [`Deadline::check`] e abortam com `INTERNAL_TIMEOUT` ao estourar.
+#[derive(Debug, Clone)]
+struct Deadline {
+    end: Clock,
+    /// Gancho determinístico de teste: conta checagens bem-sucedidas e,
+    /// com orçamento, faz a checagem seguinte ao orçamento estourar como
+    /// se o relógio tivesse vencido naquele ponto — sem depender de
+    /// timing real para provar cancelamento no meio do trabalho.
+    #[cfg(test)]
+    check_hook: Option<TestCheckHook>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestCheckHook {
+    successes: std::sync::Arc<AtomicU64>,
+    budget: Option<u64>,
+}
+
+impl Deadline {
+    fn from_request(request: &Value) -> Self {
+        let timeout = request
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
+        Self {
+            end: Clock::now() + timeout,
+            #[cfg(test)]
+            check_hook: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn expired() -> Self {
+        Self {
+            end: Clock::now() - Duration::from_millis(1),
+            check_hook: None,
+        }
+    }
+
+    /// Deadline que só vence pelo orçamento de checagens: as primeiras
+    /// `budget` checagens passam (ou todas, sem orçamento) e a seguinte
+    /// estoura. Devolve o contador de checagens bem-sucedidas.
+    #[cfg(test)]
+    fn counting(budget: Option<u64>) -> (Self, std::sync::Arc<AtomicU64>) {
+        let successes = std::sync::Arc::new(AtomicU64::new(0));
+        let deadline = Self {
+            end: Clock::now() + DEFAULT_TIMEOUT,
+            check_hook: Some(TestCheckHook {
+                successes: std::sync::Arc::clone(&successes),
+                budget,
+            }),
+        };
+        (deadline, successes)
+    }
+
+    fn check(&self) -> Result<(), ToolError> {
+        #[cfg(test)]
+        let budget_exceeded = self.check_hook.as_ref().is_some_and(|hook| {
+            let done = hook.successes.load(Ordering::Relaxed);
+            if hook.budget.is_some_and(|budget| done >= budget) {
+                true
+            } else {
+                hook.successes.store(done + 1, Ordering::Relaxed);
+                false
+            }
+        });
+        #[cfg(not(test))]
+        let budget_exceeded = false;
+        if budget_exceeded || Clock::now() >= self.end {
+            let mut error = ToolError::new(
+                "INTERNAL_TIMEOUT",
+                "A chamada excedeu o deadline (timeout_ms ou teto interno de 30 s) e foi cancelada.",
+                Some("Reduza o trabalho (ticks/scan) ou aumente timeout_ms."),
+            );
+            error.retryable = true;
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// Erro MCP estruturado, com todos os campos obrigatórios do contrato.
 #[derive(Debug, Clone)]
@@ -213,10 +326,11 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         ));
     }
     validate_schema(request_schema, &request).map_err(error_value)?;
+    let deadline = Deadline::from_request(&request);
     let response = match name {
-        "project_validate" => project_validate(&request),
-        "physics_step" => physics_step(&request),
-        "scene_patch" => scene_patch::scene_patch(&request),
+        "project_validate" => project_validate(&request, &deadline),
+        "physics_step" => physics_step(&request, &deadline),
+        "scene_patch" => scene_patch::scene_patch(&request, &deadline),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
             "Ferramenta desconhecida.",
@@ -277,8 +391,44 @@ fn project_root(value: &str) -> Result<PathBuf, ToolError> {
     Ok(root)
 }
 
-fn scan(root: &Path, dir: &Path, raw: &mut BTreeMap<String, Vec<u8>>) -> Result<(), ToolError> {
+/// Tetos do scan; parametrizáveis para teste negativo sem criar 10_001
+/// arquivos nem 64 MiB de fixture.
+#[derive(Debug, Clone, Copy)]
+struct ScanLimits {
+    max_files: usize,
+    max_bytes: u64,
+}
+
+const SCAN_LIMITS: ScanLimits = ScanLimits {
+    max_files: MAX_SCAN_FILES,
+    max_bytes: MAX_SCAN_BYTES,
+};
+
+#[derive(Debug, Default)]
+struct ScanBudget {
+    files: usize,
+    bytes: u64,
+}
+
+fn project_too_large(what: &str) -> ToolError {
+    ToolError::new(
+        "IR_PROJECT_TOO_LARGE",
+        format!("Scan do projeto excedeu o teto de {what}."),
+        Some("Reduza o projeto ou remova arquivos/documentos do diretório."),
+    )
+    .pointer("/project_path")
+}
+
+fn scan(
+    root: &Path,
+    dir: &Path,
+    raw: &mut BTreeMap<String, Vec<u8>>,
+    limits: ScanLimits,
+    budget: &mut ScanBudget,
+    deadline: &Deadline,
+) -> Result<(), ToolError> {
     for entry in fs::read_dir(dir).map_err(io_error)? {
+        deadline.check()?;
         let entry = entry.map_err(io_error)?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
@@ -286,25 +436,56 @@ fn scan(root: &Path, dir: &Path, raw: &mut BTreeMap<String, Vec<u8>>) -> Result<
             continue;
         }
         if metadata.is_dir() {
-            scan(root, &path, raw)?;
+            scan(root, &path, raw, limits, budget, deadline)?;
         } else if metadata.is_file() {
+            budget.files += 1;
+            if budget.files > limits.max_files {
+                return Err(project_too_large(&format!("{} arquivos", limits.max_files)));
+            }
             let rel = path
                 .strip_prefix(root)
                 .map_err(io_error)?
                 .to_string_lossy()
                 .replace('\\', "/");
             if rel == "project.toml" || DocumentKind::from_path(&rel).is_some() {
-                raw.insert(rel, fs::read(path).map_err(io_error)?);
+                // Leitura limitada de verdade: no máximo o orçamento
+                // restante + 1 byte entra em memória, então um arquivo
+                // gigante (ou que cresceu após o metadata) é recusado
+                // sem leitura integral.
+                let remaining = limits.max_bytes.saturating_sub(budget.bytes);
+                let file = fs::File::open(&path).map_err(io_error)?;
+                let mut content = Vec::new();
+                file.take(remaining.saturating_add(1))
+                    .read_to_end(&mut content)
+                    .map_err(io_error)?;
+                if content.len() as u64 > remaining {
+                    return Err(project_too_large(&format!(
+                        "{} bytes somados de documentos",
+                        limits.max_bytes
+                    )));
+                }
+                budget.bytes = budget.bytes.saturating_add(content.len() as u64);
+                raw.insert(rel, content);
             }
         }
     }
     Ok(())
 }
 
-fn load_project(path: &str) -> Result<Loaded, ToolError> {
+fn load_project(path: &str, deadline: &Deadline) -> Result<Loaded, ToolError> {
+    load_project_with_limits(path, deadline, SCAN_LIMITS)
+}
+
+fn load_project_with_limits(
+    path: &str,
+    deadline: &Deadline,
+    limits: ScanLimits,
+) -> Result<Loaded, ToolError> {
+    deadline.check()?;
     let root = project_root(path)?;
     let mut raw = BTreeMap::new();
-    scan(&root, &root, &mut raw)?;
+    let mut budget = ScanBudget::default();
+    scan(&root, &root, &mut raw, limits, &mut budget, deadline)?;
     let manifest_bytes = raw.get("project.toml").ok_or_else(|| {
         ToolError::new(
             "IR_PROJECT_MANIFEST_MISSING",
@@ -389,12 +570,13 @@ fn hash_project(raw: &BTreeMap<String, Vec<u8>>) -> String {
     sha256_prefixed(&bytes)
 }
 
-fn project_validate(request: &Value) -> Result<Value, ToolError> {
+fn project_validate(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let path = request
         .get("project_path")
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::new("IR_INVALID_PROJECT_PATH", "project_path ausente.", None))?;
-    let loaded = load_project(path)?;
+    let loaded = load_project(path, deadline)?;
+    deadline.check()?;
     let mut diagnostics = loaded.diagnostics.clone();
     if request.get("strict").and_then(Value::as_bool) == Some(true) {
         for d in &mut diagnostics {
@@ -481,7 +663,7 @@ fn vec3(
     Ok(Vec3::new(v[0], v[1], v[2]))
 }
 
-fn physics_step(request: &Value) -> Result<Value, ToolError> {
+fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let path = request
         .get("project_path")
         .and_then(Value::as_str)
@@ -528,6 +710,15 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
             None,
         ));
     }
+    if ticks > MAX_TICKS {
+        return Err(ToolError::new(
+            "PHYSICS_INVALID_TICKS",
+            format!("ticks excede o teto de {MAX_TICKS} por chamada."),
+            Some("Divida a simulação em chamadas de até 100000 ticks."),
+        )
+        .pointer("/ticks"));
+    }
+    deadline.check()?;
     if request
         .get("inputs")
         .and_then(Value::as_array)
@@ -539,7 +730,7 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
             Some("Omita inputs ou envie array vazio."),
         ));
     }
-    let loaded = load_project(path)?;
+    let loaded = load_project(path, deadline)?;
     if let Some(d) = loaded
         .diagnostics
         .iter()
@@ -612,6 +803,9 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
     let mut world = World::new(gravity, dt, substeps, seed)
         .map_err(|e| ToolError::new("PHYSICS_INVALID_WORLD", e.to_string(), None))?;
     let mut rotations: BTreeMap<String, Value> = BTreeMap::new();
+    // Campos declarados do rigid_body sem efeito nesta fatia viram warning
+    // estruturado (espelha os warnings do runtime), nunca descarte silencioso.
+    let mut warnings: Vec<Value> = Vec::new();
     let entities = scene
         .get("entities")
         .and_then(Value::as_array)
@@ -624,9 +818,38 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
             .get("components")
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice);
-        for component in components {
+        for (component_index, component) in components.iter().enumerate() {
             if component.get("type").and_then(Value::as_str) != Some("rigid_body") {
                 continue;
+            }
+            let component_pointer =
+                format!("/entities/{entity_index}/components/{component_index}");
+            for (field, code, message) in [
+                (
+                    "shape",
+                    "PHYSICS_SHAPE_POINT_APPROXIMATION",
+                    "shape declarado é simulado como ponto; colisão ainda não tem efeito",
+                ),
+                (
+                    "physics_material",
+                    "PHYSICS_MATERIAL_IGNORED",
+                    "physics_material declarado ainda não tem efeito na simulação",
+                ),
+                (
+                    "collision_layer",
+                    "PHYSICS_COLLISION_LAYER_IGNORED",
+                    "collision_layer declarada ainda não tem efeito na simulação",
+                ),
+            ] {
+                if component.get(field).is_some_and(|v| !v.is_null()) {
+                    warnings.push(json!({
+                        "code": code, "severity": "warning", "file": scene_path,
+                        "line": null, "json_pointer": format!("{component_pointer}/{field}"),
+                        "message": format!("Entidade '{id}': {message}."),
+                        "suggestion": "O campo é aceito pelo IR, mas não altera o resultado até a colisão mínima (C1).",
+                        "retryable": false
+                    }));
+                }
             }
             let body_type = component
                 .get("body_type")
@@ -701,9 +924,29 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
             Some("Adicione ao menos uma entidade com componente rigid_body."),
         ));
     }
-    let report = world
-        .step(ticks)
-        .map_err(|e| ToolError::new("PHYSICS_STEP_FAILED", e.to_string(), None))?;
+    // Um tick por vez para o deadline cancelar o trabalho de fato, não só a
+    // resposta. O resultado é idêntico a `step(ticks)`: mesma integração,
+    // mesmo halt em NaN com ticks_simulated até a falha.
+    let mut ticks_simulated = 0_u64;
+    let mut nan_detected = false;
+    let mut step_diagnostics = Vec::new();
+    for _ in 0..ticks {
+        deadline.check()?;
+        let report = world
+            .step(1)
+            .map_err(|e| ToolError::new("PHYSICS_STEP_FAILED", e.to_string(), None))?;
+        ticks_simulated += report.ticks_simulated;
+        if report.nan_detected {
+            nan_detected = true;
+            step_diagnostics = report.diagnostics;
+        }
+        // Deadline que vence durante o tick cancela aqui, não devolve
+        // sucesso parcial nem espera o próximo tick para ser notado.
+        deadline.check()?;
+        if nan_detected {
+            break;
+        }
+    }
     let entities: Vec<Value> = world
         .bodies()
         .iter()
@@ -722,24 +965,95 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
         hash_input.extend_from_slice(rotation.to_string().as_bytes());
     }
     let state_hash = sha256_prefixed(&hash_input);
-    let diagnostics:Vec<Value>=report.diagnostics.iter().map(|d|json!({
-        "code":d.code,"severity":"error","file":null,"line":null,"json_pointer":null,
-        "message":d.message,"suggestion":"Reduza dt ou corrija o estado inicial do corpo.","retryable":false
-    })).collect();
-    let mut response = json!({"state_hash":state_hash,"ticks_simulated":report.ticks_simulated,"nan_detected":report.nan_detected,"diagnostics":diagnostics});
-    if !report.nan_detected {
+    let mut diagnostics: Vec<Value> = step_diagnostics
+        .iter()
+        .map(|d| {
+            json!({
+                "code":d.code,"severity":"error","file":null,"line":null,"json_pointer":null,
+                "message":d.message,"suggestion":"Reduza dt ou corrija o estado inicial do corpo.","retryable":false
+            })
+        })
+        .collect();
+    diagnostics.extend(warnings);
+    let mut response = json!({"state_hash":state_hash,"ticks_simulated":ticks_simulated,"nan_detected":nan_detected,"diagnostics":diagnostics});
+    if !nan_detected {
         response["entities"] = json!(entities);
     }
+    // Última checagem antes do sucesso: montar entidades/hash também
+    // consome o orçamento da chamada.
+    deadline.check()?;
     Ok(response)
 }
 
-/// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio nem rede.
-pub fn serve_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> std::io::Result<()> {
+enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+/// Lê uma linha com teto de [`MAX_LINE_BYTES`] antes do parse: acima do teto
+/// descarta até o `\n` sem acumular, para a próxima linha seguir servível.
+fn read_line_limited<R: BufRead>(reader: &mut R) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut too_large = false;
     loop {
-        let mut buf = Vec::new();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if too_large {
+                LineRead::TooLarge
+            } else if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line(buf)
+            });
         }
+        let (take, done) = match chunk.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index, true),
+            None => (chunk.len(), false),
+        };
+        if !too_large {
+            if buf.len() + take > MAX_LINE_BYTES {
+                too_large = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(if done { take + 1 } else { take });
+        if done {
+            return Ok(if too_large {
+                LineRead::TooLarge
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+    }
+}
+
+/// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio nem rede. Log de chamada
+/// vai para `stderr`; `writer` (stdout) carrega só JSON-RPC.
+pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<()> {
+    let stderr = io::stderr();
+    serve_stdio_with_log(reader, writer, stderr.lock())
+}
+
+fn serve_stdio_with_log<R: BufRead, W: Write, L: Write>(
+    mut reader: R,
+    mut writer: W,
+    mut log: L,
+) -> io::Result<()> {
+    loop {
+        let buf = match read_line_limited(&mut reader)? {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let value = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":format!("Invalid Request: line exceeds {MAX_LINE_BYTES} bytes"),"data":{"code":"INTERNAL_REQUEST_TOO_LARGE","limit_bytes":MAX_LINE_BYTES}}});
+                serde_json::to_writer(&mut writer, &value)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+            LineRead::Line(buf) => buf,
+        };
         let line = match std::str::from_utf8(&buf) {
             Ok(text) => text,
             Err(_) => {
@@ -754,7 +1068,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> std::i
             continue;
         }
         let response = match serde_json::from_str::<Value>(line) {
-            Ok(message) => rpc(message),
+            Ok(message) => rpc(message, &mut log),
             Err(error) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {error}")}}),
             ),
@@ -768,7 +1082,14 @@ pub fn serve_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> std::i
     Ok(())
 }
 
-fn rpc(message: Value) -> Option<Value> {
+/// Id de correlação opaco gerado pelo servidor: o id JSON-RPC é do
+/// cliente e pode conter qualquer string, então nunca vai para o log.
+fn next_correlation_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("srv-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn rpc<L: Write>(message: Value, log: &mut L) -> Option<Value> {
     let id = message.get("id").cloned();
     if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         || message.get("method").and_then(Value::as_str).is_none()
@@ -800,7 +1121,20 @@ fn rpc(message: Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match dispatch_tool(name, args) {
+            let started = Clock::now();
+            let outcome = dispatch_tool(name, args);
+            // Log JSON por chamada em stderr: sem payload nem segredos.
+            let entry = json!({
+                "event": "mcp_tool_call",
+                "tool": name,
+                "correlation_id": next_correlation_id(),
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "ok": outcome.is_ok(),
+                "error_code": outcome.as_ref().err().and_then(|e| e.get("code").cloned()),
+            });
+            let _ = writeln!(log, "{entry}");
+            let _ = log.flush();
+            match outcome {
                 Ok(value) => Ok(
                     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false}),
                 ),
@@ -1276,5 +1610,285 @@ mod tests {
         assert_eq!(lines[0]["error"]["code"], -32700);
         assert_eq!(lines[1]["error"]["code"], -32602);
         assert!(lines[2]["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn hardening_limits_match_the_spec() {
+        assert_eq!(MAX_LINE_BYTES, 1024 * 1024);
+        assert_eq!(MAX_TICKS, 100_000);
+        assert_eq!(MAX_SCAN_FILES, 10_000);
+        assert_eq!(MAX_SCAN_BYTES, 64 * 1024 * 1024);
+        assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn oversized_stdio_line_errors_without_killing_the_server() {
+        let mut input = vec![b'x'; MAX_LINE_BYTES + 1];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}\n");
+        let mut output = Vec::new();
+        let mut log = Vec::new();
+        assert!(serve_stdio_with_log(Cursor::new(input), &mut output, &mut log).is_ok());
+        let text = String::from_utf8(output).unwrap_or_default();
+        let lines: Vec<Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert_eq!(
+            lines[0]["error"]["data"]["code"],
+            "INTERNAL_REQUEST_TOO_LARGE"
+        );
+        assert_eq!(lines[0]["error"]["data"]["limit_bytes"], MAX_LINE_BYTES);
+        assert_eq!(lines[1]["id"], 9);
+        assert!(lines[1]["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn ticks_above_the_cap_fail_before_loading_the_project() {
+        let error = dispatch_tool(
+            "physics_step",
+            json!({"contract_version":1,"project_path":".mcp-no-such-project","scene_id":"main_hall","seed":1,"dt":0.01,"ticks":MAX_TICKS + 1}),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(error["code"], "PHYSICS_INVALID_TICKS");
+        assert_eq!(error["json_pointer"], "/ticks");
+        assert!(validate_schema(MCP_ERROR, &error).is_ok());
+    }
+
+    #[test]
+    fn scan_file_and_byte_caps_fail_closed() {
+        let (dir, root, _cleanup) = test_project();
+        let deadline = Deadline::from_request(&json!({}));
+        let by_files = load_project_with_limits(
+            &dir,
+            &deadline,
+            ScanLimits {
+                max_files: 2,
+                max_bytes: MAX_SCAN_BYTES,
+            },
+        )
+        .err();
+        assert_eq!(
+            by_files.as_ref().map(|e| e.code.as_ref()),
+            Some("IR_PROJECT_TOO_LARGE")
+        );
+        // Arquivo não-IR também conta para o teto de arquivos do scan.
+        assert!(fs::write(root.join("notes.txt"), "x").is_ok());
+        let by_files_with_notes = load_project_with_limits(
+            &dir,
+            &deadline,
+            ScanLimits {
+                max_files: 3,
+                max_bytes: MAX_SCAN_BYTES,
+            },
+        )
+        .err();
+        assert_eq!(
+            by_files_with_notes.as_ref().map(|e| e.code.as_ref()),
+            Some("IR_PROJECT_TOO_LARGE")
+        );
+        let by_bytes = load_project_with_limits(
+            &dir,
+            &deadline,
+            ScanLimits {
+                max_files: MAX_SCAN_FILES,
+                max_bytes: 16,
+            },
+        )
+        .err();
+        assert_eq!(
+            by_bytes.as_ref().map(|e| e.code.as_ref()),
+            Some("IR_PROJECT_TOO_LARGE")
+        );
+        assert!(load_project_with_limits(&dir, &deadline, SCAN_LIMITS).is_ok());
+    }
+
+    #[test]
+    fn scan_read_is_bounded_by_the_remaining_budget() {
+        let (dir, root, _cleanup) = test_project();
+        // Documento esparso de 4 GiB: leitura integral alocaria 4 GiB;
+        // com take(orçamento restante + 1) a recusa lê só o teto.
+        let big = root.join("big.scene.json");
+        let file = fs::File::create(&big);
+        assert!(file.is_ok());
+        if let Ok(file) = file {
+            assert!(file.set_len(4 * 1024 * 1024 * 1024).is_ok());
+        }
+        let deadline = Deadline::from_request(&json!({}));
+        let error = load_project_with_limits(
+            &dir,
+            &deadline,
+            ScanLimits {
+                max_files: MAX_SCAN_FILES,
+                max_bytes: 1024,
+            },
+        )
+        .err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("IR_PROJECT_TOO_LARGE")
+        );
+    }
+
+    #[test]
+    fn expired_deadline_cancels_dispatch_and_simulation() {
+        let (dir, _root, _cleanup) = test_project();
+        let expired = Deadline::expired();
+        let validate_error =
+            project_validate(&json!({"contract_version":1,"project_path":dir}), &expired).err();
+        assert_eq!(
+            validate_error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
+        assert_eq!(validate_error.as_ref().map(|e| e.retryable), Some(true));
+        let step_error = physics_step(
+            &json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":1,"dt":0.01,"ticks":10}),
+            &expired,
+        )
+        .err();
+        assert_eq!(
+            step_error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
+        // timeout_ms explícito vira o deadline da chamada.
+        let from_request = Deadline::from_request(&json!({"timeout_ms": 5}));
+        assert!(from_request.end <= Clock::now() + Duration::from_millis(5));
+    }
+
+    #[test]
+    fn deadline_expiring_during_simulation_cancels_before_completion() {
+        let (dir, _root, _cleanup) = test_project();
+        let request = |ticks: u64| json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":1,"dt":0.01,"ticks":ticks});
+        // Calibra quantas checagens uma simulação completa de 3 ticks faz;
+        // com esse orçamento numa de 10 ticks, o deadline vence no meio
+        // da simulação (prefixo idêntico), não antes dela começar.
+        let (calibration, successes) = Deadline::counting(None);
+        assert!(physics_step(&request(3), &calibration).is_ok());
+        let complete_checks = successes.load(Ordering::Relaxed);
+        assert!(complete_checks > 0);
+        let (mid_simulation, mid_successes) = Deadline::counting(Some(complete_checks));
+        let error = physics_step(&request(10), &mid_simulation).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
+        // Orçamento consumido por inteiro e mesmo assim abortou: não
+        // completou os 10 ticks nem devolveu sucesso parcial.
+        assert_eq!(mid_successes.load(Ordering::Relaxed), complete_checks);
+        // Orçamento uma checagem menor que o total de 1 tick: vence na
+        // checagem pós-tick/final, antes de retornar sucesso.
+        let (one_tick, one_successes) = Deadline::counting(None);
+        assert!(physics_step(&request(1), &one_tick).is_ok());
+        let one_tick_checks = one_successes.load(Ordering::Relaxed);
+        let (last_check, _) = Deadline::counting(Some(one_tick_checks - 1));
+        let error = physics_step(&request(1), &last_check).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
+    }
+
+    #[test]
+    fn physics_step_warns_about_ignored_declared_fields() {
+        let (dir, root, _cleanup) = test_project();
+        // O fixture declara shape; material/camada exigem declaração no
+        // documento de física para o projeto continuar válido.
+        let physics = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60},"materials":[{"id":"default","friction":0.6,"restitution":0.1}],"layers":[{"id":"characters","collides_with":["characters"]}]}"#;
+        assert!(fs::write(root.join("world.physics.json"), physics).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,1.0,0.0],"rotation":[0.0,0.0,0.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5},"physics_material":"default","collision_layer":"characters"}]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), scene).is_ok());
+        let response = dispatch_tool(
+            "physics_step",
+            json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":42,"dt":0.0166667,"ticks":4}),
+        )
+        .unwrap_or(Value::Null);
+        let diagnostics = response["diagnostics"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let codes: Vec<&str> = diagnostics
+            .iter()
+            .filter_map(|d| d["code"].as_str())
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "PHYSICS_SHAPE_POINT_APPROXIMATION",
+                "PHYSICS_MATERIAL_IGNORED",
+                "PHYSICS_COLLISION_LAYER_IGNORED"
+            ],
+            "{response}"
+        );
+        assert!(diagnostics
+            .iter()
+            .all(|d| d["severity"] == "warning" && validate_schema(MCP_ERROR, d).is_ok()));
+        assert_eq!(
+            diagnostics[0]["json_pointer"],
+            "/entities/0/components/0/shape"
+        );
+    }
+
+    #[test]
+    fn tool_call_log_is_json_on_stderr_and_stdout_stays_jsonrpc() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{\"contract_version\":1,\"idempotency_key\":\"segredo-nao-logar\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}\n"
+        );
+        let mut output = Vec::new();
+        let mut log = Vec::new();
+        assert!(serve_stdio_with_log(Cursor::new(input), &mut output, &mut log).is_ok());
+        let stdout = String::from_utf8(output).unwrap_or_default();
+        let stdout_lines: Vec<Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+            .collect();
+        assert_eq!(stdout_lines.len(), 2);
+        assert!(stdout_lines.iter().all(|v| v["jsonrpc"] == "2.0"));
+        let stderr = String::from_utf8(log).unwrap_or_default();
+        assert!(!stderr.contains("segredo-nao-logar"), "{stderr}");
+        let log_lines: Vec<Value> = stderr
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+            .collect();
+        assert_eq!(log_lines.len(), 1, "{stderr}");
+        assert_eq!(log_lines[0]["event"], "mcp_tool_call");
+        assert_eq!(log_lines[0]["tool"], "scene_patch");
+        let correlation = log_lines[0]["correlation_id"].as_str().unwrap_or_default();
+        assert!(correlation.starts_with("srv-"), "{correlation}");
+        assert_eq!(log_lines[0]["ok"], false);
+        assert!(log_lines[0]["error_code"].is_string());
+        assert!(log_lines[0]["duration_ms"].is_u64());
+    }
+
+    #[test]
+    fn client_rpc_id_never_reaches_the_stderr_log() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"segredo-id-do-cliente\",\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{\"contract_version\":1}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"outro-segredo\",\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{\"contract_version\":1}}}\n"
+        );
+        let mut output = Vec::new();
+        let mut log = Vec::new();
+        assert!(serve_stdio_with_log(Cursor::new(input), &mut output, &mut log).is_ok());
+        let stderr = String::from_utf8(log).unwrap_or_default();
+        assert!(!stderr.contains("segredo-id-do-cliente"), "{stderr}");
+        assert!(!stderr.contains("outro-segredo"), "{stderr}");
+        let log_lines: Vec<Value> = stderr
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+            .collect();
+        assert_eq!(log_lines.len(), 2, "{stderr}");
+        let first = log_lines[0]["correlation_id"].as_str().unwrap_or_default();
+        let second = log_lines[1]["correlation_id"].as_str().unwrap_or_default();
+        assert!(
+            first.starts_with("srv-") && second.starts_with("srv-"),
+            "{stderr}"
+        );
+        assert_ne!(first, second);
+        // O id do cliente continua ecoado na resposta JSON-RPC (stdout).
+        let stdout = String::from_utf8(output).unwrap_or_default();
+        assert!(stdout.contains("segredo-id-do-cliente"), "{stdout}");
     }
 }

@@ -4,10 +4,19 @@
 //!   cena (ausente = 0). A chave é namespaced porque o schema do IR v1 rejeita
 //!   chaves de `extensions` sem `:`.
 //! - O registro de idempotência vive na memória do processo: não sobrevive a
-//!   reinício, não é compartilhado entre processos e cresce com o número de
-//!   patches aplicados. Só respostas de sucesso são registradas. Após reinício,
-//!   repetir um patch já aplicado falha com `SCENE_REVISION_CONFLICT`.
-//! - Escritas são serializadas dentro do processo. Não há lock entre processos.
+//!   reinício nem é compartilhado entre processos. Teto de 1_024 entradas
+//!   (evicção da mais antiga) e TTL de 1 h desde a aplicação; replay dentro
+//!   do TTL devolve a resposta original e, após expirar/evictar, a chave
+//!   pode ser reusada como nova — a janela de retry segura é o TTL. Só
+//!   respostas de sucesso são registradas. Após reinício, repetir um patch
+//!   já aplicado falha com `SCENE_REVISION_CONFLICT`.
+//! - Single-writer explícito: escritas são serializadas dentro do processo
+//!   pelo mutex do registro (espera limitada pelo deadline da chamada). Não
+//!   há lock entre processos; rodar duas instâncias sobre o mesmo projeto
+//!   não é suportado nesta fatia.
+//! - A escrita exige contenção: o diretório alvo é canonicalizado, precisa
+//!   estar dentro da raiz do projeto e nenhum componente do caminho pode
+//!   ser symlink; a checagem repete imediatamente antes do `rename`.
 //! - `set_transform` substitui o transform inteiro; campos omitidos assumem os
 //!   defaults do IR v1.
 //! - `upsert_component` substitui o primeiro componente do mesmo tipo (ou
@@ -16,22 +25,92 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, TryLockError};
+use std::time::Duration;
 
 use engine_ir::{validate_document, validate_project, Diagnostic, DocumentKind, Severity};
 use engine_scene::{Component, Entity, EntityId, Scene, Transform};
 use serde_json::{json, Map, Value};
 
-use super::{hash_project, io_error, load_project, project_root, ToolError};
+use super::{hash_project, io_error, load_project, project_root, Clock, Deadline, ToolError};
 
 const REVISION_KEY: &str = "engine:revision";
 const REVISION_POINTER: &str = "/extensions/engine:revision";
+/// Teto de entradas do registro de idempotência.
+const IDEMPOTENCY_CAPACITY: usize = 1_024;
+/// TTL de uma entrada de idempotência desde a aplicação.
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// Chave de idempotência → (request completa, response). O mutex também
-/// serializa as escritas do processo.
-static APPLIED: Mutex<BTreeMap<String, (Value, Value)>> = Mutex::new(BTreeMap::new());
+struct AppliedEntry {
+    request: Value,
+    response: Value,
+    applied_at: Clock,
+    sequence: u64,
+}
+
+/// Registro de idempotência com teto e TTL. Separado do mutex para ser
+/// testável com capacidade/TTL pequenos e relógio injetado.
+#[derive(Default)]
+struct IdempotencyStore {
+    entries: BTreeMap<String, AppliedEntry>,
+    next_sequence: u64,
+}
+
+impl IdempotencyStore {
+    fn purge_expired(&mut self, now: Clock, ttl: Duration) {
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.applied_at) < ttl);
+    }
+
+    /// Entrada vigente para a chave, expurgando expiradas antes.
+    fn get(&mut self, key: &str, now: Clock, ttl: Duration) -> Option<&AppliedEntry> {
+        self.purge_expired(now, ttl);
+        self.entries.get(key)
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        request: Value,
+        response: Value,
+        now: Clock,
+        ttl: Duration,
+        capacity: usize,
+    ) {
+        self.purge_expired(now, ttl);
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        self.entries.insert(
+            key,
+            AppliedEntry {
+                request,
+                response,
+                applied_at: now,
+                sequence,
+            },
+        );
+        while self.entries.len() > capacity {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.sequence)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// Registro global de idempotência. O mutex também serializa as escritas do
+/// processo (single-writer).
+static APPLIED: Mutex<IdempotencyStore> = Mutex::new(IdempotencyStore {
+    entries: BTreeMap::new(),
+    next_sequence: 0,
+});
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Entidade conhecida e seu JSON de origem, para preservar `extensions` e
@@ -310,8 +389,74 @@ fn entity_value(entity: &Entity, sources: &Sources) -> Result<Value, ToolError> 
     Ok(value)
 }
 
-/// Grava via arquivo temporário no mesmo diretório seguido de `rename`.
-fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn unsafe_write_path(message: String) -> ToolError {
+    ToolError::new(
+        "SCENE_WRITE_PATH_UNSAFE",
+        message,
+        Some("Remova o symlink ou aponte a cena para dentro do projeto."),
+    )
+}
+
+/// Resolve o alvo de escrita dentro da raiz canonicalizada do projeto:
+/// rejeita caminho absoluto/`..`, symlink em qualquer componente abaixo da
+/// raiz (inclusive o arquivo alvo) e diretório que canonicaliza para fora.
+/// Resta uma janela TOCTOU teórica entre a última checagem e o `rename`
+/// (std não expõe `openat2`); o single-writer documentado é a mitigação
+/// desta fatia.
+fn contained_write_target(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
+    let rel = Path::new(relative);
+    if rel.as_os_str().is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
+            )
+        })
+    {
+        return Err(unsafe_write_path(format!(
+            "Caminho de cena fora do projeto: {relative}."
+        )));
+    }
+    let mut cursor = root.to_path_buf();
+    for component in rel.components() {
+        let PathComponent::Normal(part) = component else {
+            continue;
+        };
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(unsafe_write_path(format!(
+                    "Symlink no caminho de escrita recusado: {}.",
+                    cursor.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    let parent = root
+        .join(rel)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    let canonical_parent = parent.canonicalize().map_err(io_error)?;
+    if !canonical_parent.starts_with(root) {
+        return Err(unsafe_write_path(format!(
+            "Diretório da cena resolve para fora do projeto: {relative}."
+        )));
+    }
+    let name = rel
+        .file_name()
+        .ok_or_else(|| unsafe_write_path(format!("Caminho de cena sem arquivo: {relative}.")))?;
+    Ok(canonical_parent.join(name))
+}
+
+/// Grava via arquivo temporário no mesmo diretório seguido de `rename`,
+/// revalidando a contenção imediatamente antes do `rename`.
+fn write_atomic(root: &Path, relative: &str, bytes: &[u8]) -> Result<(), ToolError> {
+    let target = contained_write_target(root, relative)?;
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -324,25 +469,46 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temp)?;
+        .open(&temp)
+        .map_err(io_error)?;
     let result = file
         .write_all(bytes)
-        .and_then(|()| file.set_permissions(fs::metadata(target)?.permissions()))
-        .and_then(|()| file.sync_all());
+        .and_then(|()| file.set_permissions(fs::metadata(&target)?.permissions()))
+        .and_then(|()| file.sync_all())
+        .map_err(io_error);
     drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, target));
+    let result = result.and_then(|()| {
+        // TOCTOU: se o caminho virou symlink/fora da raiz, não renomeia.
+        let rechecked = contained_write_target(root, relative)?;
+        if rechecked != target {
+            return Err(unsafe_write_path(
+                "Caminho de escrita mudou durante a gravação.".to_owned(),
+            ));
+        }
+        fs::rename(&temp, &target).map_err(io_error)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
 }
 
-pub(super) fn scene_patch(request: &Value) -> Result<Value, ToolError> {
+pub(super) fn scene_patch(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let key = text(request, "idempotency_key")?;
-    let mut applied = APPLIED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((previous, response)) = applied.get(key) {
-        if previous == request {
-            return Ok(response.clone());
+    // Single-writer: espera o mutex só até o deadline da chamada.
+    let mut applied = loop {
+        match APPLIED.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                deadline.check()?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    if let Some(entry) = applied.get(key, Clock::now(), IDEMPOTENCY_TTL) {
+        if entry.request == *request {
+            return Ok(entry.response.clone());
         }
         return Err(ToolError::new(
             "INTERNAL_IDEMPOTENCY_KEY_REUSE",
@@ -351,15 +517,23 @@ pub(super) fn scene_patch(request: &Value) -> Result<Value, ToolError> {
         )
         .pointer("/idempotency_key"));
     }
-    let response = execute(request)?;
-    applied.insert(key.to_owned(), (request.clone(), response.clone()));
+    let response = execute(request, deadline)?;
+    applied.insert(
+        key.to_owned(),
+        request.clone(),
+        response.clone(),
+        Clock::now(),
+        IDEMPOTENCY_TTL,
+        IDEMPOTENCY_CAPACITY,
+    );
     Ok(response)
 }
 
-fn execute(request: &Value) -> Result<Value, ToolError> {
+fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
+    deadline.check()?;
     let project_path = text(request, "project_path")?;
     let scene_id = text(request, "scene_id")?;
-    let mut loaded = load_project(project_path)?;
+    let mut loaded = load_project(project_path, deadline)?;
     let scene_path = loaded
         .project
         .manifest
@@ -487,7 +661,7 @@ fn execute(request: &Value) -> Result<Value, ToolError> {
 
     let mut bytes = serde_json::to_vec_pretty(&document).map_err(io_error)?;
     bytes.push(b'\n');
-    let target = project_root(project_path)?.join(&scene_path);
+    let root = project_root(project_path)?;
     loaded.raw.insert(scene_path.clone(), bytes.clone());
     let response = json!({
         "applied": true,
@@ -496,7 +670,10 @@ fn execute(request: &Value) -> Result<Value, ToolError> {
         "changed_files": [scene_path],
         "diagnostics": diagnostics.iter().map(diagnostic_value).collect::<Vec<_>>()
     });
-    write_atomic(&target, &bytes).map_err(io_error)?;
+    // Não grava depois do deadline: timeout aqui não deixa escrita parcial
+    // nem resposta de sucesso atrasada.
+    deadline.check()?;
+    write_atomic(&root, &scene_path, &bytes)?;
     Ok(response)
 }
 
@@ -716,5 +893,100 @@ mod tests {
         let response = patch(unknown);
         assert_eq!(response["code"], "SCENE_NOT_FOUND", "{response}");
         assert_eq!(fixture.validate()["revision"], 0);
+    }
+
+    #[test]
+    fn idempotency_limits_match_the_spec() {
+        assert_eq!(IDEMPOTENCY_CAPACITY, 1_024);
+        assert_eq!(IDEMPOTENCY_TTL, Duration::from_secs(60 * 60));
+    }
+
+    #[test]
+    fn idempotency_store_evicts_oldest_and_expires_by_ttl() {
+        let now = Clock::now();
+        let ttl = Duration::from_secs(60);
+        let mut store = IdempotencyStore::default();
+        for key in ["a", "b", "c"] {
+            store.insert(
+                key.to_owned(),
+                json!({"key": key}),
+                json!({"applied": true}),
+                now,
+                ttl,
+                2,
+            );
+        }
+        // Teto de 2: a mais antiga ("a") foi evictada e pode ser reusada.
+        assert!(store.get("a", now, ttl).is_none());
+        assert!(store.get("b", now, ttl).is_some());
+        assert!(store.get("c", now, ttl).is_some());
+        // Dentro do TTL replaya; depois do TTL a chave expira.
+        assert!(store.get("c", now + Duration::from_secs(59), ttl).is_some());
+        assert!(store.get("c", now + Duration::from_secs(61), ttl).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_through_symlink_is_refused_and_outside_file_untouched() {
+        let fixture = Fixture::new();
+        let root = fs::canonicalize(&fixture.dir).unwrap_or_default();
+        let outside = PathBuf::from(format!("{}-outside", fixture.dir));
+        assert!(fs::create_dir_all(&outside).is_ok());
+        let outside_file = outside.join("main.scene.json");
+        assert!(fs::write(&outside_file, "fora").is_ok());
+        // Diretório da cena vira symlink para fora do projeto.
+        assert!(fs::remove_dir_all(fixture.scenes()).is_ok());
+        let outside_canonical = fs::canonicalize(&outside).unwrap_or_default();
+        assert!(std::os::unix::fs::symlink(&outside_canonical, fixture.scenes()).is_ok());
+        let error = write_atomic(&root, "scenes/main.scene.json", b"novo").err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("SCENE_WRITE_PATH_UNSAFE")
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).ok().as_deref(),
+            Some("fora")
+        );
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_to_symlinked_file_and_parent_escape_are_refused() {
+        let fixture = Fixture::new();
+        let root = fs::canonicalize(&fixture.dir).unwrap_or_default();
+        let outside = PathBuf::from(format!("{}-outside-file", fixture.dir));
+        assert!(fs::write(&outside, "fora").is_ok());
+        assert!(fs::remove_file(fixture.scene()).is_ok());
+        let outside_canonical = fs::canonicalize(&outside).unwrap_or_default();
+        assert!(std::os::unix::fs::symlink(&outside_canonical, fixture.scene()).is_ok());
+        let error = write_atomic(&root, "scenes/main.scene.json", b"novo").err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("SCENE_WRITE_PATH_UNSAFE")
+        );
+        assert_eq!(fs::read_to_string(&outside).ok().as_deref(), Some("fora"));
+        let escape = contained_write_target(&root, "../evil.scene.json").err();
+        assert_eq!(
+            escape.as_ref().map(|e| e.code.as_ref()),
+            Some("SCENE_WRITE_PATH_UNSAFE")
+        );
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn expired_deadline_while_waiting_the_writer_lock_times_out() {
+        let fixture = Fixture::new();
+        let request = fixture.request("locked", 0, move_hero(1.0));
+        let _guard = APPLIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = Deadline::expired();
+        let error = scene_patch(&request, &expired).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
+        assert_eq!(fixture.read(), SCENE);
     }
 }
