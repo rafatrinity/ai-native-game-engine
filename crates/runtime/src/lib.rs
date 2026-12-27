@@ -179,7 +179,9 @@ pub struct RenderSnapshot {
 
 impl RenderSnapshot {
     /// Tick representado pelo snapshot.
-    pub fn tick(&self) -> u64 { self.tick }
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
     /// Corpos em ordem lexicográfica de ID estável.
     pub fn bodies(&self) -> &[RenderBody] {
         &self.bodies
@@ -785,5 +787,4 @@ mod tests {
             second.render_snapshot().hash()
         );
     }
-
 }
