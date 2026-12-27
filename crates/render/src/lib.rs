@@ -271,6 +271,21 @@ mod tests {
             assert_eq!(thresholds.min_ssim, 0.98);
         }
         assert!(parse_baseline("min_ssim=0.9").is_err());
+        assert!(parse_baseline("linha-sem-igual").is_err());
+        assert!(parse_baseline("desconhecido=1\nmin_mean_luma=0.01\nmin_ssim=0.98").is_err());
+        assert!(parse_baseline("ci_tier=GPU\nmin_mean_luma=0.01\nmin_ssim=0.98").is_err());
+        assert!(parse_baseline("min_mean_luma=abc\nmin_ssim=0.98").is_err());
+        assert!(matches!(
+            reject_non_finite(&[f32::INFINITY, f32::NEG_INFINITY]),
+            Err(f) if f.metric == "nan" && f.value == 2.0
+        ));
+        let empty = Rgba8Frame {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        assert_eq!(empty.mean_luma(), 0.0);
+        assert_eq!(ssim(&empty, &empty), Ok(1.0));
         let mut truncated = frame(128);
         truncated.pixels.truncate(4);
         assert!(matches!(
