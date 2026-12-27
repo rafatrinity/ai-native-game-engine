@@ -83,7 +83,11 @@ pub struct ArtifactContractError {
 
 impl std::fmt::Display for ArtifactContractError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} at {}: {}", self.code, self.field, self.message)
+        write!(
+            formatter,
+            "{} at {}: {}",
+            self.code, self.field, self.message
+        )
     }
 }
 
@@ -119,7 +123,10 @@ impl ArtifactIdentity {
         let mut dependency_names = std::collections::BTreeSet::new();
         for (index, dependency) in self.dependencies.iter().enumerate() {
             validate_non_empty(&dependency.name, &format!("dependencies[{index}].name"))?;
-            validate_digest(&dependency.artifact_hash, &format!("dependencies[{index}].artifact_hash"))?;
+            validate_digest(
+                &dependency.artifact_hash,
+                &format!("dependencies[{index}].artifact_hash"),
+            )?;
             if !dependency_names.insert(dependency.name.as_str()) {
                 return Err(contract_error(
                     "ARTIFACT_DUPLICATE_DEPENDENCY",
@@ -137,8 +144,12 @@ impl ArtifactIdentity {
     pub fn hash(&self) -> Result<String, ArtifactContractError> {
         self.validate()?;
         let mut canonical = self.clone();
-        canonical.includes.sort_by(|left, right| left.path.cmp(&right.path));
-        canonical.dependencies.sort_by(|left, right| left.name.cmp(&right.name));
+        canonical
+            .includes
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        canonical
+            .dependencies
+            .sort_by(|left, right| left.name.cmp(&right.name));
 
         #[derive(Serialize)]
         struct CanonicalIdentity<'a> {
@@ -152,7 +163,13 @@ impl ArtifactIdentity {
             identity_version: ARTIFACT_IDENTITY_VERSION,
             identity: &canonical,
         })
-        .map_err(|error| contract_error("ARTIFACT_CANONICALIZATION_FAILED", "identity", &error.to_string()))?;
+        .map_err(|error| {
+            contract_error(
+                "ARTIFACT_CANONICALIZATION_FAILED",
+                "identity",
+                &error.to_string(),
+            )
+        })?;
         let digest = Sha256::digest(bytes);
         let mut output = String::with_capacity(71);
         output.push_str("sha256:");
@@ -168,7 +185,11 @@ impl ArtifactProvenance {
     /// Build a complete provenance manifest from a validated identity.
     pub fn new(identity: ArtifactIdentity) -> Result<Self, ArtifactContractError> {
         let artifact_hash = identity.hash()?;
-        Ok(Self { identity_version: ARTIFACT_IDENTITY_VERSION, identity, artifact_hash })
+        Ok(Self {
+            identity_version: ARTIFACT_IDENTITY_VERSION,
+            identity,
+            artifact_hash,
+        })
     }
 
     /// Deserialize and validate a manifest, returning a structured contract error.
@@ -206,7 +227,10 @@ fn validate_file(file: &ArtifactInputFile, field: &str) -> Result<(), ArtifactCo
     if file.path.starts_with('/')
         || file.path.contains('\\')
         || file.path.contains(':')
-        || file.path.split('/').any(|part| part == ".." || part == "." || part.is_empty())
+        || file
+            .path
+            .split('/')
+            .any(|part| part == ".." || part == "." || part.is_empty())
     {
         return Err(contract_error(
             "ARTIFACT_INVALID_PATH",
@@ -218,10 +242,19 @@ fn validate_file(file: &ArtifactInputFile, field: &str) -> Result<(), ArtifactCo
 }
 
 fn validate_digest(value: &str, field: &str) -> Result<(), ArtifactContractError> {
+    validate_non_empty(value, field)?;
     let hex = value.strip_prefix("sha256:").ok_or_else(|| {
-        contract_error("ARTIFACT_INVALID_DIGEST", field, "digest must use sha256:<64 lowercase hex>")
+        contract_error(
+            "ARTIFACT_INVALID_DIGEST",
+            field,
+            "digest must use sha256:<64 lowercase hex>",
+        )
     })?;
-    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         return Err(contract_error(
             "ARTIFACT_INVALID_DIGEST",
             field,
@@ -243,25 +276,44 @@ fn validate_non_empty(value: &str, field: &str) -> Result<(), ArtifactContractEr
 }
 
 fn contract_error(code: &str, field: impl Into<String>, message: &str) -> ArtifactContractError {
-    ArtifactContractError { code: code.to_owned(), field: field.into(), message: message.to_owned() }
+    ArtifactContractError {
+        code: code.to_owned(),
+        field: field.into(),
+        message: message.to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const DIGEST_A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const DIGEST_B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn identity() -> ArtifactIdentity {
         ArtifactIdentity {
-            source: ArtifactInputFile { path: "src/main.glsl".into(), sha256: DIGEST_A.into() },
-            includes: vec![ArtifactInputFile { path: "include/common.glsl".into(), sha256: DIGEST_B.into() }],
+            source: ArtifactInputFile {
+                path: "src/main.glsl".into(),
+                sha256: DIGEST_A.into(),
+            },
+            includes: vec![ArtifactInputFile {
+                path: "include/common.glsl".into(),
+                sha256: DIGEST_B.into(),
+            }],
             defines: BTreeMap::from([("QUALITY".into(), "high".into())]),
-            toolchain: ArtifactToolchain { name: "shaderc".into(), version: "1.2.3".into(), checksum: DIGEST_A.into() },
+            toolchain: ArtifactToolchain {
+                name: "shaderc".into(),
+                version: "1.2.3".into(),
+                checksum: DIGEST_A.into(),
+            },
             target: "spirv-vulkan1.3".into(),
             options: BTreeMap::from([("optimization".into(), "performance".into())]),
-            dependencies: vec![ArtifactDependency { name: "base-material".into(), artifact_hash: DIGEST_B.into() }],
+            dependencies: vec![ArtifactDependency {
+                name: "base-material".into(),
+                artifact_hash: DIGEST_B.into(),
+            }],
         }
     }
 
@@ -310,7 +362,9 @@ mod tests {
         changed.options.insert("optimization".into(), "size".into());
         assert_ne!(baseline, changed.hash()?);
         let mut changed = original.clone();
-        changed.options.insert("new-option".into(), "enabled".into());
+        changed
+            .options
+            .insert("new-option".into(), "enabled".into());
         assert_ne!(baseline, changed.hash()?);
         let mut changed = original.clone();
         changed.dependencies[0].name.push_str("-v2");
@@ -324,25 +378,41 @@ mod tests {
     #[test]
     fn include_and_define_order_is_irrelevant() -> Result<(), ArtifactContractError> {
         let mut left = identity();
-        left.includes.push(ArtifactInputFile { path: "include/extra.glsl".into(), sha256: DIGEST_A.into() });
+        left.includes.push(ArtifactInputFile {
+            path: "include/extra.glsl".into(),
+            sha256: DIGEST_A.into(),
+        });
         left.defines.insert("ALPHA".into(), "1".into());
         let mut right = left.clone();
         right.includes.reverse();
-        right.defines = BTreeMap::from([("QUALITY".into(), "high".into()), ("ALPHA".into(), "1".into())]);
+        right.defines = BTreeMap::from([
+            ("QUALITY".into(), "high".into()),
+            ("ALPHA".into(), "1".into()),
+        ]);
         assert_eq!(left.hash()?, right.hash()?);
         Ok(())
     }
 
     #[test]
-    fn dependency_order_is_irrelevant_and_duplicates_are_rejected() -> Result<(), ArtifactContractError> {
+    fn dependency_order_is_irrelevant_and_duplicates_are_rejected(
+    ) -> Result<(), ArtifactContractError> {
         let mut left = identity();
-        left.dependencies.push(ArtifactDependency { name: "second".into(), artifact_hash: DIGEST_A.into() });
+        left.dependencies.push(ArtifactDependency {
+            name: "second".into(),
+            artifact_hash: DIGEST_A.into(),
+        });
         let mut right = left.clone();
         right.dependencies.reverse();
         assert_eq!(left.hash()?, right.hash()?);
         right.dependencies.push(right.dependencies[0].clone());
         let error = match right.hash() {
-            Ok(_) => return Err(contract_error("TEST_EXPECTED_ERROR", "dependencies", "duplicate dependency was accepted")),
+            Ok(_) => {
+                return Err(contract_error(
+                    "TEST_EXPECTED_ERROR",
+                    "dependencies",
+                    "duplicate dependency was accepted",
+                ))
+            }
             Err(error) => error,
         };
         assert_eq!(error.code, "ARTIFACT_DUPLICATE_DEPENDENCY");
@@ -350,20 +420,36 @@ mod tests {
     }
 
     #[test]
-    fn manifest_round_trip_and_incomplete_provenance_rejection() -> Result<(), ArtifactContractError> {
+    fn manifest_round_trip_and_incomplete_provenance_rejection() -> Result<(), ArtifactContractError>
+    {
         let manifest = ArtifactProvenance::new(identity())?;
         manifest.validate()?;
-        let encoded = serde_json::to_vec(&manifest).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
+        let encoded = serde_json::to_vec(&manifest).map_err(|error| {
+            contract_error("TEST_SERIALIZATION", "manifest", &error.to_string())
+        })?;
         let decoded = ArtifactProvenance::from_json(&encoded)?;
-        let mut incomplete_json = serde_json::to_value(&decoded).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
-        if let Some(toolchain) = incomplete_json.get_mut("identity").and_then(|identity| identity.get_mut("toolchain")) {
+        let mut incomplete_json = serde_json::to_value(&decoded).map_err(|error| {
+            contract_error("TEST_SERIALIZATION", "manifest", &error.to_string())
+        })?;
+        if let Some(toolchain) = incomplete_json
+            .get_mut("identity")
+            .and_then(|identity| identity.get_mut("toolchain"))
+        {
             if let Some(object) = toolchain.as_object_mut() {
                 object.remove("checksum");
             }
         }
-        let incomplete_bytes = serde_json::to_vec(&incomplete_json).map_err(|error| contract_error("TEST_SERIALIZATION", "manifest", &error.to_string()))?;
+        let incomplete_bytes = serde_json::to_vec(&incomplete_json).map_err(|error| {
+            contract_error("TEST_SERIALIZATION", "manifest", &error.to_string())
+        })?;
         let parse_error = match ArtifactProvenance::from_json(&incomplete_bytes) {
-            Ok(_) => return Err(contract_error("TEST_EXPECTED_ERROR", "manifest", "missing field was accepted")),
+            Ok(_) => {
+                return Err(contract_error(
+                    "TEST_EXPECTED_ERROR",
+                    "manifest",
+                    "missing field was accepted",
+                ))
+            }
             Err(error) => error,
         };
         assert_eq!(parse_error.code, "ARTIFACT_INVALID_MANIFEST");
@@ -371,7 +457,13 @@ mod tests {
         let mut incomplete = identity();
         incomplete.toolchain.checksum.clear();
         let error = match ArtifactProvenance::new(incomplete) {
-            Ok(_) => return Err(contract_error("TEST_EXPECTED_ERROR", "toolchain.checksum", "missing checksum was accepted")),
+            Ok(_) => {
+                return Err(contract_error(
+                    "TEST_EXPECTED_ERROR",
+                    "toolchain.checksum",
+                    "missing checksum was accepted",
+                ))
+            }
             Err(error) => error,
         };
         assert_eq!(error.code, "ARTIFACT_INCOMPLETE_PROVENANCE");
@@ -379,7 +471,13 @@ mod tests {
         let mut tampered = manifest;
         tampered.artifact_hash = DIGEST_B.into();
         let error = match tampered.validate() {
-            Ok(()) => return Err(contract_error("TEST_EXPECTED_ERROR", "artifact_hash", "tampered hash was accepted")),
+            Ok(()) => {
+                return Err(contract_error(
+                    "TEST_EXPECTED_ERROR",
+                    "artifact_hash",
+                    "tampered hash was accepted",
+                ))
+            }
             Err(error) => error,
         };
         assert_eq!(error.code, "ARTIFACT_PROVENANCE_HASH_MISMATCH");
@@ -390,7 +488,9 @@ mod tests {
     fn malformed_digest_and_unsafe_paths_are_rejected() {
         let mut invalid = identity();
         invalid.source.sha256 = "sha256:ABC".into();
-        assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_DIGEST"));
+        assert!(
+            matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_DIGEST")
+        );
         let mut invalid = identity();
         invalid.source.path = "../outside.glsl".into();
         assert!(matches!(invalid.validate(), Err(error) if error.code == "ARTIFACT_INVALID_PATH"));
