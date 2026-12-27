@@ -493,7 +493,7 @@ fn write_atomic(root: &Path, relative: &str, bytes: &[u8]) -> Result<(), ToolErr
     result
 }
 
-pub(super) fn scene_patch(request: &Value, deadline: Deadline) -> Result<Value, ToolError> {
+pub(super) fn scene_patch(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let key = text(request, "idempotency_key")?;
     // Single-writer: espera o mutex só até o deadline da chamada.
     let mut applied = loop {
@@ -529,7 +529,7 @@ pub(super) fn scene_patch(request: &Value, deadline: Deadline) -> Result<Value, 
     Ok(response)
 }
 
-fn execute(request: &Value, deadline: Deadline) -> Result<Value, ToolError> {
+fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     deadline.check()?;
     let project_path = text(request, "project_path")?;
     let scene_id = text(request, "scene_id")?;
@@ -981,10 +981,8 @@ mod tests {
         let _guard = APPLIED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expired = Deadline {
-            end: Clock::now() - Duration::from_millis(1),
-        };
-        let error = scene_patch(&request, expired).err();
+        let expired = Deadline::expired();
+        let error = scene_patch(&request, &expired).err();
         assert_eq!(
             error.as_ref().map(|e| e.code.as_ref()),
             Some("INTERNAL_TIMEOUT")

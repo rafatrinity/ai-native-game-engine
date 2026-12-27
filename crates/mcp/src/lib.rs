@@ -12,8 +12,9 @@
 //! de correlação, sem payload); `stdout` carrega só JSON-RPC.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -57,9 +58,22 @@ type Clock = std::time::Instant;
 
 /// Deadline cooperativo de uma chamada: os pontos de checagem chamam
 /// [`Deadline::check`] e abortam com `INTERNAL_TIMEOUT` ao estourar.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Deadline {
     end: Clock,
+    /// Gancho determinístico de teste: conta checagens bem-sucedidas e,
+    /// com orçamento, faz a checagem seguinte ao orçamento estourar como
+    /// se o relógio tivesse vencido naquele ponto — sem depender de
+    /// timing real para provar cancelamento no meio do trabalho.
+    #[cfg(test)]
+    check_hook: Option<TestCheckHook>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestCheckHook {
+    successes: std::sync::Arc<AtomicU64>,
+    budget: Option<u64>,
 }
 
 impl Deadline {
@@ -70,11 +84,49 @@ impl Deadline {
             .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
         Self {
             end: Clock::now() + timeout,
+            #[cfg(test)]
+            check_hook: None,
         }
     }
 
-    fn check(self) -> Result<(), ToolError> {
-        if Clock::now() >= self.end {
+    #[cfg(test)]
+    fn expired() -> Self {
+        Self {
+            end: Clock::now() - Duration::from_millis(1),
+            check_hook: None,
+        }
+    }
+
+    /// Deadline que só vence pelo orçamento de checagens: as primeiras
+    /// `budget` checagens passam (ou todas, sem orçamento) e a seguinte
+    /// estoura. Devolve o contador de checagens bem-sucedidas.
+    #[cfg(test)]
+    fn counting(budget: Option<u64>) -> (Self, std::sync::Arc<AtomicU64>) {
+        let successes = std::sync::Arc::new(AtomicU64::new(0));
+        let deadline = Self {
+            end: Clock::now() + DEFAULT_TIMEOUT,
+            check_hook: Some(TestCheckHook {
+                successes: std::sync::Arc::clone(&successes),
+                budget,
+            }),
+        };
+        (deadline, successes)
+    }
+
+    fn check(&self) -> Result<(), ToolError> {
+        #[cfg(test)]
+        let budget_exceeded = self.check_hook.as_ref().is_some_and(|hook| {
+            let done = hook.successes.load(Ordering::Relaxed);
+            if hook.budget.is_some_and(|budget| done >= budget) {
+                true
+            } else {
+                hook.successes.store(done + 1, Ordering::Relaxed);
+                false
+            }
+        });
+        #[cfg(not(test))]
+        let budget_exceeded = false;
+        if budget_exceeded || Clock::now() >= self.end {
             let mut error = ToolError::new(
                 "INTERNAL_TIMEOUT",
                 "A chamada excedeu o deadline (timeout_ms ou teto interno de 30 s) e foi cancelada.",
@@ -277,9 +329,9 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     validate_schema(request_schema, &request).map_err(error_value)?;
     let deadline = Deadline::from_request(&request);
     let response = match name {
-        "project_validate" => project_validate(&request, deadline),
-        "physics_step" => physics_step(&request, deadline),
-        "scene_patch" => scene_patch::scene_patch(&request, deadline),
+        "project_validate" => project_validate(&request, &deadline),
+        "physics_step" => physics_step(&request, &deadline),
+        "scene_patch" => scene_patch::scene_patch(&request, &deadline),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
             "Ferramenta desconhecida.",
@@ -374,7 +426,7 @@ fn scan(
     raw: &mut BTreeMap<String, Vec<u8>>,
     limits: ScanLimits,
     budget: &mut ScanBudget,
-    deadline: Deadline,
+    deadline: &Deadline,
 ) -> Result<(), ToolError> {
     for entry in fs::read_dir(dir).map_err(io_error)? {
         deadline.check()?;
@@ -397,26 +449,23 @@ fn scan(
                 .to_string_lossy()
                 .replace('\\', "/");
             if rel == "project.toml" || DocumentKind::from_path(&rel).is_some() {
-                budget.bytes = budget.bytes.saturating_add(metadata.len());
-                if budget.bytes > limits.max_bytes {
+                // Leitura limitada de verdade: no máximo o orçamento
+                // restante + 1 byte entra em memória, então um arquivo
+                // gigante (ou que cresceu após o metadata) é recusado
+                // sem leitura integral.
+                let remaining = limits.max_bytes.saturating_sub(budget.bytes);
+                let file = fs::File::open(&path).map_err(io_error)?;
+                let mut content = Vec::new();
+                file.take(remaining.saturating_add(1))
+                    .read_to_end(&mut content)
+                    .map_err(io_error)?;
+                if content.len() as u64 > remaining {
                     return Err(project_too_large(&format!(
                         "{} bytes somados de documentos",
                         limits.max_bytes
                     )));
                 }
-                let content = fs::read(path).map_err(io_error)?;
-                // Arquivo que cresceu entre metadata e leitura não escapa.
-                if content.len() as u64 > metadata.len() {
-                    budget.bytes = budget
-                        .bytes
-                        .saturating_add(content.len() as u64 - metadata.len());
-                    if budget.bytes > limits.max_bytes {
-                        return Err(project_too_large(&format!(
-                            "{} bytes somados de documentos",
-                            limits.max_bytes
-                        )));
-                    }
-                }
+                budget.bytes = budget.bytes.saturating_add(content.len() as u64);
                 raw.insert(rel, content);
             }
         }
@@ -424,13 +473,13 @@ fn scan(
     Ok(())
 }
 
-fn load_project(path: &str, deadline: Deadline) -> Result<Loaded, ToolError> {
+fn load_project(path: &str, deadline: &Deadline) -> Result<Loaded, ToolError> {
     load_project_with_limits(path, deadline, SCAN_LIMITS)
 }
 
 fn load_project_with_limits(
     path: &str,
-    deadline: Deadline,
+    deadline: &Deadline,
     limits: ScanLimits,
 ) -> Result<Loaded, ToolError> {
     deadline.check()?;
@@ -522,7 +571,7 @@ fn hash_project(raw: &BTreeMap<String, Vec<u8>>) -> String {
     sha256_prefixed(&bytes)
 }
 
-fn project_validate(request: &Value, deadline: Deadline) -> Result<Value, ToolError> {
+fn project_validate(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let path = request
         .get("project_path")
         .and_then(Value::as_str)
@@ -615,7 +664,7 @@ fn vec3(
     Ok(Vec3::new(v[0], v[1], v[2]))
 }
 
-fn physics_step(request: &Value, deadline: Deadline) -> Result<Value, ToolError> {
+fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let path = request
         .get("project_path")
         .and_then(Value::as_str)
@@ -891,6 +940,11 @@ fn physics_step(request: &Value, deadline: Deadline) -> Result<Value, ToolError>
         if report.nan_detected {
             nan_detected = true;
             step_diagnostics = report.diagnostics;
+        }
+        // Deadline que vence durante o tick cancela aqui, não devolve
+        // sucesso parcial nem espera o próximo tick para ser notado.
+        deadline.check()?;
+        if nan_detected {
             break;
         }
     }
@@ -926,6 +980,9 @@ fn physics_step(request: &Value, deadline: Deadline) -> Result<Value, ToolError>
     if !nan_detected {
         response["entities"] = json!(entities);
     }
+    // Última checagem antes do sucesso: montar entidades/hash também
+    // consome o orçamento da chamada.
+    deadline.check()?;
     Ok(response)
 }
 
@@ -986,7 +1043,6 @@ fn serve_stdio_with_log<R: BufRead, W: Write, L: Write>(
     mut writer: W,
     mut log: L,
 ) -> io::Result<()> {
-    let mut correlation = 0_u64;
     loop {
         let buf = match read_line_limited(&mut reader)? {
             LineRead::Eof => break,
@@ -1012,9 +1068,8 @@ fn serve_stdio_with_log<R: BufRead, W: Write, L: Write>(
         if line.trim().is_empty() {
             continue;
         }
-        correlation += 1;
         let response = match serde_json::from_str::<Value>(line) {
-            Ok(message) => rpc(message, correlation, &mut log),
+            Ok(message) => rpc(message, &mut log),
             Err(error) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("Parse error: {error}")}}),
             ),
@@ -1028,7 +1083,14 @@ fn serve_stdio_with_log<R: BufRead, W: Write, L: Write>(
     Ok(())
 }
 
-fn rpc<L: Write>(message: Value, correlation: u64, log: &mut L) -> Option<Value> {
+/// Id de correlação opaco gerado pelo servidor: o id JSON-RPC é do
+/// cliente e pode conter qualquer string, então nunca vai para o log.
+fn next_correlation_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("srv-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn rpc<L: Write>(message: Value, log: &mut L) -> Option<Value> {
     let id = message.get("id").cloned();
     if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         || message.get("method").and_then(Value::as_str).is_none()
@@ -1066,7 +1128,7 @@ fn rpc<L: Write>(message: Value, correlation: u64, log: &mut L) -> Option<Value>
             let entry = json!({
                 "event": "mcp_tool_call",
                 "tool": name,
-                "correlation_id": id.clone().unwrap_or_else(|| json!(correlation)),
+                "correlation_id": next_correlation_id(),
                 "duration_ms": started.elapsed().as_millis() as u64,
                 "ok": outcome.is_ok(),
                 "error_code": outcome.as_ref().err().and_then(|e| e.get("code").cloned()),
@@ -1603,7 +1665,7 @@ mod tests {
         let deadline = Deadline::from_request(&json!({}));
         let by_files = load_project_with_limits(
             &dir,
-            deadline,
+            &deadline,
             ScanLimits {
                 max_files: 2,
                 max_bytes: MAX_SCAN_BYTES,
@@ -1618,7 +1680,7 @@ mod tests {
         assert!(fs::write(root.join("notes.txt"), "x").is_ok());
         let by_files_with_notes = load_project_with_limits(
             &dir,
-            deadline,
+            &deadline,
             ScanLimits {
                 max_files: 3,
                 max_bytes: MAX_SCAN_BYTES,
@@ -1631,7 +1693,7 @@ mod tests {
         );
         let by_bytes = load_project_with_limits(
             &dir,
-            deadline,
+            &deadline,
             ScanLimits {
                 max_files: MAX_SCAN_FILES,
                 max_bytes: 16,
@@ -1642,17 +1704,42 @@ mod tests {
             by_bytes.as_ref().map(|e| e.code.as_ref()),
             Some("IR_PROJECT_TOO_LARGE")
         );
-        assert!(load_project_with_limits(&dir, deadline, SCAN_LIMITS).is_ok());
+        assert!(load_project_with_limits(&dir, &deadline, SCAN_LIMITS).is_ok());
+    }
+
+    #[test]
+    fn scan_read_is_bounded_by_the_remaining_budget() {
+        let (dir, root, _cleanup) = test_project();
+        // Documento esparso de 4 GiB: leitura integral alocaria 4 GiB;
+        // com take(orçamento restante + 1) a recusa lê só o teto.
+        let big = root.join("big.scene.json");
+        let file = fs::File::create(&big);
+        assert!(file.is_ok());
+        if let Ok(file) = file {
+            assert!(file.set_len(4 * 1024 * 1024 * 1024).is_ok());
+        }
+        let deadline = Deadline::from_request(&json!({}));
+        let error = load_project_with_limits(
+            &dir,
+            &deadline,
+            ScanLimits {
+                max_files: MAX_SCAN_FILES,
+                max_bytes: 1024,
+            },
+        )
+        .err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("IR_PROJECT_TOO_LARGE")
+        );
     }
 
     #[test]
     fn expired_deadline_cancels_dispatch_and_simulation() {
         let (dir, _root, _cleanup) = test_project();
-        let expired = Deadline {
-            end: Clock::now() - Duration::from_millis(1),
-        };
+        let expired = Deadline::expired();
         let validate_error =
-            project_validate(&json!({"contract_version":1,"project_path":dir}), expired).err();
+            project_validate(&json!({"contract_version":1,"project_path":dir}), &expired).err();
         assert_eq!(
             validate_error.as_ref().map(|e| e.code.as_ref()),
             Some("INTERNAL_TIMEOUT")
@@ -1660,7 +1747,7 @@ mod tests {
         assert_eq!(validate_error.as_ref().map(|e| e.retryable), Some(true));
         let step_error = physics_step(
             &json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":1,"dt":0.01,"ticks":10}),
-            expired,
+            &expired,
         )
         .err();
         assert_eq!(
@@ -1670,6 +1757,39 @@ mod tests {
         // timeout_ms explícito vira o deadline da chamada.
         let from_request = Deadline::from_request(&json!({"timeout_ms": 5}));
         assert!(from_request.end <= Clock::now() + Duration::from_millis(5));
+    }
+
+    #[test]
+    fn deadline_expiring_during_simulation_cancels_before_completion() {
+        let (dir, _root, _cleanup) = test_project();
+        let request = |ticks: u64| json!({"contract_version":1,"project_path":dir,"scene_id":"main_hall","seed":1,"dt":0.01,"ticks":ticks});
+        // Calibra quantas checagens uma simulação completa de 3 ticks faz;
+        // com esse orçamento numa de 10 ticks, o deadline vence no meio
+        // da simulação (prefixo idêntico), não antes dela começar.
+        let (calibration, successes) = Deadline::counting(None);
+        assert!(physics_step(&request(3), &calibration).is_ok());
+        let complete_checks = successes.load(Ordering::Relaxed);
+        assert!(complete_checks > 0);
+        let (mid_simulation, mid_successes) = Deadline::counting(Some(complete_checks));
+        let error = physics_step(&request(10), &mid_simulation).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
+        // Orçamento consumido por inteiro e mesmo assim abortou: não
+        // completou os 10 ticks nem devolveu sucesso parcial.
+        assert_eq!(mid_successes.load(Ordering::Relaxed), complete_checks);
+        // Orçamento uma checagem menor que o total de 1 tick: vence na
+        // checagem pós-tick/final, antes de retornar sucesso.
+        let (one_tick, one_successes) = Deadline::counting(None);
+        assert!(physics_step(&request(1), &one_tick).is_ok());
+        let one_tick_checks = one_successes.load(Ordering::Relaxed);
+        let (last_check, _) = Deadline::counting(Some(one_tick_checks - 1));
+        let error = physics_step(&request(1), &last_check).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("INTERNAL_TIMEOUT")
+        );
     }
 
     #[test]
@@ -1737,9 +1857,39 @@ mod tests {
         assert_eq!(log_lines.len(), 1, "{stderr}");
         assert_eq!(log_lines[0]["event"], "mcp_tool_call");
         assert_eq!(log_lines[0]["tool"], "scene_patch");
-        assert_eq!(log_lines[0]["correlation_id"], 7);
+        let correlation = log_lines[0]["correlation_id"].as_str().unwrap_or_default();
+        assert!(correlation.starts_with("srv-"), "{correlation}");
         assert_eq!(log_lines[0]["ok"], false);
         assert!(log_lines[0]["error_code"].is_string());
         assert!(log_lines[0]["duration_ms"].is_u64());
+    }
+
+    #[test]
+    fn client_rpc_id_never_reaches_the_stderr_log() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"segredo-id-do-cliente\",\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{\"contract_version\":1}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"outro-segredo\",\"method\":\"tools/call\",\"params\":{\"name\":\"scene_patch\",\"arguments\":{\"contract_version\":1}}}\n"
+        );
+        let mut output = Vec::new();
+        let mut log = Vec::new();
+        assert!(serve_stdio_with_log(Cursor::new(input), &mut output, &mut log).is_ok());
+        let stderr = String::from_utf8(log).unwrap_or_default();
+        assert!(!stderr.contains("segredo-id-do-cliente"), "{stderr}");
+        assert!(!stderr.contains("outro-segredo"), "{stderr}");
+        let log_lines: Vec<Value> = stderr
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+            .collect();
+        assert_eq!(log_lines.len(), 2, "{stderr}");
+        let first = log_lines[0]["correlation_id"].as_str().unwrap_or_default();
+        let second = log_lines[1]["correlation_id"].as_str().unwrap_or_default();
+        assert!(
+            first.starts_with("srv-") && second.starts_with("srv-"),
+            "{stderr}"
+        );
+        assert_ne!(first, second);
+        // O id do cliente continua ecoado na resposta JSON-RPC (stdout).
+        let stdout = String::from_utf8(output).unwrap_or_default();
+        assert!(stdout.contains("segredo-id-do-cliente"), "{stdout}");
     }
 }
