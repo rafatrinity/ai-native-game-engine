@@ -83,6 +83,26 @@ pub fn compile(
     let spv = work_dir.join("shader.spv");
     let refl = work_dir.join("reflection.json");
     std::fs::write(&src, source).map_err(|e| diag("SHADER_IO", e.to_string()))?;
+    // Verificação de versão pinada antes de compilar.
+    let version = Command::new(slangc())
+        .arg("-version")
+        .output()
+        .map_err(|e| {
+            diag(
+                "SHADER_TOOLCHAIN_MISSING",
+                format!("slangc {SLANG_VERSION} não executável: {e}"),
+            )
+        })?;
+    let reported = String::from_utf8_lossy(&version.stdout).trim().to_owned()
+        + String::from_utf8_lossy(&version.stderr).trim();
+    if !reported.contains(SLANG_VERSION) {
+        return Err(diag(
+            "SHADER_TOOLCHAIN_VERSION",
+            format!("esperado Slang {SLANG_VERSION}, encontrado: {reported}"),
+        ));
+    }
+    let _ = std::fs::remove_file(&spv);
+    let _ = std::fs::remove_file(&refl);
     let output = Command::new(slangc())
         .arg(&src)
         .args(["-target", "spirv", "-entry", entry, "-stage", stage, "-o"])
@@ -133,11 +153,11 @@ pub fn parse_reflection(json: &str) -> Result<Vec<Binding>, ShaderDiagnostic> {
         let slot = param
             .pointer("/binding/index")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+            .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "parâmetro sem binding.index"))?;
         let kind = param
             .pointer("/type/kind")
             .and_then(|k| k.as_str())
-            .unwrap_or("unknown")
+            .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "parâmetro sem type.kind"))?
             .to_owned();
         bindings.push(Binding {
             name: name.to_owned(),
