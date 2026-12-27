@@ -207,6 +207,14 @@ mod tests {
             assert_eq!(bindings[1].slot, 2);
         }
         assert!(parse_reflection("{}").is_err());
+        assert!(parse_reflection(r#"{"parameters":[{"name":"x","type":{"kind":"t"}}]}"#).is_err());
+        assert!(
+            parse_reflection(r#"{"parameters":[{"name":"x","binding":{"index":0}}]}"#).is_err()
+        );
+        assert!(parse_reflection(
+            r#"{"parameters":[{"binding":{"index":0},"type":{"kind":"t"}}]}"#
+        )
+        .is_err());
         assert!(parse_reflection("nope").is_err());
     }
 
