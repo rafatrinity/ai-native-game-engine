@@ -653,7 +653,7 @@ mod tests {
     }
     impl PreTickHook for RecordingPre {
         fn before_tick(&self, context: &TickContext) -> Result<(), HookError> {
-            assert_eq!(context.tick(), 1);
+            assert!(context.tick() >= 1);
             self.log.borrow_mut().push(self.name);
             Ok(())
         }
@@ -665,7 +665,7 @@ mod tests {
     }
     impl PostTickHook for RecordingPost {
         fn after_tick(&self, snapshot: &RenderSnapshot) -> Result<(), HookError> {
-            assert_eq!(snapshot.tick(), 1);
+            assert!(snapshot.tick() >= 1);
             assert!(snapshot.hash().starts_with("sha256:"));
             self.log.borrow_mut().push(self.name);
             Ok(())
@@ -810,5 +810,36 @@ mod tests {
             );
         }
     }
-
+    #[test]
+    fn hook_context_and_snapshot_accessors() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        struct Probe(Rc<RefCell<Vec<String>>>);
+        impl PreTickHook for Probe {
+            fn before_tick(&self, context: &TickContext) -> Result<(), HookError> {
+                self.0.borrow_mut().push(format!(
+                    "{} {} {} {}",
+                    context.tick(),
+                    context.dt(),
+                    context.seed(),
+                    context.previous_state_hash()
+                ));
+                Ok(())
+            }
+        }
+        let runtime = Runtime::new(scene_with_body(), 45, 0.01);
+        assert!(runtime.is_ok());
+        if let Ok(mut runtime) = runtime {
+            runtime.add_pre_tick_hook(Probe(Rc::clone(&seen)));
+            assert!(runtime.step().is_ok());
+            let snapshot = runtime.render_snapshot();
+            assert_eq!(snapshot.tick(), 1);
+            assert_eq!(snapshot.bodies().len(), 1);
+            assert!(!snapshot.bodies()[0].id().is_empty());
+            let _ = snapshot.bodies()[0].position();
+            let _ = snapshot.bodies()[0].velocity();
+            assert!(snapshot.hash().starts_with("sha256:"));
+        }
+        assert_eq!(seen.borrow().len(), 1);
+        assert!(seen.borrow()[0].starts_with("1 0.01 45 sha256:"));
+    }
 }
