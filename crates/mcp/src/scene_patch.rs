@@ -696,4 +696,25 @@ mod tests {
         assert_eq!(error["retryable"], false);
         assert_eq!(fixture.read(), saved);
     }
+    #[test]
+    fn duplicate_entity_missing_component_and_unknown_scene_error() {
+        let fixture = Fixture::new();
+        let dup = patch(fixture.request(
+            "dup",
+            0,
+            json!([{"op":"add_entity","entity_id":"hero","entity":{"id":"hero","components":[]}}]),
+        ));
+        assert_eq!(dup["code"], "SCENE_ENTITY_ID_DUPLICATE", "{dup}");
+        let missing = patch(fixture.request(
+            "missing-comp",
+            0,
+            json!([{"op":"remove_component","entity_id":"hero","component_type":"camera"}]),
+        ));
+        assert_eq!(missing["code"], "SCENE_COMPONENT_NOT_FOUND", "{missing}");
+        let mut unknown = fixture.request("unknown-scene", 0, move_hero(2.0));
+        unknown["scene_id"] = json!("nope");
+        let response = patch(unknown);
+        assert_eq!(response["code"], "SCENE_NOT_FOUND", "{response}");
+        assert_eq!(fixture.validate()["revision"], 0);
+    }
 }
