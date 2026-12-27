@@ -1,0 +1,4 @@
+# Golden physics determinism fixtures — x86_64-unknown-linux-gnu (issue #50 fatia 1)
+free_fall_60t=sha256:0532d71c800c05e97ac4f18e7310f850389cf05b7dee4d8dcd71b74a94c8b979
+seeded_world_120t=sha256:5581f877870326a1e9b3886bc0bc2e7162d0dd26af997d76d7b9cc2b90df0ffa
+rng_splitmix64=sha256:ef82d847fede658d87a61078deeae43ce82ba292817a6596fefbf0bc16e508ca

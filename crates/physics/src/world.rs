@@ -18,6 +18,17 @@ pub const MAX_SUBSTEPS: u32 = 64;
 const STATE_HEADER: &str = "engine-physics-state-v1";
 const NAN_CODE: &str = "PHYSICS_NON_FINITE_STATE";
 
+/// Canonicaliza f64 para bits estáveis: NaN -> quiet NaN padrão, -0.0 -> +0.0.
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
 /// Relatório retornado após executar uma chamada de [`World::step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
@@ -255,14 +266,14 @@ impl World {
         let _ = writeln!(out, "tick={}", self.tick);
         let _ = writeln!(out, "seed={:016x}", self.seed);
         let _ = writeln!(out, "rng_state={:016x}", self.rng.state());
-        let _ = writeln!(out, "dt={:016x}", self.dt.to_bits());
+        let _ = writeln!(out, "dt={:016x}", canonical_f64_bits(self.dt));
         let _ = writeln!(out, "substeps={}", self.substeps);
         let _ = writeln!(
             out,
             "gravity={:016x} {:016x} {:016x}",
-            self.gravity.x.to_bits(),
-            self.gravity.y.to_bits(),
-            self.gravity.z.to_bits()
+            canonical_f64_bits(self.gravity.x),
+            canonical_f64_bits(self.gravity.y),
+            canonical_f64_bits(self.gravity.z)
         );
         let _ = writeln!(out, "halted={}", u8::from(self.halted));
         let _ = writeln!(out, "bodies={}", self.bodies.len());
@@ -274,13 +285,13 @@ impl World {
                 out,
                 "body {} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}",
                 body.id().as_str(),
-                pos.x.to_bits(),
-                pos.y.to_bits(),
-                pos.z.to_bits(),
-                vel.x.to_bits(),
-                vel.y.to_bits(),
-                vel.z.to_bits(),
-                body.inv_mass().to_bits(),
+                canonical_f64_bits(pos.x),
+                canonical_f64_bits(pos.y),
+                canonical_f64_bits(pos.z),
+                canonical_f64_bits(vel.x),
+                canonical_f64_bits(vel.y),
+                canonical_f64_bits(vel.z),
+                canonical_f64_bits(body.inv_mass()),
             );
         }
         out
@@ -529,5 +540,23 @@ fn parse_body_line(line: &str, allow_non_finite: bool) -> Result<Body, PhysicsEr
         Ok(Body::from_raw_parts(id, position, velocity, inv_mass))
     } else {
         Body::from_inv_mass(id, position, velocity, inv_mass)
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::canonical_f64_bits;
+    #[test]
+    fn canonical_bits_cover_nan_and_negative_zero() {
+        assert_eq!(canonical_f64_bits(-0.0), 0);
+        assert_eq!(
+            canonical_f64_bits(f64::from_bits(0x7ff8_0000_0000_0001)),
+            0x7ff8_0000_0000_0000
+        );
+        assert_eq!(
+            canonical_f64_bits(f64::from_bits(0x7ff0_0000_0000_0001)),
+            0x7ff8_0000_0000_0000
+        );
+        assert_eq!(canonical_f64_bits(1.5), 1.5f64.to_bits());
     }
 }
