@@ -9,6 +9,8 @@ use engine_ir::{parse_document, validate_project, Diagnostic, DocumentKind, Proj
 use engine_physics::{sha256_prefixed, Body, BodyId, Vec3, World};
 use serde_json::{json, Value};
 
+mod scene_patch;
+
 const MCP_COMMON: &str = include_str!("../../../schemas/mcp/v1/common.schema.json");
 const MCP_ERROR: &str = include_str!("../../../schemas/mcp/v1/error.schema.json");
 const PROJECT_REQUEST: &str =
@@ -19,6 +21,9 @@ const PHYSICS_REQUEST: &str =
     include_str!("../../../schemas/mcp/v1/physics-step.request.schema.json");
 const PHYSICS_RESPONSE: &str =
     include_str!("../../../schemas/mcp/v1/physics-step.response.schema.json");
+const PATCH_REQUEST: &str = include_str!("../../../schemas/mcp/v1/scene-patch.request.schema.json");
+const PATCH_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/scene-patch.response.schema.json");
 const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
 
 /// Erro MCP estruturado, com todos os campos obrigatórios do contrato.
@@ -96,6 +101,8 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         PROJECT_RESPONSE,
         PHYSICS_REQUEST,
         PHYSICS_RESPONSE,
+        PATCH_REQUEST,
+        PATCH_RESPONSE,
         IR_COMMON,
     ] {
         let schema: Value = serde_json::from_str(text)
@@ -163,7 +170,8 @@ fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
 pub fn list_tools() -> Value {
     json!({"tools":[
         {"name":"project_validate","description":"Carrega e valida os documentos IR v1 de um projeto local.","inputSchema":serde_json::from_str::<Value>(PROJECT_REQUEST).unwrap_or(Value::Null)},
-        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)}
+        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)},
+        {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)}
     ]})
 }
 
@@ -172,9 +180,9 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let (request_schema, response_schema) = match name {
         "project_validate" => (PROJECT_REQUEST, PROJECT_RESPONSE),
         "physics_step" => (PHYSICS_REQUEST, PHYSICS_RESPONSE),
-        "scene_patch" | "shader_check" | "render_capture" | "regression_diff" | "export_build" => {
+        "scene_patch" => (PATCH_REQUEST, PATCH_RESPONSE),
+        "shader_check" | "render_capture" | "regression_diff" | "export_build" => {
             let code = match name {
-                "scene_patch" => "SCENE_NOT_IMPLEMENTED",
                 "shader_check" => "SHADER_NOT_IMPLEMENTED",
                 "render_capture" => "RENDER_NOT_IMPLEMENTED",
                 "regression_diff" => "REGRESSION_NOT_IMPLEMENTED",
@@ -208,6 +216,7 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let response = match name {
         "project_validate" => project_validate(&request),
         "physics_step" => physics_step(&request),
+        "scene_patch" => scene_patch::scene_patch(&request),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
             "Ferramenta desconhecida.",
@@ -417,8 +426,16 @@ fn project_validate(request: &Value) -> Result<Value, ToolError> {
         .iter()
         .map(|d: &Diagnostic| serde_json::to_value(d).unwrap_or(Value::Null))
         .collect();
+    let revision = loaded
+        .project
+        .documents
+        .iter()
+        .filter(|(file, _)| DocumentKind::from_path(file) == Some(DocumentKind::Scene))
+        .filter_map(|(_, document)| scene_patch::document_revision(document))
+        .max()
+        .unwrap_or(0);
     Ok(
-        json!({"valid":valid,"revision":0,"ir_hash":hash_project(&loaded.raw),"diagnostics":diagnostics,"stats":{"scenes":scenes,"entities":entities}}),
+        json!({"valid":valid,"revision":revision,"ir_hash":hash_project(&loaded.raw),"diagnostics":diagnostics,"stats":{"scenes":scenes,"entities":entities}}),
     )
 }
 
@@ -716,7 +733,7 @@ fn physics_step(request: &Value) -> Result<Value, ToolError> {
     Ok(response)
 }
 
-/// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio, rede ou persistência.
+/// Serve JSON-RPC 2.0 em linhas até EOF, sem tokio nem rede.
 pub fn serve_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> std::io::Result<()> {
     loop {
         let mut buf = Vec::new();
@@ -881,9 +898,11 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, vec!["project_validate", "physics_step"]);
+        assert_eq!(
+            names,
+            vec!["project_validate", "physics_step", "scene_patch"]
+        );
         for name in [
-            "scene_patch",
             "shader_check",
             "render_capture",
             "regression_diff",
@@ -1219,14 +1238,13 @@ mod tests {
         assert_eq!(values[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(
             values[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(2)
+            Some(3)
         );
         assert_eq!(values[2]["result"]["isError"], true);
     }
     #[test]
     fn unimplemented_tools_use_their_namespace() {
         for (name, code) in [
-            ("scene_patch", "SCENE_NOT_IMPLEMENTED"),
             ("shader_check", "SHADER_NOT_IMPLEMENTED"),
             ("render_capture", "RENDER_NOT_IMPLEMENTED"),
             ("regression_diff", "REGRESSION_NOT_IMPLEMENTED"),
