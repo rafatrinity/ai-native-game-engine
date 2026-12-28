@@ -535,3 +535,179 @@ fn post_hook_failure_rolls_back_script_state() -> Result<(), RuntimeError> {
     );
     Ok(())
 }
+
+/// Hook pós-tick que rejeita a primeira tentativa de um tick específico e
+/// registra a velocidade do candidato em cada tentativa desse tick.
+struct RejectTickOnce {
+    tick: u64,
+    armed: std::cell::Cell<bool>,
+    velocities: std::rc::Rc<std::cell::RefCell<Vec<f64>>>,
+}
+
+impl engine_runtime::PostTickHook for RejectTickOnce {
+    fn after_tick(
+        &self,
+        snapshot: &engine_runtime::RenderSnapshot,
+    ) -> Result<(), engine_runtime::HookError> {
+        if snapshot.tick() == self.tick {
+            self.velocities
+                .borrow_mut()
+                .push(snapshot.bodies()[0].velocity()[0]);
+            if self.armed.replace(false) {
+                return Err(engine_runtime::HookError::new(
+                    "REJECTED_ONCE",
+                    "falha intencional",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn retry_after_confirmed_tick_preserves_guest_global_state() -> Result<(), RuntimeError> {
+    // Regressão do PR #80: tick 1 confirmado deixa contador=1 no guest.
+    // O hook rejeita o tick 2 (impulso 2, velocidade candidata 1.5); a
+    // repetição precisa reproduzir exatamente o mesmo impulso/resultado,
+    // não voltar ao contador inicial (impulso 1, velocidade 1.0).
+    let velocities = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut runtime = Runtime::new(single_body_scene(), 18, 0.1)?;
+    runtime.attach_script(&guest_counter_impulse(false))?;
+    runtime.add_post_tick_hook(RejectTickOnce {
+        tick: 2,
+        armed: std::cell::Cell::new(true),
+        velocities: std::rc::Rc::clone(&velocities),
+    });
+
+    runtime.step()?; // tick 1: impulso 1, dv = 0.5
+    assert_eq!(runtime.tick(), 1);
+    assert_eq!(
+        runtime.render_snapshot().bodies()[0].velocity(),
+        [0.5, 0.0, 0.0]
+    );
+
+    assert!(matches!(
+        runtime.step(),
+        Err(RuntimeError::HookFailed { .. })
+    ));
+    assert_eq!(runtime.tick(), 1);
+    assert_eq!(runtime.hash_history().len(), 1);
+
+    runtime.step()?; // repetição do tick 2: impulso 2 de novo, dv = 1.0
+    assert_eq!(runtime.tick(), 2);
+    assert_eq!(
+        runtime.render_snapshot().bodies()[0].velocity(),
+        [1.5, 0.0, 0.0]
+    );
+    // Tentativa rejeitada e repetição idênticas.
+    assert_eq!(&*velocities.borrow(), &[1.5, 1.5]);
+    Ok(())
+}
+
+/// Guest com global contador E região de estado declarada de 1 byte:
+/// a cada tick incrementa ambos e aplica impulso `global * 10 + região`.
+fn guest_counter_and_region_impulse() -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    // Tipos: 0=(i32,f64,f64,f64)->i32, 1=(i32)->i32, 2=()->i32
+    section(
+        &mut out,
+        1,
+        &[
+            3, 0x60, 4, 0x7f, 0x7c, 0x7c, 0x7c, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f,
+        ],
+    );
+    let mut imports = vec![1];
+    name(&mut imports, "engine_v1");
+    name(&mut imports, "apply_impulse");
+    imports.extend_from_slice(&[0x00, 0]);
+    section(&mut out, 2, &imports);
+    // Funções: on_tick (tipo 1), engine_state_ptr (tipo 2), engine_state_len (tipo 2).
+    section(&mut out, 3, &[3, 1, 2, 2]);
+    // Memória: 1 página.
+    section(&mut out, 5, &[1, 0x00, 0x01]);
+    // Global mutável i32 = 0.
+    section(&mut out, 6, &[1, 0x7f, 0x01, 0x41, 0x00, 0x0b]);
+    let mut exports = vec![4];
+    name(&mut exports, "on_tick");
+    exports.extend_from_slice(&[0x00, 1]);
+    name(&mut exports, "memory");
+    exports.extend_from_slice(&[0x02, 0]);
+    name(&mut exports, "engine_state_ptr");
+    exports.extend_from_slice(&[0x00, 2]);
+    name(&mut exports, "engine_state_len");
+    exports.extend_from_slice(&[0x00, 3]);
+    section(&mut out, 7, &exports);
+
+    let mut code = vec![
+        0x23, 0x00, 0x41, 0x01, 0x6a, 0x24, 0x00, // global += 1
+        0x41, 0x00, // endereço 0
+        0x41, 0x00, 0x2d, 0x00, 0x00, // i32.load8_u [0]
+        0x41, 0x01, 0x6a, // + 1
+        0x3a, 0x00, 0x00, // i32.store8 [0]
+        0x41, 0x00, // entidade 0
+        0x23, 0x00, 0x41, 0x0a, 0x6c, // global * 10
+        0x41, 0x00, 0x2d, 0x00, 0x00, // i32.load8_u [0]
+        0x6a, // soma
+        0xb7, // f64.convert_i32_s
+    ];
+    push_f64_const(&mut code, 0.0);
+    push_f64_const(&mut code, 0.0);
+    code.extend_from_slice(&[0x10, 0x00, 0x1a, 0x41, 0x00]); // call; drop; 0
+    let mut bodies = vec![3];
+    leb(&mut bodies, u32::try_from(code.len() + 2).unwrap_or(0));
+    bodies.push(0);
+    bodies.extend_from_slice(&code);
+    bodies.push(0x0b);
+    bodies.extend_from_slice(&[4, 0, 0x41, 0x00, 0x0b]); // ptr -> 0
+    bodies.extend_from_slice(&[4, 0, 0x41, 0x01, 0x0b]); // len -> 1
+    section(&mut out, 10, &bodies);
+    out
+}
+
+#[test]
+fn retry_after_reload_replays_from_restored_region_base() -> Result<(), RuntimeError> {
+    // Tick 1: global=1, região=1, impulso 11. Reload do mesmo módulo:
+    // região restaurada (1), global do zero, histórico de replay zerado —
+    // a base do replay passa a ser a região restaurada, não o zero.
+    // Tick 2 confirmado: global=1, região=2, impulso 12.
+    // Tick 3 rejeitado pelo hook: global=2, região=3, impulso 23; a
+    // repetição precisa reproduzir 23 (replay do tick 2 sobre a base 1),
+    // não 22 (replay sobre região zerada) nem 13 (global perdido).
+    let velocities = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let wasm = guest_counter_and_region_impulse();
+    let mut runtime = Runtime::new(single_body_scene(), 19, 0.1)?;
+    runtime.attach_script(&wasm)?;
+    runtime.add_post_tick_hook(RejectTickOnce {
+        tick: 3,
+        armed: std::cell::Cell::new(true),
+        velocities: std::rc::Rc::clone(&velocities),
+    });
+
+    runtime.step()?; // impulso 11, dv = 5.5
+    assert_eq!(
+        runtime.render_snapshot().bodies()[0].velocity(),
+        [5.5, 0.0, 0.0]
+    );
+    runtime.reload_script(&wasm)?;
+    runtime.step()?; // impulso 12, dv = 6.0
+    assert_eq!(runtime.tick(), 2);
+    assert_eq!(
+        runtime.render_snapshot().bodies()[0].velocity(),
+        [11.5, 0.0, 0.0]
+    );
+
+    assert!(matches!(
+        runtime.step(),
+        Err(RuntimeError::HookFailed { .. })
+    ));
+    assert_eq!(runtime.tick(), 2);
+
+    runtime.step()?; // repetição: impulso 23, dv = 11.5
+    assert_eq!(runtime.tick(), 3);
+    assert_eq!(
+        runtime.render_snapshot().bodies()[0].velocity(),
+        [23.0, 0.0, 0.0]
+    );
+    assert_eq!(&*velocities.borrow(), &[23.0, 23.0]);
+    Ok(())
+}

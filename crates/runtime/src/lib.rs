@@ -271,21 +271,46 @@ struct AttachedScript {
     /// Bytes do módulo ativo, retidos para reinstanciar a instância e
     /// desfazer escritas do guest (memória/globais) num tick que falhar.
     wasm: Vec<u8>,
+    /// Região de estado declarada restaurada no attach/reload: é a base
+    /// sobre a qual o replay dos ticks confirmados reconstrói o estado.
+    /// `None` quando nada foi restaurado (instância nova parte do zero).
+    base_state: Option<Vec<u8>>,
+    /// Contextos dos ticks confirmados desde o attach/reload, na ordem.
+    ///
+    /// O guest é determinístico e só observa o binding (tick/posições),
+    /// então reexecutar esses contextos numa instância nova — partindo de
+    /// `base_state` — reconstrói o estado mutável completo (globais,
+    /// tabelas, memória inteira e região declarada), não só a região.
+    ///
+    /// Custo: memória O(ticks confirmados × corpos) para os contextos
+    /// (24 bytes de posição por corpo/tick, mais overhead) e rollback
+    /// O(ticks confirmados) reexecuções, cada uma sob os limites de
+    /// fuel/epoch do ADR 0009. Não há teto nem compactação nesta fatia:
+    /// sessões longas pagam esse custo até um checkpoint futuro.
+    confirmed: Vec<ScriptTickContext>,
 }
 
 impl AttachedScript {
-    /// Restaura a instância ao estado de antes do tick que falhou: nova
-    /// instância do mesmo módulo (memória/globais/tabelas do zero) com a
-    /// região de estado declarada restaurada do snapshot pré-tick. Se a
-    /// reinstanciação falhar, ao menos a região declarada é restaurada na
-    /// instância atual.
+    /// Restaura a instância ao estado de antes do tick que falhou,
+    /// preservando o estado mutável completo dos ticks já confirmados:
+    /// nova instância do mesmo módulo, região declarada restaurada da
+    /// base de attach/reload e replay dos contextos confirmados
+    /// (impulsos descartados). Se reinstanciação ou replay falharem —
+    /// o replay só pode falhar por limite de parede (epoch), já que os
+    /// mesmos contextos executaram com sucesso — ao menos a região
+    /// declarada pré-tick é restaurada na instância atual.
     fn rollback(&mut self, snapshot: Option<&[u8]>) {
         if let Ok(mut fresh) = self.host.load_tick(&self.wasm) {
-            let restored = match snapshot {
+            let restored = match &self.base_state {
                 Some(state) => fresh.restore(state).is_ok(),
                 None => true,
             };
-            if restored {
+            let replayed = restored
+                && self
+                    .confirmed
+                    .iter()
+                    .all(|context| fresh.run_tick(context.clone()).is_ok());
+            if replayed {
                 self.instance = fresh;
                 return;
             }
@@ -445,15 +470,21 @@ impl Runtime {
     ) -> Result<(), RuntimeError> {
         let host = ScriptHost::new(limits)?;
         let mut candidate = host.load_tick(wasm)?;
-        if let Some(current) = &self.script {
-            if let Some(state) = current.instance.snapshot() {
-                candidate.restore(&state)?;
-            }
+        // A região restaurada vira a base do replay; o histórico de ticks
+        // confirmados zera porque o módulo (e seus globais) é novo.
+        let base_state = self
+            .script
+            .as_ref()
+            .and_then(|current| current.instance.snapshot());
+        if let Some(state) = &base_state {
+            candidate.restore(state)?;
         }
         self.script = Some(AttachedScript {
             host,
             instance: candidate,
             wasm: wasm.to_vec(),
+            base_state,
+            confirmed: Vec::new(),
         });
         Ok(())
     }
@@ -470,8 +501,14 @@ impl Runtime {
                 },
             });
         };
+        // A região restaurada na troca é a base do replay posterior;
+        // globais/tabelas/memória fora dela vêm do módulo novo, então o
+        // histórico de ticks confirmados zera. Em falha, nada muda.
+        let base_state = attached.instance.snapshot();
         attached.host.reload_tick(&mut attached.instance, wasm)?;
         attached.wasm = wasm.to_vec();
+        attached.base_state = base_state;
+        attached.confirmed.clear();
         Ok(())
     }
 
@@ -499,8 +536,10 @@ impl Runtime {
     /// A física opera numa cópia candidata. Qualquer erro (hook, script ou
     /// física) descarta essa cópia, sem avançar tick, hash ou histórico do
     /// runtime, e restaura a instância do script ao estado pré-tick
-    /// (reinstanciação + região de estado declarada), de modo que repetir o
-    /// tick é determinístico e nenhum efeito parcial fica silencioso.
+    /// completo (reinstanciação + região base de attach/reload + replay
+    /// dos ticks confirmados), de modo que repetir o tick é determinístico
+    /// mesmo após ticks confirmados e nenhum efeito parcial fica
+    /// silencioso.
     pub fn step(&mut self) -> Result<String, RuntimeError> {
         let next_tick = self
             .world
@@ -529,7 +568,13 @@ impl Runtime {
             .as_ref()
             .and_then(|script| script.instance.snapshot());
         match self.step_candidate(next_tick) {
-            Ok(hash) => Ok(hash),
+            Ok((hash, script_context)) => {
+                // Só tick confirmado entra no histórico de replay.
+                if let (Some(script), Some(context)) = (self.script.as_mut(), script_context) {
+                    script.confirmed.push(context);
+                }
+                Ok(hash)
+            }
             Err(error) => {
                 if let Some(script) = self.script.as_mut() {
                     script.rollback(script_snapshot.as_deref());
@@ -539,8 +584,12 @@ impl Runtime {
         }
     }
 
-    fn step_candidate(&mut self, next_tick: u64) -> Result<String, RuntimeError> {
+    fn step_candidate(
+        &mut self,
+        next_tick: u64,
+    ) -> Result<(String, Option<ScriptTickContext>), RuntimeError> {
         let mut candidate = self.world.clone();
+        let mut confirmed_context = None;
         if let Some(script) = self.script.as_mut() {
             let body_ids: Vec<BodyId> = candidate.bodies().keys().cloned().collect();
             let positions: Vec<[f64; 3]> = candidate
@@ -552,7 +601,8 @@ impl Runtime {
                 tick: next_tick,
                 positions,
             };
-            let impulses = script.instance.run_tick(script_context)?;
+            let impulses = script.instance.run_tick(script_context.clone())?;
+            confirmed_context = Some(script_context);
             for impulse in impulses {
                 let body_id =
                     body_ids
@@ -584,7 +634,7 @@ impl Runtime {
         self.world = candidate;
         let hash = report.state_hash;
         self.hash_history.push(hash.clone());
-        Ok(hash)
+        Ok((hash, confirmed_context))
     }
 
     /// Avança ticks e devolve um hash por tick na ordem de execução.
