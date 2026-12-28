@@ -1,8 +1,8 @@
 //! Fatia 1 da #70: SSIM por janela/canal reprova o que o global aprovava.
 
 use engine_render::{
-    evaluate, evaluate_windowed, parse_baseline_v2, ssim, ssim_windowed, CiTier, GateThresholds,
-    Rgba8Frame, Thresholds,
+    evaluate, evaluate_windowed, parse_baseline, parse_baseline_v2, ssim, ssim_windowed, CiTier,
+    Evidence, GateThresholds, Rgba8Frame, Thresholds,
 };
 
 fn solid(width: u32, height: u32, rgba: [u8; 4]) -> Rgba8Frame {
@@ -32,8 +32,15 @@ fn identical_patterned_frame_passes_with_worst_block_evidence() {
     if let Ok(evidence) = evidence {
         assert_eq!(evidence.ci_tier, CiTier::Cpu);
         assert_eq!(evidence.ssim, 1.0);
-        assert_eq!(evidence.worst_block_ssim, 1.0);
-        assert_eq!(evidence.channel_ssim, [1.0; 4]);
+    }
+    // Detalhe por janela vive na evidência separada de evaluate_windowed.
+    let detailed = evaluate_windowed(&frame, &frame.clone(), GateThresholds::from(thresholds()));
+    assert!(detailed.is_ok());
+    if let Ok(detailed) = detailed {
+        assert_eq!(detailed.ci_tier, CiTier::Cpu);
+        assert_eq!(detailed.ssim, 1.0);
+        assert_eq!(detailed.worst_block_ssim, 1.0);
+        assert_eq!(detailed.channel_ssim, [1.0; 4]);
     }
     assert_eq!(ssim(&frame, &frame.clone()), Ok(1.0));
 }
@@ -237,4 +244,160 @@ fn baseline_v2_parses_and_windowed_thresholds_apply() {
         evaluate_windowed(&solid(8, 8, [0, 0, 0, 255]), &baseline, loose),
         Err(f) if f.metric == "black_frame"
     ));
+}
+
+#[test]
+fn evidence_keeps_historical_literal_shape() {
+    // B2: construção literal antiga (três campos) continua compilando.
+    let evidence = Evidence {
+        ci_tier: CiTier::Cpu,
+        mean_luma: 0.5,
+        ssim: 0.99,
+    };
+    assert_eq!(evidence.ci_tier, CiTier::Cpu);
+    assert_eq!(evidence.mean_luma, 0.5);
+    assert_eq!(evidence.ssim, 0.99);
+    // E a detalhada converte para a histórica sem perder os três campos.
+    let frame = solid(8, 8, [128, 128, 128, 255]);
+    let detailed = evaluate_windowed(&frame, &frame.clone(), GateThresholds::from(thresholds()));
+    assert!(detailed.is_ok());
+    if let Ok(detailed) = detailed {
+        let historical = Evidence::from(detailed);
+        assert_eq!(historical.ci_tier, detailed.ci_tier);
+        assert_eq!(historical.mean_luma, detailed.mean_luma);
+        assert_eq!(historical.ssim, detailed.ssim);
+    }
+}
+
+#[test]
+fn invalid_thresholds_fail_closed_in_baselines() {
+    // B1: -inf aprovaria qualquer frame e NaN nunca reprovaria numa
+    // comparação direta; baseline com qualquer um deles é inválido.
+    for bad in ["-inf", "inf", "-0.1", "1.1", "NaN"] {
+        let v2 = format!("version=2\nmin_mean_luma=0.01\nmin_ssim={bad}\nmin_worst_block_ssim=0.9");
+        assert!(
+            matches!(parse_baseline_v2(&v2), Err(f) if f.metric == "baseline"),
+            "v2 min_ssim={bad} deveria reprovar"
+        );
+        let v2_luma =
+            format!("version=2\nmin_mean_luma={bad}\nmin_ssim=0.98\nmin_worst_block_ssim=0.9");
+        assert!(parse_baseline_v2(&v2_luma).is_err(), "v2 luma={bad}");
+        let v2_worst =
+            format!("version=2\nmin_mean_luma=0.01\nmin_ssim=0.98\nmin_worst_block_ssim={bad}");
+        assert!(parse_baseline_v2(&v2_worst).is_err(), "v2 worst={bad}");
+        let v1 = format!("min_mean_luma=0.01\nmin_ssim={bad}");
+        assert!(parse_baseline(&v1).is_err(), "v1 min_ssim={bad}");
+        let v1_luma = format!("min_mean_luma={bad}\nmin_ssim=0.98");
+        assert!(parse_baseline(&v1_luma).is_err(), "v1 luma={bad}");
+    }
+    // Fronteiras do intervalo são válidas.
+    assert!(parse_baseline("min_mean_luma=0\nmin_ssim=1").is_ok());
+    assert!(
+        parse_baseline_v2("version=2\nmin_mean_luma=0\nmin_ssim=1\nmin_worst_block_ssim=1").is_ok()
+    );
+}
+
+#[test]
+fn duplicate_baseline_keys_are_rejected() {
+    // Última ocorrência nunca sobrescreve: duplicada reprova, mesmo que a
+    // segunda seja frouxa ou a primeira seja inválida.
+    assert!(parse_baseline_v2(
+        "version=2\nmin_mean_luma=0.01\nmin_ssim=0.98\nmin_ssim=0\nmin_worst_block_ssim=0.9"
+    )
+    .is_err());
+    assert!(parse_baseline_v2(
+        "version=2\nversion=2\nmin_mean_luma=0.01\nmin_ssim=0.98\nmin_worst_block_ssim=0.9"
+    )
+    .is_err());
+    assert!(parse_baseline_v2(
+        "version=2\nci_tier=CPU\nci_tier=CPU\nmin_mean_luma=0.01\nmin_ssim=0.98\nmin_worst_block_ssim=0.9"
+    )
+    .is_err());
+    assert!(parse_baseline_v2(
+        "version=2\nmin_mean_luma=0.01\nmin_mean_luma=0\nmin_ssim=0.98\nmin_worst_block_ssim=0.9"
+    )
+    .is_err());
+    assert!(parse_baseline("min_mean_luma=0.01\nmin_ssim=0.98\nmin_ssim=0").is_err());
+    assert!(parse_baseline("ci_tier=CPU\nci_tier=CPU\nmin_mean_luma=0.01\nmin_ssim=0.98").is_err());
+    assert!(parse_baseline("min_mean_luma=-inf\nmin_mean_luma=0.01\nmin_ssim=0.98").is_err());
+}
+
+#[test]
+fn directly_constructed_invalid_thresholds_never_approve() {
+    // Frame idêntico aprovaria com limiar válido; com limiar inválido
+    // construído direto reprova nomeando o limiar, em qualquer campo.
+    let frame = solid(8, 8, [128, 128, 128, 255]);
+    let valid = GateThresholds {
+        min_mean_luma: 0.01,
+        min_ssim: 0.98,
+        min_worst_block_ssim: 0.98,
+    };
+    assert!(evaluate_windowed(&frame, &frame.clone(), valid).is_ok());
+    for bad in [f64::NEG_INFINITY, f64::INFINITY, -0.1, 1.1, f64::NAN] {
+        for (metric, gate) in [
+            (
+                "min_mean_luma",
+                GateThresholds {
+                    min_mean_luma: bad,
+                    ..valid
+                },
+            ),
+            (
+                "min_ssim",
+                GateThresholds {
+                    min_ssim: bad,
+                    ..valid
+                },
+            ),
+            (
+                "min_worst_block_ssim",
+                GateThresholds {
+                    min_worst_block_ssim: bad,
+                    ..valid
+                },
+            ),
+        ] {
+            let verdict = evaluate_windowed(&frame, &frame.clone(), gate);
+            assert!(
+                matches!(&verdict, Err(f) if f.metric == metric),
+                "{metric}={bad} deveria reprovar nomeando o limiar: {verdict:?}"
+            );
+        }
+        // Caminho v1 (evaluate) idem, nos dois limiares.
+        let v1_luma = evaluate(
+            &frame,
+            &frame.clone(),
+            Thresholds {
+                min_mean_luma: bad,
+                min_ssim: 0.98,
+            },
+        );
+        assert!(matches!(v1_luma, Err(f) if f.metric == "min_mean_luma"));
+        let v1_ssim = evaluate(
+            &frame,
+            &frame.clone(),
+            Thresholds {
+                min_mean_luma: 0.01,
+                min_ssim: bad,
+            },
+        );
+        assert!(matches!(v1_ssim, Err(f) if f.metric == "min_ssim"));
+    }
+    // Nem frame preto mascara limiar inválido: validação vem primeiro.
+    let black = solid(8, 8, [0, 0, 0, 255]);
+    let nan_gate = GateThresholds {
+        min_ssim: f64::NAN,
+        ..valid
+    };
+    assert!(matches!(
+        evaluate_windowed(&black, &frame, nan_gate),
+        Err(f) if f.metric == "min_ssim"
+    ));
+    // Fronteiras válidas aprovam frame idêntico.
+    let bounds = GateThresholds {
+        min_mean_luma: 0.0,
+        min_ssim: 1.0,
+        min_worst_block_ssim: 1.0,
+    };
+    assert!(evaluate_windowed(&frame, &frame.clone(), bounds).is_ok());
 }

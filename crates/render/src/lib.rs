@@ -11,7 +11,11 @@
 //! janela/canal; [`ssim_windowed`], [`GateThresholds`],
 //! [`evaluate_windowed`] e [`parse_baseline_v2`] expõem o relatório completo
 //! e o limiar próprio do pior bloco. [`evaluate`] aplica o limiar de SSIM
-//! também ao pior bloco.
+//! também ao pior bloco. [`Evidence`] mantém a forma histórica
+//! (`ci_tier`, `mean_luma`, `ssim`); o detalhe por janela vive em
+//! [`WindowedEvidence`]. Limiares são fail-closed: qualquer valor não-finito
+//! ou fora de `[0, 1]`, venha do baseline ou construído direto, reprova com
+//! erro estruturado em vez de aprovar em silêncio.
 
 /// Nível de CI da evidência visual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +31,9 @@ pub enum CiTier {
 /// Falha do gate visual, nomeando a métrica.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateFailure {
-    /// Métrica que reprovou: black_frame, nan, ssim ou dimension.
+    /// Métrica que reprovou: black_frame, nan, ssim, ssim_worst_block,
+    /// dimension, baseline ou o nome do limiar inválido (`min_mean_luma`,
+    /// `min_ssim`, `min_worst_block_ssim`).
     pub metric: &'static str,
     /// Valor observado.
     pub value: f64,
@@ -102,7 +108,10 @@ pub const SSIM_BLOCK: u32 = 8;
 /// Relatório completo do SSIM por janela e canal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SsimReport {
-    /// Média sobre todos os blocos e canais RGBA. Idêntico = 1.0.
+    /// Média **não ponderada** sobre blocos×canais RGBA: cada bloco×canal
+    /// pesa igual, inclusive blocos de borda menores que
+    /// [`SSIM_BLOCK`]×[`SSIM_BLOCK`] (contrato da métrica; ponderar por área
+    /// mudaria o valor e exigiria baseline novo). Idêntico = 1.0.
     pub mean_ssim: f64,
     /// Pior SSIM bloco×canal: objeto pequeno removido reprova aqui mesmo
     /// quando a média aprova.
@@ -111,7 +120,8 @@ pub struct SsimReport {
     pub worst_block: (u32, u32),
     /// Canal do pior bloco: 0=R, 1=G, 2=B, 3=A.
     pub worst_channel: usize,
-    /// SSIM médio por canal RGBA (alpha incluído).
+    /// SSIM médio por canal RGBA (alpha incluído), também não ponderado:
+    /// média simples dos blocos do canal, borda pesando igual a bloco cheio.
     pub channel_ssim: [f64; 4],
     /// Número de blocos avaliados.
     pub blocks: usize,
@@ -131,6 +141,11 @@ fn dimension_failure(a: &Rgba8Frame, b: &Rgba8Frame) -> GateFailure {
 /// dimensões) antes de qualquer leitura de pixel: buffer com resto, buffer
 /// curto ou dimensão com overflow reprova com métrica `dimension`, sem
 /// descartar byte algum em silêncio e sem panic.
+///
+/// Contrato da média: **não ponderada por área** — cada bloco×canal entra
+/// com peso 1 em `mean_ssim` e cada bloco com peso 1 em `channel_ssim`,
+/// mesmo blocos de borda com menos pixels. É a definição vigente da
+/// métrica contra a qual os baselines foram calibrados.
 ///
 /// # Errors
 /// [`GateFailure`] métrica `dimension` em divergência de tamanho/formato.
@@ -249,7 +264,8 @@ impl From<Thresholds> for GateThresholds {
     }
 }
 
-/// Evidência de um gate aprovado.
+/// Evidência de um gate aprovado (forma histórica, compatível: construção
+/// literal com estes três campos continua compilando).
 #[derive(Debug, Clone, Copy)]
 pub struct Evidence {
     /// Nível de CI em que a evidência foi produzida.
@@ -258,27 +274,83 @@ pub struct Evidence {
     pub mean_luma: f64,
     /// SSIM médio janela/canal observado.
     pub ssim: f64,
+}
+
+/// Evidência detalhada de um gate aprovado por [`evaluate_windowed`]:
+/// a [`Evidence`] histórica mais o detalhe por janela/canal.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowedEvidence {
+    /// Nível de CI em que a evidência foi produzida.
+    pub ci_tier: CiTier,
+    /// Luminância média observada.
+    pub mean_luma: f64,
+    /// SSIM médio janela/canal observado (média não ponderada por área).
+    pub ssim: f64,
     /// Pior SSIM bloco×canal observado.
     pub worst_block_ssim: f64,
     /// Origem `(x, y)` do pior bloco, em pixels.
     pub worst_block: (u32, u32),
     /// Canal do pior bloco: 0=R, 1=G, 2=B, 3=A.
     pub worst_channel: usize,
-    /// SSIM médio por canal RGBA.
+    /// SSIM médio por canal RGBA (não ponderado por área).
     pub channel_ssim: [f64; 4],
+}
+
+impl From<WindowedEvidence> for Evidence {
+    fn from(detailed: WindowedEvidence) -> Self {
+        Self {
+            ci_tier: detailed.ci_tier,
+            mean_luma: detailed.mean_luma,
+            ssim: detailed.ssim,
+        }
+    }
+}
+
+/// Limiar válido: finito e em `[0, 1]`. NaN/inf/fora do intervalo nunca
+/// aprova — comparação com NaN é sempre falsa e `-inf` aprovaria qualquer
+/// frame, então a validação é explícita e anterior a qualquer métrica.
+fn valid_threshold(value: f64) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
+}
+
+fn threshold_failure(metric: &'static str, value: f64) -> GateFailure {
+    GateFailure {
+        metric,
+        value,
+        // Limite do intervalo violado (NaN cai no piso).
+        threshold: if value > 1.0 { 1.0 } else { 0.0 },
+    }
+}
+
+fn validate_thresholds(thresholds: &GateThresholds) -> Result<(), GateFailure> {
+    for (metric, value) in [
+        ("min_mean_luma", thresholds.min_mean_luma),
+        ("min_ssim", thresholds.min_ssim),
+        ("min_worst_block_ssim", thresholds.min_worst_block_ssim),
+    ] {
+        if !valid_threshold(value) {
+            return Err(threshold_failure(metric, value));
+        }
+    }
+    Ok(())
 }
 
 /// Avalia frame contra baseline com limiares v2. Frame preto, SSIM médio
 /// baixo ou pior bloco baixo reprova nomeando a métrica (`black_frame`,
 /// `ssim`, `ssim_worst_block` ou `dimension`).
 ///
+/// Fail-closed: limiar não-finito ou fora de `[0, 1]` — mesmo construído
+/// direto em [`GateThresholds`], sem passar pelo baseline — reprova antes
+/// de qualquer métrica, com `metric` igual ao nome do limiar inválido.
+///
 /// # Errors
-/// [`GateFailure`] com a métrica divergente.
+/// [`GateFailure`] com a métrica divergente ou o limiar inválido.
 pub fn evaluate_windowed(
     frame: &Rgba8Frame,
     baseline: &Rgba8Frame,
     thresholds: GateThresholds,
-) -> Result<Evidence, GateFailure> {
+) -> Result<WindowedEvidence, GateFailure> {
+    validate_thresholds(&thresholds)?;
     if !frame.is_well_formed() || !baseline.is_well_formed() {
         return Err(GateFailure {
             metric: "dimension",
@@ -309,7 +381,7 @@ pub fn evaluate_windowed(
             threshold: thresholds.min_worst_block_ssim,
         });
     }
-    Ok(Evidence {
+    Ok(WindowedEvidence {
         ci_tier: CiTier::Cpu,
         mean_luma,
         ssim: report.mean_ssim,
@@ -321,15 +393,21 @@ pub fn evaluate_windowed(
 }
 
 /// Avalia frame contra baseline (limiares v1; pior bloco herda `min_ssim`).
+/// Mesma validação fail-closed de [`evaluate_windowed`]: limiar não-finito
+/// ou fora de `[0, 1]` reprova nomeando o limiar, nunca aprova.
 ///
 /// # Errors
-/// [`GateFailure`] com a métrica divergente.
+/// [`GateFailure`] com a métrica divergente ou o limiar inválido.
 pub fn evaluate(
     frame: &Rgba8Frame,
     baseline: &Rgba8Frame,
     thresholds: Thresholds,
 ) -> Result<Evidence, GateFailure> {
-    evaluate_windowed(frame, baseline, GateThresholds::from(thresholds))
+    Ok(Evidence::from(evaluate_windowed(
+        frame,
+        baseline,
+        GateThresholds::from(thresholds),
+    )?))
 }
 
 /// Reprova frame float com qualquer NaN/inf.
@@ -349,93 +427,102 @@ pub fn reject_non_finite(values: &[f32]) -> Result<(), GateFailure> {
     }
 }
 
+fn baseline_failure() -> GateFailure {
+    GateFailure {
+        metric: "baseline",
+        value: 0.0,
+        threshold: 0.0,
+    }
+}
+
+/// Valor de limiar do baseline: só aceita finito em `[0, 1]`. `inf`,
+/// `-inf` e `NaN` parseiam como `f64`, então a faixa é checada aqui —
+/// baseline adulterado nunca vira aprovação automática.
+fn parse_threshold(value: &str) -> Result<f64, GateFailure> {
+    match value.parse::<f64>() {
+        Ok(parsed) if valid_threshold(parsed) => Ok(parsed),
+        _ => Err(baseline_failure()),
+    }
+}
+
 /// Parseia o baseline versionado (chave=valor), sem atualização automática.
+/// Fail-closed: chave duplicada, limiar ausente, não-finito ou fora de
+/// `[0, 1]` reprova — a última ocorrência nunca sobrescreve a anterior.
 ///
 /// # Errors
 /// [`GateFailure`] métrica `baseline` em arquivo inválido.
 pub fn parse_baseline(text: &str) -> Result<Thresholds, GateFailure> {
-    let mut thresholds = Thresholds {
-        min_mean_luma: f64::NAN,
-        min_ssim: f64::NAN,
-    };
+    let (mut min_mean_luma, mut min_ssim, mut ci_tier_seen) = (None, None, false);
     for line in text
         .lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
     {
         let Some((key, value)) = line.split_once('=') else {
-            return Err(GateFailure {
-                metric: "baseline",
-                value: 0.0,
-                threshold: 0.0,
-            });
+            return Err(baseline_failure());
         };
         match key {
-            "min_mean_luma" => thresholds.min_mean_luma = value.parse().unwrap_or(f64::NAN),
-            "min_ssim" => thresholds.min_ssim = value.parse().unwrap_or(f64::NAN),
-            "ci_tier" if value == "CPU" => {}
-            _ => {
-                return Err(GateFailure {
-                    metric: "baseline",
-                    value: 0.0,
-                    threshold: 0.0,
-                })
+            "min_mean_luma" if min_mean_luma.is_none() => {
+                min_mean_luma = Some(parse_threshold(value)?);
             }
+            "min_ssim" if min_ssim.is_none() => {
+                min_ssim = Some(parse_threshold(value)?);
+            }
+            "ci_tier" if value == "CPU" && !ci_tier_seen => ci_tier_seen = true,
+            _ => return Err(baseline_failure()),
         }
     }
-    if thresholds.min_mean_luma.is_nan() || thresholds.min_ssim.is_nan() {
-        return Err(GateFailure {
-            metric: "baseline",
-            value: 0.0,
-            threshold: 0.0,
-        });
+    match (min_mean_luma, min_ssim) {
+        (Some(min_mean_luma), Some(min_ssim)) => Ok(Thresholds {
+            min_mean_luma,
+            min_ssim,
+        }),
+        _ => Err(baseline_failure()),
     }
-    Ok(thresholds)
 }
 
 /// Parseia o baseline v2 (chave=valor com `version=2` e
 /// `min_worst_block_ssim`), sem atualização automática. Baseline v1 continua
-/// em [`parse_baseline`]; chave desconhecida ou limiar ausente reprova.
+/// em [`parse_baseline`]. Fail-closed como o v1: chave duplicada (inclusive
+/// `version`/`ci_tier`), chave desconhecida, limiar ausente, não-finito ou
+/// fora de `[0, 1]` reprova.
 ///
 /// # Errors
 /// [`GateFailure`] métrica `baseline` em arquivo inválido.
 pub fn parse_baseline_v2(text: &str) -> Result<GateThresholds, GateFailure> {
-    let invalid = || GateFailure {
-        metric: "baseline",
-        value: 0.0,
-        threshold: 0.0,
-    };
-    let mut thresholds = GateThresholds {
-        min_mean_luma: f64::NAN,
-        min_ssim: f64::NAN,
-        min_worst_block_ssim: f64::NAN,
-    };
-    let mut version_seen = false;
+    let (mut min_mean_luma, mut min_ssim, mut min_worst_block_ssim) = (None, None, None);
+    let (mut version_seen, mut ci_tier_seen) = (false, false);
     for line in text
         .lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
     {
         let Some((key, value)) = line.split_once('=') else {
-            return Err(invalid());
+            return Err(baseline_failure());
         };
         match key {
-            "version" if value == "2" => version_seen = true,
-            "min_mean_luma" => thresholds.min_mean_luma = value.parse().unwrap_or(f64::NAN),
-            "min_ssim" => thresholds.min_ssim = value.parse().unwrap_or(f64::NAN),
-            "min_worst_block_ssim" => {
-                thresholds.min_worst_block_ssim = value.parse().unwrap_or(f64::NAN);
+            "version" if value == "2" && !version_seen => version_seen = true,
+            "min_mean_luma" if min_mean_luma.is_none() => {
+                min_mean_luma = Some(parse_threshold(value)?);
             }
-            "ci_tier" if value == "CPU" => {}
-            _ => return Err(invalid()),
+            "min_ssim" if min_ssim.is_none() => {
+                min_ssim = Some(parse_threshold(value)?);
+            }
+            "min_worst_block_ssim" if min_worst_block_ssim.is_none() => {
+                min_worst_block_ssim = Some(parse_threshold(value)?);
+            }
+            "ci_tier" if value == "CPU" && !ci_tier_seen => ci_tier_seen = true,
+            _ => return Err(baseline_failure()),
         }
     }
-    if !version_seen
-        || thresholds.min_mean_luma.is_nan()
-        || thresholds.min_ssim.is_nan()
-        || thresholds.min_worst_block_ssim.is_nan()
-    {
-        return Err(invalid());
+    match (version_seen, min_mean_luma, min_ssim, min_worst_block_ssim) {
+        (true, Some(min_mean_luma), Some(min_ssim), Some(min_worst_block_ssim)) => {
+            Ok(GateThresholds {
+                min_mean_luma,
+                min_ssim,
+                min_worst_block_ssim,
+            })
+        }
+        _ => Err(baseline_failure()),
     }
-    Ok(thresholds)
 }
 
 #[cfg(test)]
