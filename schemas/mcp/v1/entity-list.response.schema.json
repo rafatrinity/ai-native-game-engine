@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/entity-list.response.schema.json",
+  "title": "MCP v1 — entity_list (response)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scene_id",
+    "scene_name",
+    "scene_path",
+    "revision",
+    "ir_hash",
+    "scene_revision_hash",
+    "entity_count",
+    "entities",
+    "diagnostics"
+  ],
+  "properties": {
+    "scene_id": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+    },
+    "scene_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scene_path": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/relativePath"
+    },
+    "revision": {
+      "$ref": "common.schema.json#/$defs/revision",
+      "description": "Revisão global monotônica do projeto."
+    },
+    "ir_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "Hash de bytes/snapshot exato dos arquivos do projeto (ADR 0010)."
+    },
+    "scene_revision_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "Hash semântico canônico das entidades da cena (engine-scene revision_hash); não inclui environment nem extensions."
+    },
+    "entity_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "entities": {
+      "type": "array",
+      "maxItems": 10000,
+      "description": "Resumo das entidades ordenado por entity_id.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entity_id",
+          "parent",
+          "component_types"
+        ],
+        "properties": {
+          "entity_id": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "component_types": {
+            "type": "array",
+            "maxItems": 6,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "audio_source",
+                "camera",
+                "light",
+                "mesh_renderer",
+                "rigid_body",
+                "script"
+              ]
+            },
+            "description": "Tipos presentes, únicos e ordenados alfabeticamente."
+          }
+        }
+      }
+    },
+    "diagnostics": {
+      "$ref": "common.schema.json#/$defs/diagnostics"
+    }
+  }
+}
