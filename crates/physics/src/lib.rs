@@ -1,9 +1,11 @@
 //! Física determinística isolada de nuvem e renderização.
 //!
-//! Implementa simulação headless mínima e determinística de corpos pontuais:
+//! Implementa simulação headless mínima e determinística de corpos com colisor AABB opcional:
 //! - validação de IDs estáveis (`^[a-z][a-z0-9_-]{0,63}$`), `dt > 0`,
 //!   `substeps` em `1..=64` e valores finitos;
 //! - integração semi-implícita de Euler em ordem determinística (`BTreeMap`);
+//! - colisão mínima dinâmico×estático AABB (#70): menor penetração, restituição
+//!   0, anti-tunneling por segmento; dinâmico×dinâmico/rotação/atrito fora;
 //! - RNG determinístico SplitMix64 com seed explícita;
 //! - detecção e interrupção imediata em estado não-finito (`NaN`/infinito);
 //! - serialização/restauração canônica exata (bits IEEE-754 em hex);
@@ -18,7 +20,7 @@ pub mod rng;
 pub mod sha256;
 pub mod world;
 
-pub use body::Body;
+pub use body::{validate_half_extents, Body};
 pub use builder::{
     build_world, validate_body_metadata, BodyKind, BodySpec, BuildWorldError, WorldConfig,
 };

@@ -64,6 +64,12 @@ pub enum PhysicsError {
         /// Valor rejeitado.
         inv_mass: f64,
     },
+    /// Half-extents de colisor AABB inválidos (finitos, `>= 0.0` e sem
+    /// overflow ao somar dois colisores).
+    InvalidHalfExtents {
+        /// Vetor rejeitado.
+        half_extents: [f64; 3],
+    },
     /// Magnitude de impulso inválida (deve ser finita e `>= 0.0`).
     InvalidMagnitude {
         /// Valor rejeitado.
@@ -132,6 +138,12 @@ impl fmt::Display for PhysicsError {
                 write!(
                     f,
                     "massa inversa inválida ({inv_mass}): deve ser finita e >= 0"
+                )
+            }
+            Self::InvalidHalfExtents { half_extents } => {
+                write!(
+                    f,
+                    "half_extents inválidos ({half_extents:?}): componentes devem ser finitas e >= 0"
                 )
             }
             Self::InvalidMagnitude { magnitude } => {

@@ -10,7 +10,7 @@ use engine_physics::{
     build_world, sha256_prefixed, BodyId, BodyKind, BodySpec, BuildWorldError, PhysicsError, Vec3,
     World, WorldConfig,
 };
-use engine_scene::{BodyType, Component, Scene};
+use engine_scene::{BodyType, Component, Scene, Shape};
 use engine_script::{ScriptHost, ScriptInstance, TickContext as ScriptTickContext};
 
 /// Configuração de mundo aceita pelo runtime (gravidade/substeps/dt/seed).
@@ -438,6 +438,29 @@ impl AttachedScript {
     }
 }
 
+/// Converte a forma declarada em half-extents AABB (#70) e devolve o
+/// código de warning das aproximações restantes. Mesh não tem colisor.
+fn shape_half_extents(shape: &Shape) -> (Option<Vec3>, &'static str) {
+    match shape {
+        Shape::Box { size } => (
+            Some(Vec3::new(size[0] * 0.5, size[1] * 0.5, size[2] * 0.5)),
+            "RUNTIME_SHAPE_AABB_APPROXIMATION: dynamic-dynamic, rotation and friction ignored",
+        ),
+        Shape::Sphere { radius } => (
+            Some(Vec3::new(*radius, *radius, *radius)),
+            "RUNTIME_SHAPE_AABB_APPROXIMATION: dynamic-dynamic, rotation and friction ignored",
+        ),
+        Shape::Capsule { radius, height } => (
+            Some(Vec3::new(*radius, height * 0.5 + radius, *radius)),
+            "RUNTIME_SHAPE_AABB_APPROXIMATION: dynamic-dynamic, rotation and friction ignored",
+        ),
+        Shape::Mesh { .. } => (
+            None,
+            "RUNTIME_SHAPE_MESH_UNSUPPORTED: mesh shape has no collider",
+        ),
+    }
+}
+
 /// Runtime headless determinístico com passo de simulação fixo.
 pub struct Runtime {
     world: World,
@@ -459,8 +482,9 @@ impl Runtime {
     /// `engine-physics` (#68), respeitando gravidade e substeps da
     /// configuração — a mesma semântica do `physics_step` do MCP.
     ///
-    /// engine-physics representa corpos como pontos: formas declaradas no IR
-    /// ainda não alteram a integração física, como ocorre em physics_step.
+    /// Formas declaradas viram colisor AABB (box/esfera/cápsula) com
+    /// colisão dinâmico×estático, como no `physics_step`; mesh não
+    /// tem colisor nesta fatia e gera warning.
     pub fn new_with_config(scene: Scene, config: WorldConfig) -> Result<Self, RuntimeError> {
         let diagnostics = scene
             .validate()
@@ -485,14 +509,10 @@ impl Runtime {
                 else {
                     continue;
                 };
-                // engine-physics simula pontos: campos declarados sem
-                // efeito nesta fatia viram aviso programatico, nunca
-                // descarte silencioso.
-                warnings.push(format!(
-                    "RUNTIME_SHAPE_POINT_APPROXIMATION: entity '{}' shape {:?} simulated as point",
-                    entity.id.as_str(),
-                    std::mem::discriminant(shape)
-                ));
+                // Forma vira AABB (#70); aproximações restantes viram
+                // aviso programático, nunca descarte silencioso.
+                let (half_extents, shape_warning) = shape_half_extents(shape);
+                warnings.push(format!("{shape_warning}: entity '{}'", entity.id.as_str()));
                 if physics_material.is_some() {
                     warnings.push(format!(
                         "RUNTIME_PHYSICS_MATERIAL_IGNORED: entity '{}'",
@@ -515,6 +535,7 @@ impl Runtime {
                         BodyType::Kinematic => BodyKind::Kinematic,
                     },
                     mass_kg: *mass_kg,
+                    half_extents,
                 });
             }
         }

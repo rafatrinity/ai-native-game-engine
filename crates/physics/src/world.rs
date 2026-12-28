@@ -249,10 +249,39 @@ impl World {
         let sub_dt = self.dt / f64::from(self.substeps);
         let mut ticks_simulated = 0_u64;
 
+        // Colisores estáticos em ordem determinística (BTreeMap por
+        // ID). Sem nenhum, o caminho é o histórico bit a bit: golden
+        // de queda livre não muda com a colisão mínima (#70).
+        let statics: Vec<(Vec3, Vec3)> = self
+            .bodies
+            .values()
+            .filter(|body| !body.is_dynamic())
+            .filter_map(|body| body.half_extents().map(|half| (body.position(), half)))
+            .collect();
+
         for _ in 0..ticks {
             for _ in 0..self.substeps {
-                for body in self.bodies.values_mut() {
-                    body.integrate_substep(self.gravity, sub_dt);
+                if statics.is_empty() {
+                    for body in self.bodies.values_mut() {
+                        body.integrate_substep(self.gravity, sub_dt);
+                    }
+                } else {
+                    // Posição pré-integração dos dinâmicos com forma,
+                    // para o anti-tunneling por segmento.
+                    let previous: Vec<(BodyId, Vec3)> = self
+                        .bodies
+                        .values()
+                        .filter(|body| body.is_dynamic() && body.half_extents().is_some())
+                        .map(|body| (body.id().clone(), body.position()))
+                        .collect();
+                    for body in self.bodies.values_mut() {
+                        body.integrate_substep(self.gravity, sub_dt);
+                    }
+                    for (id, before) in previous {
+                        if let Some(body) = self.bodies.get_mut(&id) {
+                            body.resolve_static_aabb(before, &statics);
+                        }
+                    }
                 }
             }
             self.tick += 1;
