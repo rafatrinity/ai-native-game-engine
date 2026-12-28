@@ -1,0 +1,7 @@
+# baseline visual CPU v2 (fatia 1 da #70): SSIM por janela/canal + pior bloco
+# mudanca exige revisao explicita; nunca atualizar automaticamente
+version=2
+ci_tier=CPU
+min_mean_luma=0.01
+min_ssim=0.98
+min_worst_block_ssim=0.98
