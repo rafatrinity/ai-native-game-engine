@@ -1,0 +1,18 @@
+{
+  "scene_id": "main_hall",
+  "scene_name": "Main Hall",
+  "scene_path": "scenes/main_hall.scene.json",
+  "revision": 7,
+  "ir_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "scene_revision_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "entity_count": 1,
+  "environment": null,
+  "entities": [
+    {
+      "id": "hero",
+      "components": []
+    }
+  ],
+  "extensions": null,
+  "diagnostics": []
+}

@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ai-native-game-engine.dev/mcp/v1/scene-get.response.schema.json",
+  "title": "MCP v1 — scene_get (response)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scene_id",
+    "scene_name",
+    "scene_path",
+    "revision",
+    "ir_hash",
+    "scene_revision_hash",
+    "entity_count",
+    "environment",
+    "entities",
+    "extensions",
+    "diagnostics"
+  ],
+  "properties": {
+    "scene_id": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+    },
+    "scene_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scene_path": {
+      "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/relativePath"
+    },
+    "revision": {
+      "$ref": "common.schema.json#/$defs/revision",
+      "description": "Revisão global monotônica do projeto."
+    },
+    "ir_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "Hash de bytes/snapshot exato dos arquivos do projeto (ADR 0010)."
+    },
+    "scene_revision_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "Hash semântico canônico das entidades da cena (engine-scene revision_hash); não inclui environment nem extensions."
+    },
+    "entity_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "environment": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sky": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "color",
+                    "hdri"
+                  ]
+                },
+                "color": {
+                  "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/colorRgba"
+                },
+                "hdri": {
+                  "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/assetRef"
+                }
+              }
+            },
+            "ambient_color": {
+              "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/colorRgba"
+            },
+            "fog": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "color",
+                "density"
+              ],
+              "properties": {
+                "color": {
+                  "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/colorRgba"
+                },
+                "density": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "entities": {
+      "type": "array",
+      "maxItems": 1000,
+      "description": "Entidades ordenadas por id; transform sempre com defaults do IR v1 materializados.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "transform",
+          "components"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/stableId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transform": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "position",
+              "rotation",
+              "scale"
+            ],
+            "properties": {
+              "position": {
+                "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/vec3"
+              },
+              "rotation": {
+                "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/quat"
+              },
+              "scale": {
+                "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/vec3"
+              }
+            }
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/scene.schema.json#/$defs/component"
+            }
+          },
+          "extensions": {
+            "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/extensions"
+          }
+        }
+      }
+    },
+    "extensions": {
+      "anyOf": [
+        {
+          "$ref": "https://schemas.ai-native-game-engine.dev/ir/v1/common.schema.json#/$defs/extensions"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "diagnostics": {
+      "$ref": "common.schema.json#/$defs/diagnostics"
+    }
+  }
+}

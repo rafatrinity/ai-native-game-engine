@@ -40,7 +40,16 @@ const PHYSICS_RESPONSE: &str =
 const PATCH_REQUEST: &str = include_str!("../../../schemas/mcp/v1/scene-patch.request.schema.json");
 const PATCH_RESPONSE: &str =
     include_str!("../../../schemas/mcp/v1/scene-patch.response.schema.json");
+const SCENE_GET_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/scene-get.request.schema.json");
+const SCENE_GET_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/scene-get.response.schema.json");
+const ENTITY_LIST_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/entity-list.request.schema.json");
+const ENTITY_LIST_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/entity-list.response.schema.json");
 const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
+const IR_SCENE: &str = include_str!("../../../schemas/ir/v1/scene.schema.json");
 
 /// Teto de bytes por linha do transporte stdio (sem o `\n`).
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -52,6 +61,13 @@ const MAX_SCAN_FILES: usize = 10_000;
 const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 /// Deadline interno quando a request não traz `timeout_ms`.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Teto de entidades devolvidas por `scene_get` (payload completo).
+const MAX_SCENE_GET_ENTITIES: usize = 1_000;
+/// Teto de entidades resumidas devolvidas por `entity_list`.
+const MAX_ENTITY_LIST_ENTITIES: usize = 10_000;
+/// Teto de bytes da resposta JSON serializada das leituras de cena.
+/// Acima disso a chamada falha sem truncar a cena em silêncio.
+const MAX_SCENE_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Relógio monotônico do transporte (exceção documentada em
 /// `crates/mcp/clippy.toml`): só mede deadline/TTL/duração de log e
@@ -219,7 +235,12 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         PHYSICS_RESPONSE,
         PATCH_REQUEST,
         PATCH_RESPONSE,
+        SCENE_GET_REQUEST,
+        SCENE_GET_RESPONSE,
+        ENTITY_LIST_REQUEST,
+        ENTITY_LIST_RESPONSE,
         IR_COMMON,
+        IR_SCENE,
     ] {
         let schema: Value = serde_json::from_str(text)
             .map_err(|e| ToolError::new("INTERNAL_SCHEMA_INVALID", e.to_string(), None))?;
@@ -287,6 +308,8 @@ pub fn list_tools() -> Value {
     json!({"tools":[
         {"name":"project_validate","description":"Carrega e valida os documentos IR v1 de um projeto local.","inputSchema":serde_json::from_str::<Value>(PROJECT_REQUEST).unwrap_or(Value::Null)},
         {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)},
+        {"name":"scene_get","description":"Lê uma cena validada com entidades, revisão global e hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SCENE_GET_REQUEST).unwrap_or(Value::Null)},
+        {"name":"entity_list","description":"Lista resumidamente as entidades de uma cena validada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(ENTITY_LIST_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)}
     ]})
 }
@@ -296,6 +319,8 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let (request_schema, response_schema) = match name {
         "project_validate" => (PROJECT_REQUEST, PROJECT_RESPONSE),
         "physics_step" => (PHYSICS_REQUEST, PHYSICS_RESPONSE),
+        "scene_get" => (SCENE_GET_REQUEST, SCENE_GET_RESPONSE),
+        "entity_list" => (ENTITY_LIST_REQUEST, ENTITY_LIST_RESPONSE),
         "scene_patch" => (PATCH_REQUEST, PATCH_RESPONSE),
         "shader_check" | "render_capture" | "regression_diff" | "export_build" => {
             let code = match name {
@@ -333,6 +358,8 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
     let response = match name {
         "project_validate" => project_validate(&request, &deadline),
         "physics_step" => physics_step(&request, &deadline),
+        "scene_get" => scene_get(&request, &deadline),
+        "entity_list" => entity_list(&request, &deadline),
         "scene_patch" => scene_patch::scene_patch(&request, &deadline),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
@@ -658,6 +685,266 @@ fn project_validate(request: &Value, deadline: &Deadline) -> Result<Value, ToolE
     Ok(
         json!({"valid":valid,"revision":revision,"ir_hash":hash_project(&loaded.raw),"diagnostics":diagnostics,"stats":{"scenes":scenes,"entities":entities}}),
     )
+}
+
+/// Cena carregada para as leituras `scene_get`/`entity_list`, já com a
+/// mesma carga/validação das outras ferramentas e entidades em ordem
+/// estável de id.
+struct SceneRead {
+    scene_id: String,
+    scene_name: String,
+    scene_path: String,
+    revision: u64,
+    ir_hash: String,
+    scene_revision_hash: String,
+    environment: Value,
+    entities: Vec<Value>,
+    extensions: Value,
+    diagnostics: Vec<Value>,
+}
+
+fn scene_not_found(scene_id: &str) -> ToolError {
+    ToolError::new(
+        "SCENE_NOT_FOUND",
+        format!("Cena '{scene_id}' não declarada no manifesto."),
+        Some("Use um scene_id declarado em project.toml."),
+    )
+    .pointer("/scene_id")
+}
+
+fn scene_response_too_large(tool: &str, detail: String, suggestion: &str) -> ToolError {
+    ToolError::new(
+        "SCENE_RESPONSE_TOO_LARGE",
+        format!("{tool} excedeu o limite de payload: {detail}."),
+        Some(suggestion),
+    )
+    .pointer("/scene_id")
+}
+
+/// Materializa os defaults do transform do IR v1 sem descartar os demais
+/// campos declarados da entidade (nome, parent, componentes, extensions).
+fn normalize_entity_transform(entity: &mut Value) {
+    let Some(object) = entity.as_object_mut() else {
+        return;
+    };
+    let transform = object
+        .entry("transform".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(transform) = transform.as_object_mut() {
+        transform
+            .entry("position".to_owned())
+            .or_insert_with(|| json!([0.0, 0.0, 0.0]));
+        transform
+            .entry("rotation".to_owned())
+            .or_insert_with(|| json!([0.0, 0.0, 0.0, 1.0]));
+        transform
+            .entry("scale".to_owned())
+            .or_insert_with(|| json!([1.0, 1.0, 1.0]));
+    }
+}
+
+fn load_scene_for_read(
+    request: &Value,
+    deadline: &Deadline,
+    tool: &str,
+    max_entities: usize,
+) -> Result<SceneRead, ToolError> {
+    deadline.check()?;
+    let path = request
+        .get("project_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("IR_INVALID_PROJECT_PATH", "project_path ausente.", None))?;
+    let scene_id = request
+        .get("scene_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| scene_not_found(""))?;
+    let loaded = load_project(path, deadline)?;
+    deadline.check()?;
+    if let Some(d) = loaded
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == engine_ir::Severity::Error)
+    {
+        let mut error = ToolError::new(&d.code, &d.message, d.suggestion.as_deref());
+        error.file = d.file.clone().map(String::into_boxed_str);
+        error.line = d.line;
+        error.json_pointer = d.json_pointer.clone().map(String::into_boxed_str);
+        return Err(error);
+    }
+    let scene_path = loaded
+        .project
+        .manifest
+        .get("scenes")
+        .and_then(Value::as_array)
+        .and_then(|scenes| {
+            scenes
+                .iter()
+                .find(|scene| scene.get("id").and_then(Value::as_str) == Some(scene_id))
+        })
+        .and_then(|scene| scene.get("path").and_then(Value::as_str))
+        .map(str::to_owned)
+        .ok_or_else(|| scene_not_found(scene_id))?;
+    let document = loaded.project.documents.get(&scene_path).ok_or_else(|| {
+        ToolError::new(
+            "SCENE_NOT_FOUND",
+            format!("Documento de cena ausente: {scene_path}."),
+            Some("Inclua o documento declarado no manifesto ou corrija o caminho."),
+        )
+        .file(scene_path.clone())
+    })?;
+    let scene_name = document
+        .pointer("/scene/name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ToolError::new("SCENE_DOCUMENT_INVALID", "Cena sem scene.name.", None)
+                .file(scene_path.clone())
+                .pointer("/scene/name")
+        })?
+        .to_owned();
+    let raw_entities = document
+        .get("entities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ToolError::new("SCENE_DOCUMENT_INVALID", "Cena sem entities.", None)
+                .file(scene_path.clone())
+                .pointer("/entities")
+        })?;
+    if raw_entities.len() > max_entities {
+        return Err(scene_response_too_large(
+            tool,
+            format!(
+                "{} entidades excedem o teto de {max_entities}",
+                raw_entities.len()
+            ),
+            if tool == "scene_get" {
+                "Use entity_list para o resumo ou divida a cena."
+            } else {
+                "Divida a cena em cenas menores."
+            },
+        ));
+    }
+    let mut entities = raw_entities.clone();
+    entities.sort_by(|a, b| {
+        a.get("id")
+            .and_then(Value::as_str)
+            .cmp(&b.get("id").and_then(Value::as_str))
+    });
+    for entity in &mut entities {
+        deadline.check()?;
+        normalize_entity_transform(entity);
+    }
+    // O hash semântico é o `revision_hash` já estabelecido de
+    // `engine-scene` (entidades canônicas, independente da ordem no
+    // arquivo); `ir_hash` continua sendo a identidade de bytes do
+    // projeto inteiro, conforme o ADR 0010.
+    let typed_entities = entities
+        .iter()
+        .map(|entity| serde_json::from_value::<engine_scene::Entity>(entity.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            ToolError::new(
+                "SCENE_DOCUMENT_INVALID",
+                format!("Entidade não decodifica para o modelo de cena: {error}"),
+                Some("Corrija a entidade conforme o schema de cena do IR v1."),
+            )
+            .file(scene_path.clone())
+            .pointer("/entities")
+        })?;
+    let scene_revision_hash = engine_scene::Scene::from_entities(typed_entities).revision_hash();
+    let revision = scene_patch::project_revision(&loaded.root, &loaded.project)?;
+    let diagnostics = loaded
+        .diagnostics
+        .iter()
+        .map(|d| serde_json::to_value(d).unwrap_or(Value::Null))
+        .collect();
+    deadline.check()?;
+    Ok(SceneRead {
+        scene_id: scene_id.to_owned(),
+        scene_name,
+        scene_path,
+        revision,
+        ir_hash: hash_project(&loaded.raw),
+        scene_revision_hash,
+        environment: document.get("environment").cloned().unwrap_or(Value::Null),
+        entities,
+        extensions: document.get("extensions").cloned().unwrap_or(Value::Null),
+        diagnostics,
+    })
+}
+
+fn enforce_scene_response_limit(
+    tool: &str,
+    response: Value,
+    deadline: &Deadline,
+) -> Result<Value, ToolError> {
+    let bytes = serde_json::to_vec(&response).map_err(io_error)?.len();
+    if bytes > MAX_SCENE_RESPONSE_BYTES {
+        return Err(scene_response_too_large(
+            tool,
+            format!("{bytes} bytes serializados excedem o teto de {MAX_SCENE_RESPONSE_BYTES}"),
+            if tool == "scene_get" {
+                "Use entity_list para o resumo ou divida a cena."
+            } else {
+                "Divida a cena em cenas menores."
+            },
+        ));
+    }
+    deadline.check()?;
+    Ok(response)
+}
+
+fn scene_get(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
+    let scene = load_scene_for_read(request, deadline, "scene_get", MAX_SCENE_GET_ENTITIES)?;
+    let response = json!({
+        "scene_id": scene.scene_id,
+        "scene_name": scene.scene_name,
+        "scene_path": scene.scene_path,
+        "revision": scene.revision,
+        "ir_hash": scene.ir_hash,
+        "scene_revision_hash": scene.scene_revision_hash,
+        "entity_count": scene.entities.len(),
+        "environment": scene.environment,
+        "entities": scene.entities,
+        "extensions": scene.extensions,
+        "diagnostics": scene.diagnostics
+    });
+    enforce_scene_response_limit("scene_get", response, deadline)
+}
+
+fn entity_list(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
+    let scene = load_scene_for_read(request, deadline, "entity_list", MAX_ENTITY_LIST_ENTITIES)?;
+    let mut entities = Vec::with_capacity(scene.entities.len());
+    for entity in &scene.entities {
+        deadline.check()?;
+        let component_types: std::collections::BTreeSet<&str> = entity
+            .get("components")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|component| component.get("type").and_then(Value::as_str))
+            .collect();
+        let mut summary = json!({
+            "entity_id": entity.get("id").cloned().unwrap_or(Value::Null),
+            "parent": entity.get("parent").cloned().unwrap_or(Value::Null),
+            "component_types": component_types.into_iter().collect::<Vec<_>>()
+        });
+        if let Some(name) = entity.get("name") {
+            summary["name"] = name.clone();
+        }
+        entities.push(summary);
+    }
+    let response = json!({
+        "scene_id": scene.scene_id,
+        "scene_name": scene.scene_name,
+        "scene_path": scene.scene_path,
+        "revision": scene.revision,
+        "ir_hash": scene.ir_hash,
+        "scene_revision_hash": scene.scene_revision_hash,
+        "entity_count": entities.len(),
+        "entities": entities,
+        "diagnostics": scene.diagnostics
+    });
+    enforce_scene_response_limit("entity_list", response, deadline)
 }
 
 fn vec3(
@@ -2209,7 +2496,13 @@ mod tests {
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(
             names,
-            vec!["project_validate", "physics_step", "scene_patch"]
+            vec![
+                "project_validate",
+                "physics_step",
+                "scene_get",
+                "entity_list",
+                "scene_patch"
+            ]
         );
         for name in [
             "shader_check",
@@ -2547,7 +2840,7 @@ mod tests {
         assert_eq!(values[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(
             values[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(3)
+            Some(5)
         );
         assert_eq!(values[2]["result"]["isError"], true);
     }
@@ -2865,5 +3158,300 @@ mod tests {
         // O id do cliente continua ecoado na resposta JSON-RPC (stdout).
         let stdout = String::from_utf8(output).unwrap_or_default();
         assert!(stdout.contains("segredo-id-do-cliente"), "{stdout}");
+    }
+
+    fn write_scene_read_project(
+        scene: &str,
+        state_revision: Option<u64>,
+    ) -> (String, std::path::PathBuf, TestProjectCleanup) {
+        let nonce = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = format!(".mcp-scene-read-project-{}-{nonce}", std::process::id());
+        let root = std::path::PathBuf::from(&dir);
+        assert!(fs::create_dir_all(root.join("scenes")).is_ok());
+        let cleanup = TestProjectCleanup(root.clone());
+        let manifest = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+        assert!(fs::write(root.join("project.toml"), manifest).is_ok());
+        assert!(fs::write(root.join("scenes/main.scene.json"), scene).is_ok());
+        if let Some(revision) = state_revision {
+            assert!(fs::write(
+                root.join(".engine-state.json"),
+                json!({"revision": revision}).to_string(),
+            )
+            .is_ok());
+        }
+        (dir, root, cleanup)
+    }
+
+    #[test]
+    fn scene_read_schemas_and_fixtures_are_frozen() {
+        for (schema, fixture) in [
+            (
+                SCENE_GET_REQUEST,
+                include_str!("../../../schemas/mcp/v1/fixtures/valid/scene-get.request.json"),
+            ),
+            (
+                SCENE_GET_RESPONSE,
+                include_str!("../../../schemas/mcp/v1/fixtures/valid/scene-get.response.json"),
+            ),
+            (
+                ENTITY_LIST_REQUEST,
+                include_str!("../../../schemas/mcp/v1/fixtures/valid/entity-list.request.json"),
+            ),
+            (
+                ENTITY_LIST_RESPONSE,
+                include_str!("../../../schemas/mcp/v1/fixtures/valid/entity-list.response.json"),
+            ),
+        ] {
+            let value: Value = serde_json::from_str(fixture).unwrap_or(Value::Null);
+            assert!(validate_schema(schema, &value).is_ok(), "{fixture}");
+        }
+        for (schema, fixture) in [
+            (
+                SCENE_GET_REQUEST,
+                include_str!(
+                    "../../../schemas/mcp/v1/fixtures/invalid/scene-get.request--sem-cena.json"
+                ),
+            ),
+            (
+                ENTITY_LIST_REQUEST,
+                include_str!(
+                    "../../../schemas/mcp/v1/fixtures/invalid/entity-list.request--campo-desconhecido.json"
+                ),
+            ),
+            (
+                SCENE_GET_RESPONSE,
+                include_str!(
+                    "../../../schemas/mcp/v1/fixtures/invalid/scene-get.response--entidade-sem-transform.json"
+                ),
+            ),
+            (
+                ENTITY_LIST_RESPONSE,
+                include_str!(
+                    "../../../schemas/mcp/v1/fixtures/invalid/entity-list.response--componente-desconhecido.json"
+                ),
+            ),
+        ] {
+            let value: Value = serde_json::from_str(fixture).unwrap_or(Value::Null);
+            assert!(validate_schema(schema, &value).is_err(), "{fixture}");
+        }
+    }
+
+    #[test]
+    fn scene_get_and_entity_list_are_sorted_complete_and_read_only() {
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"environment":{"ambient_color":[0.2,0.2,0.25,1.0]},"entities":[{"id":"zeta","name":"Zeta","parent":"hero","transform":{"position":[3.0,0.0,0.0]},"components":[{"type":"light","kind":"point","color":[1.0,1.0,1.0,1.0],"intensity":2.0},{"type":"camera","projection":"perspective","near":0.1,"far":100.0}]},{"id":"hero","name":"Hero","parent":null,"components":[{"type":"script","module":"logic/hero.wasm","entry":"on_tick"},{"type":"rigid_body","body_type":"dynamic","mass_kg":2.0,"shape":{"kind":"sphere","radius":0.5}},{"type":"script","module":"logic/extra.wasm"}],"extensions":{"test:tag":"keep"}},{"id":"alpha","components":[]}],"extensions":{"engine:revision":3,"test:keep":true}}"#;
+        let (dir, root, _cleanup) = write_scene_read_project(scene, Some(7));
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall"
+        });
+
+        let validation = dispatch_tool(
+            "project_validate",
+            json!({"contract_version": 1, "project_path": dir}),
+        );
+        assert!(validation.is_ok(), "{validation:?}");
+        let validation = validation.unwrap_or(Value::Null);
+
+        let scene_response = dispatch_tool("scene_get", request.clone());
+        assert!(scene_response.is_ok(), "{scene_response:?}");
+        let scene_response = scene_response.unwrap_or(Value::Null);
+        assert_eq!(scene_response["scene_id"], "main_hall");
+        assert_eq!(scene_response["scene_name"], "Main Hall");
+        assert_eq!(scene_response["scene_path"], "scenes/main.scene.json");
+        assert_eq!(scene_response["revision"], 7);
+        assert_eq!(scene_response["ir_hash"], validation["ir_hash"]);
+        assert!(scene_response["scene_revision_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71));
+        assert_eq!(scene_response["entity_count"], 3);
+        assert_eq!(
+            scene_response["environment"]["ambient_color"],
+            json!([0.2, 0.2, 0.25, 1.0])
+        );
+        assert_eq!(scene_response["extensions"]["test:keep"], true);
+        let entities = scene_response["entities"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let ids: Vec<&str> = entities
+            .iter()
+            .filter_map(|entity| entity["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["alpha", "hero", "zeta"]);
+        assert_eq!(
+            entities[0]["transform"],
+            json!({
+                "position": [0.0, 0.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0]
+            })
+        );
+        assert_eq!(entities[1]["extensions"]["test:tag"], "keep");
+        assert_eq!(entities[1]["components"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            entities[2]["transform"]["rotation"],
+            json!([0.0, 0.0, 0.0, 1.0])
+        );
+        assert_eq!(scene_response["diagnostics"], json!([]));
+
+        let list_response = dispatch_tool("entity_list", request);
+        assert!(list_response.is_ok(), "{list_response:?}");
+        let list_response = list_response.unwrap_or(Value::Null);
+        assert_eq!(list_response["revision"], scene_response["revision"]);
+        assert_eq!(list_response["ir_hash"], scene_response["ir_hash"]);
+        assert_eq!(
+            list_response["scene_revision_hash"],
+            scene_response["scene_revision_hash"]
+        );
+        assert_eq!(
+            list_response["entities"],
+            json!([
+                {"entity_id": "alpha", "parent": null, "component_types": []},
+                {
+                    "entity_id": "hero",
+                    "name": "Hero",
+                    "parent": null,
+                    "component_types": ["rigid_body", "script"]
+                },
+                {
+                    "entity_id": "zeta",
+                    "name": "Zeta",
+                    "parent": "hero",
+                    "component_types": ["camera", "light"]
+                }
+            ])
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("scenes/main.scene.json"))
+                .ok()
+                .as_deref(),
+            Some(scene)
+        );
+    }
+
+    #[test]
+    fn scene_read_missing_scene_invalid_project_and_deadline_are_structured() {
+        let scene =
+            r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[]}"#;
+        let (dir, root, _cleanup) = write_scene_read_project(scene, None);
+        for tool in ["scene_get", "entity_list"] {
+            let error = dispatch_tool(
+                tool,
+                json!({
+                    "contract_version": 1,
+                    "project_path": dir,
+                    "scene_id": "missing_scene"
+                }),
+            )
+            .err()
+            .unwrap_or(Value::Null);
+            assert_eq!(error["code"], "SCENE_NOT_FOUND", "{tool}: {error}");
+            assert_eq!(error["json_pointer"], "/scene_id", "{tool}");
+            assert!(validate_schema(MCP_ERROR, &error).is_ok(), "{tool}");
+        }
+
+        let invalid_scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","parent":"missing_parent","components":[]}]}"#;
+        assert!(fs::write(root.join("scenes/main.scene.json"), invalid_scene).is_ok());
+        let error = dispatch_tool(
+            "scene_get",
+            json!({
+                "contract_version": 1,
+                "project_path": dir,
+                "scene_id": "main_hall"
+            }),
+        )
+        .err()
+        .unwrap_or(Value::Null);
+        assert_eq!(error["code"], "IR_UNRESOLVED_REFERENCE", "{error}");
+        assert!(validate_schema(MCP_ERROR, &error).is_ok());
+
+        let expired = Deadline::expired();
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall"
+        });
+        assert_eq!(
+            scene_get(&request, &expired)
+                .err()
+                .map(|error| error.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+        assert_eq!(
+            entity_list(&request, &expired)
+                .err()
+                .map(|error| error.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+    }
+
+    #[test]
+    fn scene_read_payload_limits_fail_without_truncation() {
+        assert_eq!(MAX_SCENE_GET_ENTITIES, 1_000);
+        assert_eq!(MAX_ENTITY_LIST_ENTITIES, 10_000);
+        assert_eq!(MAX_SCENE_RESPONSE_BYTES, 1024 * 1024);
+
+        let entities = (0..=MAX_SCENE_GET_ENTITIES)
+            .map(|index| json!({"id": format!("e{index:04}"), "components": []}))
+            .collect::<Vec<_>>();
+        let scene = json!({
+            "schema_version": 1,
+            "scene": {"id": "main_hall", "name": "Main Hall"},
+            "entities": entities
+        })
+        .to_string();
+        let (dir, root, _cleanup) = write_scene_read_project(&scene, None);
+        let request = json!({
+            "contract_version": 1,
+            "project_path": dir,
+            "scene_id": "main_hall"
+        });
+        let error = dispatch_tool("scene_get", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(error["code"], "SCENE_RESPONSE_TOO_LARGE", "{error}");
+        assert!(validate_schema(MCP_ERROR, &error).is_ok());
+        let listed = dispatch_tool("entity_list", request.clone());
+        assert!(listed.is_ok(), "{listed:?}");
+        assert_eq!(
+            listed.unwrap_or(Value::Null)["entity_count"],
+            MAX_SCENE_GET_ENTITIES + 1
+        );
+
+        let entities = (0..=MAX_ENTITY_LIST_ENTITIES)
+            .map(|index| json!({"id": format!("e{index:05}"), "components": []}))
+            .collect::<Vec<_>>();
+        let scene = json!({
+            "schema_version": 1,
+            "scene": {"id": "main_hall", "name": "Main Hall"},
+            "entities": entities
+        })
+        .to_string();
+        assert!(fs::write(root.join("scenes/main.scene.json"), scene).is_ok());
+        let error = dispatch_tool("entity_list", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(error["code"], "SCENE_RESPONSE_TOO_LARGE", "{error}");
+
+        let scene = json!({
+            "schema_version": 1,
+            "scene": {"id": "main_hall", "name": "Main Hall"},
+            "entities": [{
+                "id": "hero",
+                "components": [{
+                    "type": "script",
+                    "module": "logic/hero.wasm",
+                    "properties": {"blob": "x".repeat(MAX_SCENE_RESPONSE_BYTES)}
+                }]
+            }]
+        })
+        .to_string();
+        assert!(fs::write(root.join("scenes/main.scene.json"), scene).is_ok());
+        let error = dispatch_tool("scene_get", request.clone())
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(error["code"], "SCENE_RESPONSE_TOO_LARGE", "{error}");
+        assert!(dispatch_tool("entity_list", request).is_ok());
     }
 }
