@@ -3,7 +3,8 @@
 //! O build de código gerado executa código nativo fora do sandbox WASM
 //! (`build.rs`, proc-macros). Antes de qualquer worker cloud (M5), o
 //! template aceito é fechado: sem `build.rs`, sem proc-macro, sem
-//! dependência fora de `vendor/`, sem `[patch]`, sem `links`. Este
+//! dependência fora de `vendor/`, com `Cargo.lock` na raiz, sem
+//! `[patch]`, sem `links`. Este
 //! validador é a metade local e executável desse contrato: recebe o
 //! texto do `Cargo.toml` e a lista de caminhos relativos do template e
 //! reprova, nomeando a regra, qualquer desvio. Entrada ambígua ou fora
@@ -89,6 +90,7 @@ pub fn validate_generated_crate(
 
 fn validate_files(files: &[&str], violations: &mut Vec<TemplateViolation>) {
     let mut has_manifest = false;
+    let mut has_lockfile = false;
     let mut has_lib = false;
     for file in files {
         if file.is_empty()
@@ -104,6 +106,9 @@ fn validate_files(files: &[&str], violations: &mut Vec<TemplateViolation>) {
         }
         if *file == "Cargo.toml" {
             has_manifest = true;
+        }
+        if *file == "Cargo.lock" {
+            has_lockfile = true;
         }
         if *file == "src/lib.rs" {
             has_lib = true;
@@ -125,6 +130,12 @@ fn validate_files(files: &[&str], violations: &mut Vec<TemplateViolation>) {
         violations.push(violation(
             "MANIFEST_MISSING",
             "template sem Cargo.toml na raiz",
+        ));
+    }
+    if !has_lockfile {
+        violations.push(violation(
+            "LOCKFILE_MISSING",
+            "template sem Cargo.lock na raiz (build reproduzível exige lock)",
         ));
     }
     if !has_lib {
@@ -158,8 +169,20 @@ impl Value {
     }
 }
 
+/// Como uma tabela nasceu: implícita (pai de cabeçalho ou de chave
+/// pontilhada) pode ser declarada explicitamente uma vez; explícita
+/// (cabeçalho) e inline (fechada) não podem ser redeclaradas nem
+/// estendidas por chave pontilhada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableOrigin {
+    Implicit,
+    Explicit,
+    Inline,
+}
+
 fn parse_manifest(text: &str) -> Result<BTreeMap<String, Value>, String> {
     let mut root = BTreeMap::new();
+    let mut origins: BTreeMap<Vec<String>, TableOrigin> = BTreeMap::new();
     let mut section: Vec<String> = Vec::new();
     let mut pending = String::new();
     for raw_line in text.lines() {
@@ -177,14 +200,14 @@ fn parse_manifest(text: &str) -> Result<BTreeMap<String, Value>, String> {
         let statement = std::mem::take(&mut pending);
         if statement.starts_with('[') {
             section = parse_section_header(&statement)?;
-            ensure_table(&mut root, &section)
+            declare_table(&mut root, &mut origins, &section)
                 .map_err(|detail| format!("seção duplicada ou conflitante: {detail}"))?;
         } else {
             let (key_path, value_text) = split_assignment(&statement)?;
             let value = parse_value(value_text.trim())?;
             let mut full_path = section.clone();
             full_path.extend(key_path);
-            insert_value(&mut root, &full_path, value)
+            insert_value(&mut root, &mut origins, section.len(), &full_path, value)
                 .map_err(|detail| format!("chave duplicada ou conflitante: {detail}"))?;
         }
     }
@@ -312,32 +335,100 @@ fn split_assignment(statement: &str) -> Result<(Vec<String>, &str), String> {
     Err(format!("linha sem atribuição: {statement}"))
 }
 
+/// Atravessa `path` criando tabelas implícitas onde faltam. Tabela
+/// inline é fechada: atravessá-la (estender por chave pontilhada ou
+/// declarar subseção) é conflito, assim como atravessar não-tabela.
 fn ensure_table<'a>(
     root: &'a mut BTreeMap<String, Value>,
+    origins: &mut BTreeMap<Vec<String>, TableOrigin>,
+    explicit_ok_until: usize,
     path: &[String],
 ) -> Result<&'a mut BTreeMap<String, Value>, String> {
     let mut current = root;
+    let mut prefix: Vec<String> = Vec::new();
     for part in path {
+        prefix.push(part.clone());
+        let existed = current.contains_key(part);
         let entry = current
             .entry(part.clone())
             .or_insert_with(|| Value::Table(BTreeMap::new()));
         match entry {
-            Value::Table(table) => current = table,
+            Value::Table(table) => {
+                match origins.get(&prefix) {
+                    Some(TableOrigin::Inline) => return Err(prefix.join(".")),
+                    // Explícita só se atravessa como ancestral da seção
+                    // corrente (ou pai de cabeçalho); além disso, chave
+                    // pontilhada estaria redefinindo a tabela.
+                    Some(TableOrigin::Explicit) if prefix.len() > explicit_ok_until => {
+                        return Err(prefix.join("."));
+                    }
+                    Some(_) => {}
+                    None if existed => return Err(prefix.join(".")),
+                    None => {
+                        origins.insert(prefix.clone(), TableOrigin::Implicit);
+                    }
+                }
+                current = table;
+            }
             _ => return Err(path.join(".")),
         }
     }
     Ok(current)
 }
 
+/// Declaração explícita `[path]`: os pais nascem implícitos e o alvo
+/// só aceita nascer agora ou ter nascido implícito. Redeclarar tabela
+/// explícita ou inline — mesmo vazia, sem nada para fundir — reprova.
+fn declare_table(
+    root: &mut BTreeMap<String, Value>,
+    origins: &mut BTreeMap<Vec<String>, TableOrigin>,
+    path: &[String],
+) -> Result<(), String> {
+    let (last, parents) = path.split_last().ok_or_else(|| "chave vazia".to_string())?;
+    let parent = ensure_table(root, origins, usize::MAX, parents)?;
+    match parent.get_mut(last) {
+        None => {
+            parent.insert(last.clone(), Value::Table(BTreeMap::new()));
+            origins.insert(path.to_vec(), TableOrigin::Explicit);
+            Ok(())
+        }
+        Some(Value::Table(_)) if origins.get(path) == Some(&TableOrigin::Implicit) => {
+            origins.insert(path.to_vec(), TableOrigin::Explicit);
+            Ok(())
+        }
+        Some(_) => Err(path.join(".")),
+    }
+}
+
+fn register_inline_table(
+    origins: &mut BTreeMap<Vec<String>, TableOrigin>,
+    path: &[String],
+    table: &BTreeMap<String, Value>,
+) {
+    origins.insert(path.to_vec(), TableOrigin::Inline);
+    for (key, value) in table {
+        if let Value::Table(subtable) = value {
+            let mut subpath = path.to_vec();
+            subpath.push(key.clone());
+            register_inline_table(origins, &subpath, subtable);
+        }
+    }
+}
+
 fn insert_value(
     root: &mut BTreeMap<String, Value>,
+    origins: &mut BTreeMap<Vec<String>, TableOrigin>,
+    section_len: usize,
     path: &[String],
     value: Value,
 ) -> Result<(), String> {
     let (last, parents) = path.split_last().ok_or_else(|| "chave vazia".to_string())?;
-    let table = ensure_table(root, parents)?;
+    let table = ensure_table(root, origins, section_len, parents)?;
     if table.contains_key(last) {
         return Err(path.join("."));
+    }
+    if let Value::Table(inline) = &value {
+        register_inline_table(origins, path, inline);
     }
     table.insert(last.clone(), value);
     Ok(())
@@ -393,13 +484,14 @@ fn parse_value(text: &str) -> Result<Value, String> {
             .and_then(|rest| rest.strip_suffix('}'))
             .ok_or_else(|| format!("tabela inline inválida: {text}"))?;
         let mut table = BTreeMap::new();
+        let mut origins: BTreeMap<Vec<String>, TableOrigin> = BTreeMap::new();
         for item in split_top_level(inner)? {
             if item.trim().is_empty() {
                 continue;
             }
             let (key_path, value_text) = split_assignment(item.trim())?;
             let value = parse_value(value_text.trim())?;
-            insert_value(&mut table, &key_path, value)
+            insert_value(&mut table, &mut origins, 0, &key_path, value)
                 .map_err(|detail| format!("chave duplicada na tabela inline: {detail}"))?;
         }
         return Ok(Value::Table(table));

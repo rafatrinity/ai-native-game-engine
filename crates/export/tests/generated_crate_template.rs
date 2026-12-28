@@ -278,12 +278,10 @@ fn more_closed_template_violations_are_named() -> Result<(), String> {
             "MANIFEST_MALFORMED",
         ),
         (
-            CLEAN_MANIFEST
-                .replace("description", "description")
-                .replace(
-                    "publish = false",
-                    "publish = false\ndescription = \"a\\qb\"",
-                ),
+            CLEAN_MANIFEST.replace(
+                "publish = false",
+                "publish = false\ndescription = \"a\\qb\"",
+            ),
             "MANIFEST_MALFORMED",
         ),
     ] {
@@ -299,4 +297,99 @@ fn escapes_and_scalar_values_parse() -> Result<(), String> {
         "publish = false\ndescription = \"linha\\ncom\\ttab e \\\"aspas\\\"\"\nrust-version = \"1.85\"",
     );
     rules(&manifest, CLEAN_FILES).map_err(|found| format!("reprovado: {found:?}"))
+}
+
+#[test]
+fn missing_root_lockfile_is_rejected() -> Result<(), String> {
+    let without_lock: Vec<&str> = CLEAN_FILES
+        .iter()
+        .copied()
+        .filter(|file| *file != "Cargo.lock")
+        .collect();
+    expect_rule(CLEAN_MANIFEST, &without_lock, "LOCKFILE_MISSING")?;
+    // Lock só dentro de vendor/ não é o lock da raiz do template.
+    let vendored_lock: Vec<&str> = CLEAN_FILES
+        .iter()
+        .copied()
+        .map(|file| {
+            if file == "Cargo.lock" {
+                "vendor/engine-core/Cargo.lock"
+            } else {
+                file
+            }
+        })
+        .collect();
+    expect_rule(CLEAN_MANIFEST, &vendored_lock, "LOCKFILE_MISSING")
+}
+
+#[test]
+fn duplicate_explicit_table_declaration_is_rejected() -> Result<(), String> {
+    // Tabela vazia duplicada: nada para fundir, mas a declaração repete.
+    let empty_duplicate = format!("{CLEAN_MANIFEST}\n[features]\n");
+    expect_rule(&empty_duplicate, CLEAN_FILES, "MANIFEST_MALFORMED")?;
+    let empty_pair = format!("{CLEAN_MANIFEST}\n[lib]\n");
+    expect_rule(&empty_pair, CLEAN_FILES, "MANIFEST_MALFORMED")?;
+    // Forma citada da mesma tabela também é duplicata.
+    let quoted_duplicate = format!("{CLEAN_MANIFEST}\n[\"package\"]\n");
+    expect_rule(&quoted_duplicate, CLEAN_FILES, "MANIFEST_MALFORMED")
+}
+
+#[test]
+fn implicit_table_may_be_declared_explicitly_once() -> Result<(), String> {
+    // Chave pontilhada cria dependencies.engine-core implícita; a
+    // declaração explícita única depois continua válida.
+    let dotted_then_explicit = r#"
+[package]
+name = "generated-game"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[dependencies]
+engine-core.path = "vendor/engine-core"
+[dependencies.engine-core]
+features = ["std"]
+"#;
+    rules(dotted_then_explicit, CLEAN_FILES).map_err(|found| format!("reprovado: {found:?}"))?;
+    // Mas declarar de novo depois da explícita é duplicata.
+    let explicit_twice = format!("{dotted_then_explicit}\n[dependencies.engine-core]\n");
+    expect_rule(&explicit_twice, CLEAN_FILES, "MANIFEST_MALFORMED")?;
+    // Pai implícito de cabeçalho também aceita uma declaração explícita.
+    let parent_after_child = r#"
+[package]
+name = "generated-game"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[dependencies.engine-core]
+path = "vendor/engine-core"
+[dependencies]
+other = { path = "vendor/other" }
+"#;
+    rules(parent_after_child, CLEAN_FILES).map_err(|found| format!("reprovado: {found:?}"))
+}
+
+#[test]
+fn explicit_and_inline_tables_cannot_be_extended() -> Result<(), String> {
+    // Subseção explícita não se estende por chave pontilhada da pai.
+    let explicit_then_dotted = r#"
+[package]
+name = "generated-game"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[dependencies.engine-core]
+path = "vendor/engine-core"
+[dependencies]
+engine-core.features = ["std"]
+"#;
+    expect_rule(explicit_then_dotted, CLEAN_FILES, "MANIFEST_MALFORMED")?;
+    // Tabela inline é fechada: nem cabeçalho depois, nem chave pontilhada.
+    let header_after_inline =
+        format!("{CLEAN_MANIFEST}\n[dependencies.engine-core]\nfeatures = [\"std\"]\n");
+    expect_rule(&header_after_inline, CLEAN_FILES, "MANIFEST_MALFORMED")?;
+    let dotted_into_inline = CLEAN_MANIFEST.replace(
+        "engine-core = { path = \"vendor/engine-core\" }",
+        "engine-core = { path = \"vendor/engine-core\" }\nengine-core.features = [\"std\"]",
+    );
+    expect_rule(&dotted_into_inline, CLEAN_FILES, "MANIFEST_MALFORMED")
 }
