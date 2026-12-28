@@ -6,13 +6,25 @@
   "additionalProperties": false,
   "required": [
     "state_hash",
+    "world_state_hash",
+    "simulation_result_hash",
     "ticks_simulated",
     "nan_detected",
     "diagnostics"
   ],
   "properties": {
     "state_hash": {
-      "$ref": "common.schema.json#/$defs/irHash"
+      "$ref": "common.schema.json#/$defs/irHash",
+      "deprecated": true,
+      "description": "Deprecated (ADR 0010): composição histórica preservada só para compatibilidade. Código novo usa world_state_hash (paridade) ou simulation_result_hash (execução). Remoção só em versão maior futura."
+    },
+    "world_state_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "Hash interno do mundo físico (ADR 0010); idêntico ao Runtime::state_hash."
+    },
+    "simulation_result_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "Hash composto versionado da execução (ADR 0010): mundo + ir_hash + cena + rotações + parâmetros (seed, dt, ticks solicitado e simulado, substeps, gravidade)."
     },
     "ticks_simulated": {
       "type": "integer",

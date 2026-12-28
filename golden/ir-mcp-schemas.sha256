@@ -34,7 +34,7 @@ cae8facb1bf6f1acb54cedd8547d39e14c830e1d37ad6af787725e727aef3d56  schemas/mcp/v1
 db45003b67a58ee474cb3b4f174395493ca9b7c9a1eec48d61de257f7c6524e8  schemas/mcp/v1/fixtures/valid/export-build.request.json
 bcf33d05f491b3f2bd1e4c7663f66cfd299bdfe707f978d5d2daddb8c4e9368f  schemas/mcp/v1/fixtures/valid/export-build.response.json
 35b653af8aec3d5d1a628b1043439c45753919b60371c14741e0472dbf88a18a  schemas/mcp/v1/fixtures/valid/physics-step.request.json
-6378e06bc0ba6ffb3f1e4f50010e41993cd85c6849ebc28ce8d2f994eb49b0b3  schemas/mcp/v1/fixtures/valid/physics-step.response.json
+54692f8f5de02d3f00adaa77580cc39f081954e92a1c7b809b7db6c14c383cb1  schemas/mcp/v1/fixtures/valid/physics-step.response.json
 fa5111d6c0f0eae2196d4227297a2df6ab2e6fd6384b42230b08de30a9e8bef3  schemas/mcp/v1/fixtures/valid/project-validate.request.json
 42716f1aa13376d67742743e4112cb2d3bb4e9c05f2220064fbe3cfa95d345e5  schemas/mcp/v1/fixtures/valid/project-validate.response.json
 e1c056a778da43bee2fbff23d7840052c3841590069df30e455ff75f4abc5037  schemas/mcp/v1/fixtures/valid/regression-diff.request.json
@@ -46,7 +46,7 @@ a6b782b9c375d2764625e811bfa09fde5737393c8ebfc81fcac52d0a0e7b6c06  schemas/mcp/v1
 08f68e019bf5c8a29a17995d31dc0df10c61625faf917c08b626ff6ec5152c36  schemas/mcp/v1/fixtures/valid/shader-check.request.json
 cf56a003cb65ab4d13346c1dca24a6d1d15aa60a8564b96968d6b5f9d31b8518  schemas/mcp/v1/fixtures/valid/shader-check.response.json
 5659684b7cd1882bda60881536d959b46582d0699980147e37d0999bed2c8fdd  schemas/mcp/v1/physics-step.request.schema.json
-1c31b563ff3b8f62be05482070037aa2e84bc5ab0e0c874634fc2675cbd05a1d  schemas/mcp/v1/physics-step.response.schema.json
+308d862eff790b9de72fe0725a88aeaf8b309daccb7c6f6a82f4b6bf1716c476  schemas/mcp/v1/physics-step.response.schema.json
 8bf31cc0f48a76f444f53280d5e37fb7f4ed9e06ea2e6c0605176109af3fcdd8  schemas/mcp/v1/project-validate.request.schema.json
 030213c780435aea3d23df61e77f9f077dbdc5c153ead45797a8519047904aff  schemas/mcp/v1/project-validate.response.schema.json
 6c55762d2ac442636439219eeee685ce52fba3c903bbd8d39d2a4a29d7785c33  schemas/mcp/v1/regression-diff.request.schema.json
