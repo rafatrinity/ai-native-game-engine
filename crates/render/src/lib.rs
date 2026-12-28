@@ -16,6 +16,21 @@
 //! [`WindowedEvidence`]. Limiares são fail-closed: qualquer valor não-finito
 //! ou fora de `[0, 1]`, venha do baseline ou construído direto, reprova com
 //! erro estruturado em vez de aprovar em silêncio.
+//!
+//! Fatia 3 da #70: produtor de frames em CPU — rasterização ortográfica
+//! determinística ([`rasterize_ortho`]) e PNG próprio sem dependência
+//! ([`encode_png`]/[`decode_png`], subconjunto stored) para golden frame
+//! versionado avaliado por este gate. Procedimento de atualização do golden
+//! em `docs/architecture/07-visual-gate.md`; teste nunca atualiza golden.
+
+pub mod png;
+pub mod raster;
+
+pub use png::{decode_png, encode_png, PngError};
+pub use raster::{
+    rasterize_ortho, OrthoView, RasterError, SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA,
+    DYNAMIC_RGBA, STATIC_RGBA,
+};
 
 /// Nível de CI da evidência visual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

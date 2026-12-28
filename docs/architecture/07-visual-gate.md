@@ -57,3 +57,39 @@ evidência completa; limiar `-inf`/`inf`/negativo/`>1`/`NaN` reprova no
 baseline v1/v2 e construído direto em `evaluate`/`evaluate_windowed`;
 chave duplicada no baseline reprova; construção literal histórica de
 `Evidence` continua compilando.
+
+## Golden frame do C1 (fatia 3 da #70)
+
+Produtor de frames em CPU, sem GPU e sem dependência nova:
+
+- `rasterize_ortho(bodies, view)`: projeção ortográfica no plano XY
+  (`x` para a direita, `y` para cima, `z` ignorado), retângulo AABB por
+  corpo pintado quando o centro do pixel cai dentro, ordem de entrada =
+  ordem de pintura. Cores fixas: fundo `[16,24,40,255]`, dinâmico
+  `[240,140,40,255]`, estático `[140,150,160,255]`. Determinístico.
+- `encode_png`/`decode_png`: PNG RGBA 8-bit próprio, filtro 0, zlib com
+  blocos DEFLATE stored, CRC32/Adler32 validados no decode. Determinístico
+  byte a byte; o decoder cobre só o subconjunto que o encoder produz e
+  reprova o resto com erro estruturado. Preço do stored: golden de
+  128×96 tem 49.316 bytes.
+
+Golden versionado: `crates/render/tests/golden/c1_caixa_no_chao.png`
+(128×96, sha256
+`fdc7a8b31ea5758399a0bf79e3fb1e488e90816c0aeba801c528ac860b0657f7`).
+Cena: caixa dinâmica 1×1×1 repousando em y=0.5 sobre chão estático com
+topo em y=0 (estado final provado na fatia 2; `engine-render` não depende
+de `engine-physics`, então o teste usa o snapshot equivalente documentado).
+Vista: 32 px/m, centro do mundo `[0, 0.5]`. Ambiente: CPU, sem GPU.
+Tolerâncias: baseline v2 (`min_mean_luma=0.01`, `min_ssim=0.98`,
+`min_worst_block_ssim=0.98`) via `evaluate_windowed`, mais igualdade byte a
+byte do PNG codificado. Prova negativa no mesmo teste: caixa deslocada 1 m
+e cena sem chão reprovam no gate.
+
+### Atualizar o golden (só explícito e revisado)
+
+Teste nunca atualiza golden. Para mudar: (1) justificar a mudança visual na
+issue/PR; (2) regenerar o PNG com `rasterize_ortho` + `encode_png` sobre a
+cena declarada acima (ou a nova cena, documentada aqui); (3) atualizar o
+sha256 e a descrição neste arquivo no mesmo PR; (4) revisão adversarial
+confere o diff visual (antes/depois) antes do merge. Golden divergindo no
+CI é regressão até prova revisada em contrário.

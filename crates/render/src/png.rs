@@ -1,0 +1,272 @@
+//! Encoder/decoder PNG mínimo, sem dependência (fatia 3 da #70).
+//!
+//! Encoder: PNG 8-bit RGBA (color type 6), filtro 0 (None) em toda linha,
+//! zlib com blocos DEFLATE *stored* (sem compressão) de até 65.535 bytes,
+//! chunks `IHDR`/`IDAT`/`IEND` com CRC32 IEEE. Determinístico byte a byte:
+//! mesmo frame, mesmo PNG, em qualquer máquina — é o que permite golden
+//! versionado comparado por igualdade de bytes. O preço é tamanho (frame
+//! 128×96 ≈ 49 KB); compressão de verdade exigiria dependência ou um
+//! deflate próprio auditado, fora do escopo do gate CPU.
+//!
+//! Decoder: o subconjunto exato que o encoder produz (RGBA 8-bit, filtro 0,
+//! zlib stored), validando assinatura, CRC de cada chunk, Adler32 e
+//! tamanhos. PNG de fora desse subconjunto reprova com erro estruturado —
+//! não é um decoder PNG geral e não finge ser.
+
+use crate::Rgba8Frame;
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// Falha de encode/decode PNG, sem panic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PngError {
+    /// Frame malformado (buffer divergente das dimensões ou dimensão zero).
+    InvalidFrame,
+    /// Assinatura PNG ausente.
+    BadSignature,
+    /// Chunk truncado, CRC divergente ou ordem/tipo inesperado.
+    BadChunk,
+    /// IHDR fora do subconjunto suportado (só RGBA 8-bit, sem interlace).
+    UnsupportedFormat,
+    /// Stream zlib fora do subconjunto stored ou Adler32 divergente.
+    BadZlibStream,
+    /// Linha com filtro diferente de 0 (fora do subconjunto).
+    UnsupportedFilter,
+}
+
+impl std::fmt::Display for PngError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::InvalidFrame => "png: frame malformado",
+            Self::BadSignature => "png: assinatura ausente",
+            Self::BadChunk => "png: chunk inválido ou CRC divergente",
+            Self::UnsupportedFormat => "png: formato fora do subconjunto RGBA 8-bit",
+            Self::BadZlibStream => "png: stream zlib inválido ou Adler32 divergente",
+            Self::UnsupportedFilter => "png: filtro de linha fora do subconjunto (só 0)",
+        };
+        write!(f, "{message}")
+    }
+}
+impl std::error::Error for PngError {}
+
+/// CRC32 IEEE (polinômio 0xEDB88320), bit a bit: lento e óbvio, suficiente
+/// para frames de gate.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Adler32 do stream zlib.
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+/// Codifica o frame como PNG RGBA 8-bit determinístico (ver módulo).
+///
+/// # Errors
+/// [`PngError::InvalidFrame`] em frame malformado ou dimensão zero.
+pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
+    if frame.width == 0 || frame.height == 0 || !frame.is_well_formed() {
+        return Err(PngError::InvalidFrame);
+    }
+    // Scanlines com byte de filtro 0 antes de cada linha.
+    let row_bytes = frame.width as usize * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * frame.height as usize);
+    for row in frame.pixels.chunks_exact(row_bytes) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    // zlib: cabeçalho 0x78 0x01 (stored, sem dicionário), blocos stored
+    // alinhados a byte (LEN/NLEN little-endian), Adler32 big-endian.
+    let mut idat = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    if chunks.peek().is_none() {
+        idat.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    while let Some(block) = chunks.next() {
+        let last = chunks.peek().is_none();
+        idat.push(u8::from(last));
+        let len = block.len() as u16;
+        idat.extend_from_slice(&len.to_le_bytes());
+        idat.extend_from_slice(&(!len).to_le_bytes());
+        idat.extend_from_slice(block);
+    }
+    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(&SIGNATURE);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&frame.width.to_be_bytes());
+    ihdr.extend_from_slice(&frame.height.to_be_bytes());
+    // bit depth 8, color type 6 (RGBA), compressão/filtro/interlace 0.
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &idat);
+    write_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+/// Decodifica o subconjunto PNG que [`encode_png`] produz, validando
+/// assinatura, CRCs, Adler32 e tamanhos (ver módulo).
+///
+/// # Errors
+/// [`PngError`] nomeando a divergência; nenhum frame parcial.
+pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
+    if bytes.len() < SIGNATURE.len() || bytes[..8] != SIGNATURE {
+        return Err(PngError::BadSignature);
+    }
+    let mut pos = SIGNATURE.len();
+    let mut dimensions: Option<(u32, u32)> = None;
+    let mut idat: Vec<u8> = Vec::new();
+    let mut saw_iend = false;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12 {
+            return Err(PngError::BadChunk);
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len).ok_or(PngError::BadChunk)?;
+        let crc_end = data_end.checked_add(4).ok_or(PngError::BadChunk)?;
+        if crc_end > bytes.len() {
+            return Err(PngError::BadChunk);
+        }
+        let data = &bytes[data_start..data_end];
+        let stored_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        let mut crc_input = Vec::with_capacity(4 + len);
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(data);
+        if crc32(&crc_input) != stored_crc {
+            return Err(PngError::BadChunk);
+        }
+        match kind {
+            b"IHDR" => {
+                if dimensions.is_some() || len != 13 {
+                    return Err(PngError::BadChunk);
+                }
+                let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if width == 0 || height == 0 || data[8..] != [8, 6, 0, 0, 0] {
+                    return Err(PngError::UnsupportedFormat);
+                }
+                dimensions = Some((width, height));
+            }
+            b"IDAT" => {
+                if dimensions.is_none() {
+                    return Err(PngError::BadChunk);
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => {
+                if len != 0 || crc_end != bytes.len() {
+                    return Err(PngError::BadChunk);
+                }
+                saw_iend = true;
+            }
+            _ => return Err(PngError::BadChunk),
+        }
+        pos = crc_end;
+    }
+    let (width, height) = dimensions.ok_or(PngError::BadChunk)?;
+    if !saw_iend || idat.is_empty() {
+        return Err(PngError::BadChunk);
+    }
+    let raw = inflate_stored(&idat)?;
+    let row_bytes = width as usize * 4;
+    if raw.len() != (row_bytes + 1) * height as usize {
+        return Err(PngError::BadZlibStream);
+    }
+    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    for row in raw.chunks_exact(row_bytes + 1) {
+        if row[0] != 0 {
+            return Err(PngError::UnsupportedFilter);
+        }
+        pixels.extend_from_slice(&row[1..]);
+    }
+    Ok(Rgba8Frame {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Infla um stream zlib só de blocos stored, conferindo Adler32.
+fn inflate_stored(stream: &[u8]) -> Result<Vec<u8>, PngError> {
+    if stream.len() < 2 + 5 + 4 || stream[0] != 0x78 || stream[1] & 0x20 != 0 {
+        return Err(PngError::BadZlibStream);
+    }
+    // FCHECK: (CMF*256 + FLG) múltiplo de 31.
+    if (u16::from(stream[0]) * 256 + u16::from(stream[1])) % 31 != 0 {
+        return Err(PngError::BadZlibStream);
+    }
+    let mut pos = 2usize;
+    let mut raw = Vec::new();
+    loop {
+        if stream.len() - pos < 5 {
+            return Err(PngError::BadZlibStream);
+        }
+        let header = stream[pos];
+        // BFINAL no bit 0, BTYPE=00 (stored) nos bits 1-2, resto zero.
+        if header > 1 {
+            return Err(PngError::BadZlibStream);
+        }
+        let len = u16::from_le_bytes([stream[pos + 1], stream[pos + 2]]) as usize;
+        let nlen = u16::from_le_bytes([stream[pos + 3], stream[pos + 4]]);
+        if nlen != !(len as u16) {
+            return Err(PngError::BadZlibStream);
+        }
+        pos += 5;
+        if stream.len() - pos < len {
+            return Err(PngError::BadZlibStream);
+        }
+        raw.extend_from_slice(&stream[pos..pos + len]);
+        pos += len;
+        if header == 1 {
+            break;
+        }
+    }
+    if stream.len() - pos != 4 {
+        return Err(PngError::BadZlibStream);
+    }
+    let stored_adler = u32::from_be_bytes([
+        stream[pos],
+        stream[pos + 1],
+        stream[pos + 2],
+        stream[pos + 3],
+    ]);
+    if adler32(&raw) != stored_adler {
+        return Err(PngError::BadZlibStream);
+    }
+    Ok(raw)
+}
