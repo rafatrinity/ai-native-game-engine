@@ -58,16 +58,21 @@ do C0, issue #69).
   (`simulation-result-v1`), nesta ordem: cabeçalho de versão e os
   campos `world` (bytes canônicos do mundo), `ir_hash`, `scene_id`,
   `rotations` (rotações canônicas) e `parameters` (`seed` u64 BE,
-  `dt` em bits canônicos BE, ticks simulados u64 BE, substeps u32 BE,
-  gravidade em bits canônicos BE por componente). Cada campo entra com
+  `dt` em bits canônicos BE, ticks solicitados u64 BE, ticks
+  simulados u64 BE, substeps u32 BE, gravidade em bits canônicos BE
+  por componente). Solicitado e simulado entram os dois: um halt por
+  NaN no meio do caminho não colide com uma execução que pediu só o
+  prefixo executado. Cada campo entra com
   framing inequívoco — tag ASCII, byte `0x00`, comprimento do payload
   em u64 big-endian e o payload — para nenhuma fronteira entre campos
   variáveis poder deslocar e colidir. Muda com seed/ticks/dt/
   substeps/gravidade/cena/rotação e é estável entre repetições
   idênticas.
-- **`state_hash`** (deprecated): mantido com a composição histórica
-  exata (mundo canônico + `ir_hash` + cena + rotações canônicas) e
-  valor inalterado. Não renomear em silêncio nem mudar a composição;
+- **`state_hash`** (deprecated, marcado `"deprecated": true` no
+  schema): mantido com a fórmula histórica preservada (mundo canônico
+  + `ir_hash` + cena + rotações canônicas); o valor só muda para
+  entradas com `-0.0`/NaN, pela canonicalização das fatias anteriores.
+  Não renomear em silêncio nem mudar a composição;
   código novo usa `world_state_hash` ou `simulation_result_hash`.
   Remoção só em versão maior futura, com ADR próprio.
 - **`ir_hash`**: hash de bytes/snapshot exato dos arquivos do projeto
@@ -86,6 +91,26 @@ agente, ela chama o mesmo motor de passo do runtime. Assim, o
 resultado que o agente vê pelo MCP é o resultado que o runtime
 produz, e a paridade provada nas fatias 1–2 continua valendo com
 script ligado.
+
+**Topologia decidida para o C0:** hoje `engine-mcp` não depende de
+`engine-runtime` em produção (só em dev-dependency, para o teste de
+paridade) — ver `docs/architecture/03-mcp-contract.md`. No C0,
+`engine-mcp` promove `engine-runtime` a dependência de produção e
+chama o motor de passo dele diretamente. Critério da escolha: é a
+menor mudança que garante um único motor de passo, sem criar crate
+novo nem mover código; extrair um executor comum para crate próprio
+só se o acoplamento doer na prática (ex.: ciclo de dependência,
+tempo de build ou superfície pública do runtime vazando para o MCP),
+decisão registrada em ADR se acontecer.
+
+**`simulation-result-v1` é pré-script:** o composto v1 não tem campo
+de script nem de inputs, e a v1 do `physics_step` rejeita `inputs`
+não vazio. Quando script/inputs entrarem (C0), o composto ganha
+cabeçalho novo, `simulation-result-v2`, incluindo a identidade do
+artefato de script (hash do artefato compilado) e os inputs
+canônicos no composto — sem isso, duas execuções com scripts
+diferentes e mesmo mundo final colidiriam no mesmo hash de execução.
+A v1 permanece como está para execuções sem script.
 
 Alternativas rejeitadas:
 
@@ -108,8 +133,11 @@ Alternativas rejeitadas:
 - Agentes e testes passam a comparar paridade pelo
   `world_state_hash` e reprodutibilidade de execução pelo
   `simulation_result_hash`; `state_hash` fica só para compatibilidade.
-- O C0 (#69) pode expor simulação com script reutilizando o motor de
-  passo do runtime, sem nova semântica de hash.
+- O C0 (#69) expõe simulação com script promovendo `engine-runtime`
+  a dependência de produção do `engine-mcp` e reutilizando o motor
+  de passo dele; o composto de execução com script é
+  `simulation-result-v2` (identidade do artefato + inputs), não uma
+  extensão silenciosa da v1.
 - Qualquer mudança futura de composição de hash exige novo cabeçalho
   de versão no composto e registro em ADR; nenhuma semântica de hash
   muda em silêncio.

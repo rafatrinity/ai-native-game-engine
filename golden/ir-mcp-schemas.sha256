@@ -46,7 +46,7 @@ a6b782b9c375d2764625e811bfa09fde5737393c8ebfc81fcac52d0a0e7b6c06  schemas/mcp/v1
 08f68e019bf5c8a29a17995d31dc0df10c61625faf917c08b626ff6ec5152c36  schemas/mcp/v1/fixtures/valid/shader-check.request.json
 cf56a003cb65ab4d13346c1dca24a6d1d15aa60a8564b96968d6b5f9d31b8518  schemas/mcp/v1/fixtures/valid/shader-check.response.json
 5659684b7cd1882bda60881536d959b46582d0699980147e37d0999bed2c8fdd  schemas/mcp/v1/physics-step.request.schema.json
-341d2f54a22d041284629cdbdd1a85d10f238e4c5471e58552d9e7faf5db14e6  schemas/mcp/v1/physics-step.response.schema.json
+308d862eff790b9de72fe0725a88aeaf8b309daccb7c6f6a82f4b6bf1716c476  schemas/mcp/v1/physics-step.response.schema.json
 8bf31cc0f48a76f444f53280d5e37fb7f4ed9e06ea2e6c0605176109af3fcdd8  schemas/mcp/v1/project-validate.request.schema.json
 030213c780435aea3d23df61e77f9f077dbdc5c153ead45797a8519047904aff  schemas/mcp/v1/project-validate.response.schema.json
 6c55762d2ac442636439219eeee685ce52fba3c903bbd8d39d2a4a29d7785c33  schemas/mcp/v1/regression-diff.request.schema.json

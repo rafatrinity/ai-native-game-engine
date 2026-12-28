@@ -1046,9 +1046,11 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
     // - `simulation_result_hash`: composto versionado com framing por
     //   campo (mundo canônico + `ir_hash` + cena + rotações canônicas +
     //   parâmetros da simulação).
-    // - `state_hash` (deprecated): composição histórica exata — estado
+    // - `state_hash` (deprecated): fórmula histórica preservada — estado
     //   físico canônico + `ir_hash` (hash de bytes do projeto) + cena +
-    //   rotações canônicas. Valor inalterado; não usar em código novo.
+    //   rotações canônicas. O valor só muda para entradas com `-0.0`/NaN,
+    //   pela canonicalização das fatias anteriores da #68; não usar em
+    //   código novo.
     let ir_hash = hash_project(&loaded.raw);
     let mut hash_input = world.canonical_bytes();
     hash_input.extend_from_slice(ir_hash.as_bytes());
@@ -1061,9 +1063,12 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
         &ir_hash,
         scene_id,
         &rotations,
-        seed,
-        dt,
-        ticks_simulated,
+        SimulationParameters {
+            seed,
+            dt,
+            ticks_requested: ticks,
+            ticks_simulated,
+        },
     )?;
     let mut diagnostics: Vec<Value> = step_diagnostics
         .iter()
@@ -1103,27 +1108,38 @@ fn append_framed_field(input: &mut Vec<u8>, tag: &str, payload: &[u8]) {
 /// seguido dos campos com framing (tag + comprimento u64 BE + payload),
 /// nesta ordem: `world` (bytes canônicos do mundo), `ir_hash` (hash de
 /// bytes do projeto), `scene_id`, `rotations` (rotações canônicas) e
-/// `parameters` (`seed` u64 BE, `dt` bits canônicos BE, ticks simulados
-/// u64 BE, substeps u32 BE, gravidade em bits canônicos BE por
-/// componente — largura fixa dentro do payload).
+/// `parameters` (`seed` u64 BE, `dt` bits canônicos BE, ticks
+/// solicitados u64 BE, ticks simulados u64 BE, substeps u32 BE,
+/// gravidade em bits canônicos BE por componente — largura fixa dentro
+/// do payload). Solicitado e simulado entram os dois: um halt por NaN
+/// no meio do caminho não colide com uma execução que pediu só o
+/// prefixo executado.
+/// Parâmetros da execução que entram no composto `simulation-result-v1`.
+#[derive(Debug, Clone, Copy)]
+struct SimulationParameters {
+    seed: u64,
+    dt: f64,
+    ticks_requested: u64,
+    ticks_simulated: u64,
+}
+
 fn simulation_result_hash_input(
     world: &World,
     ir_hash: &str,
     scene_id: &str,
     rotations: &BTreeMap<String, Value>,
-    seed: u64,
-    dt: f64,
-    ticks_simulated: u64,
+    parameters: SimulationParameters,
 ) -> Result<Vec<u8>, ToolError> {
     let mut rotation_bytes = Vec::new();
     append_canonical_rotations(&mut rotation_bytes, rotations)?;
-    let mut parameters = Vec::new();
-    parameters.extend_from_slice(&seed.to_be_bytes());
-    engine_core::write_canonical_f64_be(&mut parameters, dt);
-    parameters.extend_from_slice(&ticks_simulated.to_be_bytes());
-    parameters.extend_from_slice(&world.substeps().to_be_bytes());
+    let mut parameter_bytes = Vec::new();
+    parameter_bytes.extend_from_slice(&parameters.seed.to_be_bytes());
+    engine_core::write_canonical_f64_be(&mut parameter_bytes, parameters.dt);
+    parameter_bytes.extend_from_slice(&parameters.ticks_requested.to_be_bytes());
+    parameter_bytes.extend_from_slice(&parameters.ticks_simulated.to_be_bytes());
+    parameter_bytes.extend_from_slice(&world.substeps().to_be_bytes());
     for component in world.gravity().to_array() {
-        engine_core::write_canonical_f64_be(&mut parameters, component);
+        engine_core::write_canonical_f64_be(&mut parameter_bytes, component);
     }
     let mut input = Vec::new();
     input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION.as_bytes());
@@ -1132,7 +1148,7 @@ fn simulation_result_hash_input(
     append_framed_field(&mut input, "ir_hash", ir_hash.as_bytes());
     append_framed_field(&mut input, "scene_id", scene_id.as_bytes());
     append_framed_field(&mut input, "rotations", &rotation_bytes);
-    append_framed_field(&mut input, "parameters", &parameters);
+    append_framed_field(&mut input, "parameters", &parameter_bytes);
     Ok(input)
 }
 
@@ -1143,18 +1159,10 @@ fn simulation_result_hash(
     ir_hash: &str,
     scene_id: &str,
     rotations: &BTreeMap<String, Value>,
-    seed: u64,
-    dt: f64,
-    ticks_simulated: u64,
+    parameters: SimulationParameters,
 ) -> Result<String, ToolError> {
     Ok(sha256_prefixed(&simulation_result_hash_input(
-        world,
-        ir_hash,
-        scene_id,
-        rotations,
-        seed,
-        dt,
-        ticks_simulated,
+        world, ir_hash, scene_id, rotations, parameters,
     )?))
 }
 
@@ -1653,7 +1661,9 @@ mod tests {
             assert_ne!(base["simulation_result_hash"], base["state_hash"]);
         }
 
-        // state_hash inalterado: valor calculado pela fórmula histórica
+        // state_hash: fórmula histórica preservada (o valor só muda para
+        // entradas com -0.0/NaN, pela canonicalização das fatias
+        // anteriores); aqui, calculado pela fórmula histórica
         // (mundo canônico + ir_hash + cena + rotações canônicas).
         let scene_document: Value = serde_json::from_str(PARITY_SCENE).unwrap_or(Value::Null);
         let physics_document: Value = serde_json::from_str(PARITY_PHYSICS).unwrap_or(Value::Null);
@@ -1699,7 +1709,19 @@ mod tests {
             let world = World::new(gravity, dt, substeps, 99);
             assert!(world.is_ok());
             world.ok().and_then(|world| {
-                simulation_result_hash(&world, "sha256:ir", scene_id, rotations, 99, dt, 12).ok()
+                simulation_result_hash(
+                    &world,
+                    "sha256:ir",
+                    scene_id,
+                    rotations,
+                    SimulationParameters {
+                        seed: 99,
+                        dt,
+                        ticks_requested: 12,
+                        ticks_simulated: 12,
+                    },
+                )
+                .ok()
             })
         };
         let gravity = Vec3::new(0.0, -9.81, 0.0);
@@ -1736,9 +1758,12 @@ mod tests {
             "sha256:ir",
             "main_hall",
             &rotations,
-            99,
-            1.0 / 60.0,
-            12,
+            SimulationParameters {
+                seed: 99,
+                dt: 1.0 / 60.0,
+                ticks_requested: 12,
+                ticks_simulated: 12,
+            },
         );
         assert!(input.is_ok());
         let Ok(input) = input else { return };
@@ -1748,6 +1773,7 @@ mod tests {
         let mut parameters = Vec::new();
         parameters.extend_from_slice(&99_u64.to_be_bytes());
         engine_core::write_canonical_f64_be(&mut parameters, 1.0 / 60.0);
+        parameters.extend_from_slice(&12_u64.to_be_bytes());
         parameters.extend_from_slice(&12_u64.to_be_bytes());
         parameters.extend_from_slice(&4_u32.to_be_bytes());
         for component in gravity.to_array() {
@@ -1767,6 +1793,24 @@ mod tests {
         }
         assert_eq!(input, expected);
         assert_eq!(base, Some(sha256_prefixed(&expected)));
+
+        // Halt no meio do caminho: mesmo prefixo executado (12 ticks
+        // simulados) com ticks solicitado diferente não colide com a
+        // execução que pediu só o prefixo.
+        let halted = simulation_result_hash(
+            &world,
+            "sha256:ir",
+            "main_hall",
+            &rotations,
+            SimulationParameters {
+                seed: 99,
+                dt: 1.0 / 60.0,
+                ticks_requested: 100,
+                ticks_simulated: 12,
+            },
+        );
+        assert!(halted.is_ok());
+        assert_ne!(base, halted.ok());
     }
 
     #[test]

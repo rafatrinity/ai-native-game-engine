@@ -68,10 +68,15 @@ depende de `engine-runtime` em produção (só em teste de paridade).
 - **`simulation_result_hash`**: composto versionado
   (`simulation-result-v1`) da execução, com framing por campo (tag +
   comprimento u64 BE + payload): mundo canônico + `ir_hash` + cena +
-  rotações canônicas + parâmetros (`seed`, `dt`, ticks simulados,
-  substeps, gravidade). Identifica a execução inteira.
-- **`state_hash`** (**deprecated**): composição histórica exata e valor
-  inalterado, mantido só para compatibilidade. Código novo usa os dois
+  rotações canônicas + parâmetros (`seed`, `dt`, ticks solicitado e
+  simulado, substeps, gravidade). Identifica a execução inteira; um
+  halt por NaN não colide com o prefixo executado. É pré-script:
+  script/inputs no C0 exigem `simulation-result-v2` com identidade
+  do artefato e inputs no composto (ADR 0010).
+- **`state_hash`** (**deprecated**, `"deprecated": true` no schema):
+  fórmula histórica preservada — o valor só muda para entradas com
+  `-0.0`/NaN, pela canonicalização das fatias anteriores da #68 —
+  mantido só para compatibilidade. Código novo usa os dois
   campos acima; remoção só em versão maior futura, com ADR próprio.
 - **`ir_hash`**: hash de bytes/snapshot exato dos arquivos do projeto,
   sem canonicalização — reformatação e `-0.0` textual mudam o valor.
@@ -87,7 +92,10 @@ juntos neste repositório; qualquer consumidor externo futuro exige
 negociação de versão antes. Não há MCP v2 por causa da #68.
 Simulação com script roda pelo mesmo
 motor de passo do runtime (construtor único + hooks determinísticos);
-o MCP não tem caminho paralelo de script.
+o MCP não tem caminho paralelo de script. Topologia do C0 (ADR
+0010): `engine-mcp` promove `engine-runtime` — hoje só
+dev-dependency do teste de paridade — a dependência de produção;
+executor comum em crate próprio só se o acoplamento doer, com ADR.
 
 ## Limites do servidor local (hardening, issue #67)
 
