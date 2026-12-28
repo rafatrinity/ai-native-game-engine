@@ -345,20 +345,31 @@ impl AttachedScript {
     /// Registra um tick confirmado e dobra o histórico ao atingir um teto:
     /// a região declarada atual vira a nova base, os contextos são
     /// descartados e o truncamento fica marcado (ver `truncated`).
+    ///
+    /// O tamanho do próximo contexto é considerado antes de incorporá-lo:
+    /// se ele levaria o histórico ao teto de contextos ou de posições, a
+    /// dobra acontece sem armazená-lo, então nem um contexto único maior
+    /// que o orçamento é retido — nem transitoriamente. Depois de
+    /// truncado, nenhum histórico volta a acumular.
     fn record_confirmed(&mut self, context: ScriptTickContext) {
-        self.confirmed.push(context);
-        let positions: usize = self
+        if self.truncated {
+            return;
+        }
+        let retained_positions: usize = self
             .confirmed
             .iter()
             .map(|context| context.positions.len())
             .sum();
-        if self.confirmed.len() >= SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS
-            || positions >= SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS
+        if self.confirmed.len() + 1 >= SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS
+            || retained_positions.saturating_add(context.positions.len())
+                >= SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS
         {
             self.base_state = self.instance.snapshot();
             self.confirmed.clear();
             self.truncated = true;
+            return;
         }
+        self.confirmed.push(context);
     }
 
     /// Restaura a instância ao estado de antes do tick que falhou,
@@ -1424,6 +1435,70 @@ mod tests {
                 });
                 assert!(script.truncated);
                 assert!(script.confirmed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_context_is_never_retained_and_history_stays_within_caps() {
+        // Um único contexto maior que o teto de posições não pode ser
+        // incorporado ao histórico nem transitoriamente: a dobra acontece
+        // sem armazená-lo, e depois de truncado nada mais acumula.
+        let wasm = guest_impulse(10.0, false);
+        let mut runtime = Runtime::new(scene_with_body(), 54, 0.1);
+        assert!(runtime.is_ok());
+        if let Ok(runtime) = &mut runtime {
+            assert!(runtime.attach_script(&wasm).is_ok());
+            if let Some(script) = runtime.script.as_mut() {
+                // Quase no teto: retido, sem truncar, dentro dos tetos.
+                script.record_confirmed(engine_script::TickContext {
+                    tick: 1,
+                    positions: vec![[0.0; 3]; super::SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS - 1],
+                });
+                assert!(!script.truncated);
+                assert_eq!(script.confirmed.len(), 1);
+                assert!(
+                    script
+                        .confirmed
+                        .iter()
+                        .map(|context| context.positions.len())
+                        .sum::<usize>()
+                        <= super::SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS
+                );
+
+                // O próximo contexto estouraria o orçamento somado ao
+                // retido: dobra sem armazená-lo.
+                script.record_confirmed(engine_script::TickContext {
+                    tick: 2,
+                    positions: vec![[0.0; 3]; 2],
+                });
+                assert!(script.truncated);
+                assert!(script.confirmed.is_empty());
+
+                // Depois de truncado, nenhum histórico volta a acumular.
+                script.record_confirmed(engine_script::TickContext {
+                    tick: 3,
+                    positions: vec![[0.0; 3]],
+                });
+                assert!(script.truncated);
+                assert!(script.confirmed.is_empty());
+            }
+        }
+
+        // Contexto único maior que o teto, partindo de histórico vazio:
+        // nunca retido (nem a alocação do vetor de contextos cresce).
+        let mut runtime = Runtime::new(scene_with_body(), 55, 0.1);
+        assert!(runtime.is_ok());
+        if let Ok(runtime) = &mut runtime {
+            assert!(runtime.attach_script(&wasm).is_ok());
+            if let Some(script) = runtime.script.as_mut() {
+                script.record_confirmed(engine_script::TickContext {
+                    tick: 1,
+                    positions: vec![[0.0; 3]; super::SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS + 1],
+                });
+                assert!(script.truncated);
+                assert!(script.confirmed.is_empty());
+                assert_eq!(script.confirmed.capacity(), 0);
             }
         }
     }
