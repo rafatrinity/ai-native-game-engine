@@ -1,7 +1,17 @@
-//! Regression gates visuais CPU (fatia 1 da #48): black-frame, NaN e SSIM.
+//! Regression gates visuais CPU: black-frame, NaN e SSIM por janela/canal.
 //!
 //! Nível de CI declarado: **CPU**. Baseline versionado, nunca atualizado
 //! automaticamente — mudança exige revisão explícita.
+//!
+//! Fatia 1 da #70: o SSIM deixou de ser global sobre luminância (aprovava
+//! troca de cor equiluminante e objeto pequeno removido) e passou a ser
+//! calculado por bloco de [`SSIM_BLOCK`]×[`SSIM_BLOCK`] e por canal RGBA
+//! (alpha incluído), com a métrica de pior bloco na evidência. A API evolui
+//! de forma aditiva: [`ssim`] mantém a assinatura e passa a devolver a média
+//! janela/canal; [`ssim_windowed`], [`GateThresholds`],
+//! [`evaluate_windowed`] e [`parse_baseline_v2`] expõem o relatório completo
+//! e o limiar próprio do pior bloco. [`evaluate`] aplica o limiar de SSIM
+//! também ao pior bloco.
 
 /// Nível de CI da evidência visual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,14 +58,26 @@ pub struct Rgba8Frame {
 }
 
 impl Rgba8Frame {
-    /// Buffer tem exatamente width*height*4 bytes.
+    /// Bytes esperados `width*height*4`, ou `None` se as dimensões
+    /// transbordam `usize` (nunca panica nem dá wrap).
+    pub fn expected_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+    }
+
+    /// Buffer tem exatamente width*height*4 bytes, sem overflow.
     pub fn is_well_formed(&self) -> bool {
-        self.pixels.len() == (self.width as usize) * (self.height as usize) * 4
+        self.expected_len() == Some(self.pixels.len())
     }
 
     /// Luminância média normalizada (Rec. 709) em [0,1].
+    ///
+    /// Frame malformado (buffer divergente das dimensões, resto incluído)
+    /// retorna 0.0 sem ler pixel algum; quem avalia deve reprovar antes via
+    /// [`Rgba8Frame::is_well_formed`], como [`evaluate`] faz.
     pub fn mean_luma(&self) -> f64 {
-        if self.pixels.is_empty() {
+        if !self.is_well_formed() || self.pixels.is_empty() {
             return 0.0;
         }
         let sum: f64 = self
@@ -74,80 +96,194 @@ pub fn count_non_finite(values: &[f32]) -> usize {
     values.iter().filter(|v| !v.is_finite()).count()
 }
 
-/// SSIM global sobre luminância. Idêntico = 1.0.
-pub fn ssim(a: &Rgba8Frame, b: &Rgba8Frame) -> Result<f64, GateFailure> {
-    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
-        return Err(GateFailure {
-            metric: "dimension",
-            value: f64::from(a.width) * f64::from(a.height),
-            threshold: f64::from(b.width) * f64::from(b.height),
-        });
-    }
-    let luma = |frame: &Rgba8Frame| -> Vec<f64> {
-        frame
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| {
-                (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
-                    / 255.0
-            })
-            .collect()
-    };
-    let (x, y) = (luma(a), luma(b));
-    let n = x.len() as f64;
-    if n == 0.0 {
-        return Ok(1.0);
-    }
-    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
-    let vx = x.iter().map(|v| (v - mx).powi(2)).sum::<f64>() / n;
-    let vy = y.iter().map(|v| (v - my).powi(2)).sum::<f64>() / n;
-    let cxy = x
-        .iter()
-        .zip(&y)
-        .map(|(u, v)| (u - mx) * (v - my))
-        .sum::<f64>()
-        / n;
-    let (c1, c2) = (0.0001, 0.0009);
-    Ok(((2.0 * mx * my + c1) * (2.0 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+/// Lado da janela (bloco) do SSIM, em pixels. Blocos de borda são menores.
+pub const SSIM_BLOCK: u32 = 8;
+
+/// Relatório completo do SSIM por janela e canal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SsimReport {
+    /// Média sobre todos os blocos e canais RGBA. Idêntico = 1.0.
+    pub mean_ssim: f64,
+    /// Pior SSIM bloco×canal: objeto pequeno removido reprova aqui mesmo
+    /// quando a média aprova.
+    pub worst_block_ssim: f64,
+    /// Origem `(x, y)` do pior bloco, em pixels.
+    pub worst_block: (u32, u32),
+    /// Canal do pior bloco: 0=R, 1=G, 2=B, 3=A.
+    pub worst_channel: usize,
+    /// SSIM médio por canal RGBA (alpha incluído).
+    pub channel_ssim: [f64; 4],
+    /// Número de blocos avaliados.
+    pub blocks: usize,
 }
 
-/// Limiares do gate.
+fn dimension_failure(a: &Rgba8Frame, b: &Rgba8Frame) -> GateFailure {
+    GateFailure {
+        metric: "dimension",
+        value: f64::from(a.width) * f64::from(a.height),
+        threshold: f64::from(b.width) * f64::from(b.height),
+    }
+}
+
+/// SSIM por janela de [`SSIM_BLOCK`]×[`SSIM_BLOCK`] e por canal RGBA.
+///
+/// Ambos os frames são validados well-formed (com `checked_mul` nas
+/// dimensões) antes de qualquer leitura de pixel: buffer com resto, buffer
+/// curto ou dimensão com overflow reprova com métrica `dimension`, sem
+/// descartar byte algum em silêncio e sem panic.
+///
+/// # Errors
+/// [`GateFailure`] métrica `dimension` em divergência de tamanho/formato.
+pub fn ssim_windowed(a: &Rgba8Frame, b: &Rgba8Frame) -> Result<SsimReport, GateFailure> {
+    if a.width != b.width || a.height != b.height || !a.is_well_formed() || !b.is_well_formed() {
+        return Err(dimension_failure(a, b));
+    }
+    let (width, height) = (a.width as usize, a.height as usize);
+    let mut report = SsimReport {
+        mean_ssim: 1.0,
+        worst_block_ssim: 1.0,
+        worst_block: (0, 0),
+        worst_channel: 0,
+        channel_ssim: [1.0; 4],
+        blocks: 0,
+    };
+    if width == 0 || height == 0 {
+        return Ok(report);
+    }
+    // Constantes clássicas K1=0.01, K2=0.03 sobre faixa dinâmica L=1.
+    let (c1, c2) = (0.0001, 0.0009);
+    let block = SSIM_BLOCK as usize;
+    let mut channel_sum = [0.0f64; 4];
+    let mut total = 0.0f64;
+    let mut by = 0usize;
+    while by < height {
+        let bh = block.min(height - by);
+        let mut bx = 0usize;
+        while bx < width {
+            let bw = block.min(width - bx);
+            let n = (bw * bh) as f64;
+            // Uma passada por bloco: somas por canal dos dois frames.
+            let (mut sx, mut sy) = ([0.0f64; 4], [0.0f64; 4]);
+            let (mut sxx, mut syy, mut sxy) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+            for row in by..by + bh {
+                let base = (row * width + bx) * 4;
+                for col in 0..bw {
+                    let i = base + col * 4;
+                    for ch in 0..4 {
+                        let x = f64::from(a.pixels[i + ch]) / 255.0;
+                        let y = f64::from(b.pixels[i + ch]) / 255.0;
+                        sx[ch] += x;
+                        sy[ch] += y;
+                        sxx[ch] += x * x;
+                        syy[ch] += y * y;
+                        sxy[ch] += x * y;
+                    }
+                }
+            }
+            for ch in 0..4 {
+                let (mx, my) = (sx[ch] / n, sy[ch] / n);
+                let vx = sxx[ch] / n - mx * mx;
+                let vy = syy[ch] / n - my * my;
+                let cxy = sxy[ch] / n - mx * my;
+                let value = (((2.0 * mx * my + c1) * (2.0 * cxy + c2))
+                    / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+                    .clamp(-1.0, 1.0);
+                channel_sum[ch] += value;
+                total += value;
+                if value < report.worst_block_ssim {
+                    report.worst_block_ssim = value;
+                    report.worst_block = (bx as u32, by as u32);
+                    report.worst_channel = ch;
+                }
+            }
+            report.blocks += 1;
+            bx += block;
+        }
+        by += block;
+    }
+    let blocks = report.blocks as f64;
+    report.mean_ssim = total / (blocks * 4.0);
+    for ch in 0..4 {
+        report.channel_ssim[ch] = channel_sum[ch] / blocks;
+    }
+    Ok(report)
+}
+
+/// SSIM médio por janela/canal (ver [`ssim_windowed`]). Idêntico = 1.0.
+///
+/// # Errors
+/// [`GateFailure`] métrica `dimension` em divergência de tamanho/formato.
+pub fn ssim(a: &Rgba8Frame, b: &Rgba8Frame) -> Result<f64, GateFailure> {
+    Ok(ssim_windowed(a, b)?.mean_ssim)
+}
+
+/// Limiares do gate (baseline v1).
 #[derive(Debug, Clone, Copy)]
 pub struct Thresholds {
     /// Luminância média mínima (abaixo = black-frame).
     pub min_mean_luma: f64,
-    /// SSIM mínimo contra o baseline.
+    /// SSIM médio mínimo contra o baseline. Em [`evaluate`], o mesmo limiar
+    /// vale para o pior bloco; limiar próprio exige [`GateThresholds`].
     pub min_ssim: f64,
+}
+
+/// Limiares do gate com pior bloco próprio (baseline v2, fatia 1 da #70).
+#[derive(Debug, Clone, Copy)]
+pub struct GateThresholds {
+    /// Luminância média mínima (abaixo = black-frame).
+    pub min_mean_luma: f64,
+    /// SSIM médio mínimo contra o baseline.
+    pub min_ssim: f64,
+    /// SSIM mínimo do pior bloco×canal.
+    pub min_worst_block_ssim: f64,
+}
+
+impl From<Thresholds> for GateThresholds {
+    /// Pior bloco herda o limiar médio: comportamento de [`evaluate`].
+    fn from(thresholds: Thresholds) -> Self {
+        Self {
+            min_mean_luma: thresholds.min_mean_luma,
+            min_ssim: thresholds.min_ssim,
+            min_worst_block_ssim: thresholds.min_ssim,
+        }
+    }
 }
 
 /// Evidência de um gate aprovado.
 #[derive(Debug, Clone, Copy)]
 pub struct Evidence {
-    /// Nível de CI.
+    /// Nível de CI em que a evidência foi produzida.
     pub ci_tier: CiTier,
     /// Luminância média observada.
     pub mean_luma: f64,
-    /// SSIM observado.
+    /// SSIM médio janela/canal observado.
     pub ssim: f64,
+    /// Pior SSIM bloco×canal observado.
+    pub worst_block_ssim: f64,
+    /// Origem `(x, y)` do pior bloco, em pixels.
+    pub worst_block: (u32, u32),
+    /// Canal do pior bloco: 0=R, 1=G, 2=B, 3=A.
+    pub worst_channel: usize,
+    /// SSIM médio por canal RGBA.
+    pub channel_ssim: [f64; 4],
 }
 
-/// Avalia frame contra baseline. Frame preto ou SSIM baixo reprova
-/// nomeando a métrica.
+/// Avalia frame contra baseline com limiares v2. Frame preto, SSIM médio
+/// baixo ou pior bloco baixo reprova nomeando a métrica (`black_frame`,
+/// `ssim`, `ssim_worst_block` ou `dimension`).
 ///
 /// # Errors
 /// [`GateFailure`] com a métrica divergente.
-pub fn evaluate(
+pub fn evaluate_windowed(
     frame: &Rgba8Frame,
     baseline: &Rgba8Frame,
-    thresholds: Thresholds,
+    thresholds: GateThresholds,
 ) -> Result<Evidence, GateFailure> {
     if !frame.is_well_formed() || !baseline.is_well_formed() {
         return Err(GateFailure {
             metric: "dimension",
             value: frame.pixels.len() as f64,
-            threshold: (frame.width as usize * frame.height as usize * 4) as f64,
+            threshold: frame.expected_len().unwrap_or(usize::MAX) as f64,
         });
     }
     let mean_luma = frame.mean_luma();
@@ -158,19 +294,42 @@ pub fn evaluate(
             threshold: thresholds.min_mean_luma,
         });
     }
-    let value = ssim(frame, baseline)?;
-    if value < thresholds.min_ssim {
+    let report = ssim_windowed(frame, baseline)?;
+    if report.mean_ssim < thresholds.min_ssim {
         return Err(GateFailure {
             metric: "ssim",
-            value,
+            value: report.mean_ssim,
             threshold: thresholds.min_ssim,
+        });
+    }
+    if report.worst_block_ssim < thresholds.min_worst_block_ssim {
+        return Err(GateFailure {
+            metric: "ssim_worst_block",
+            value: report.worst_block_ssim,
+            threshold: thresholds.min_worst_block_ssim,
         });
     }
     Ok(Evidence {
         ci_tier: CiTier::Cpu,
         mean_luma,
-        ssim: value,
+        ssim: report.mean_ssim,
+        worst_block_ssim: report.worst_block_ssim,
+        worst_block: report.worst_block,
+        worst_channel: report.worst_channel,
+        channel_ssim: report.channel_ssim,
     })
+}
+
+/// Avalia frame contra baseline (limiares v1; pior bloco herda `min_ssim`).
+///
+/// # Errors
+/// [`GateFailure`] com a métrica divergente.
+pub fn evaluate(
+    frame: &Rgba8Frame,
+    baseline: &Rgba8Frame,
+    thresholds: Thresholds,
+) -> Result<Evidence, GateFailure> {
+    evaluate_windowed(frame, baseline, GateThresholds::from(thresholds))
 }
 
 /// Reprova frame float com qualquer NaN/inf.
@@ -229,6 +388,52 @@ pub fn parse_baseline(text: &str) -> Result<Thresholds, GateFailure> {
             value: 0.0,
             threshold: 0.0,
         });
+    }
+    Ok(thresholds)
+}
+
+/// Parseia o baseline v2 (chave=valor com `version=2` e
+/// `min_worst_block_ssim`), sem atualização automática. Baseline v1 continua
+/// em [`parse_baseline`]; chave desconhecida ou limiar ausente reprova.
+///
+/// # Errors
+/// [`GateFailure`] métrica `baseline` em arquivo inválido.
+pub fn parse_baseline_v2(text: &str) -> Result<GateThresholds, GateFailure> {
+    let invalid = || GateFailure {
+        metric: "baseline",
+        value: 0.0,
+        threshold: 0.0,
+    };
+    let mut thresholds = GateThresholds {
+        min_mean_luma: f64::NAN,
+        min_ssim: f64::NAN,
+        min_worst_block_ssim: f64::NAN,
+    };
+    let mut version_seen = false;
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(invalid());
+        };
+        match key {
+            "version" if value == "2" => version_seen = true,
+            "min_mean_luma" => thresholds.min_mean_luma = value.parse().unwrap_or(f64::NAN),
+            "min_ssim" => thresholds.min_ssim = value.parse().unwrap_or(f64::NAN),
+            "min_worst_block_ssim" => {
+                thresholds.min_worst_block_ssim = value.parse().unwrap_or(f64::NAN);
+            }
+            "ci_tier" if value == "CPU" => {}
+            _ => return Err(invalid()),
+        }
+    }
+    if !version_seen
+        || thresholds.min_mean_luma.is_nan()
+        || thresholds.min_ssim.is_nan()
+        || thresholds.min_worst_block_ssim.is_nan()
+    {
+        return Err(invalid());
     }
     Ok(thresholds)
 }
