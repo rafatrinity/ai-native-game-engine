@@ -227,16 +227,23 @@ impl Body {
     }
 
     /// Anti-tunneling por segmento (slab method) contra o AABB do
-    /// estático expandido pelos half-extents deste corpo. Só age se o
-    /// segmento `previous -> posição` entra na caixa vindo de fora;
-    /// contato já existente é tratado pela resolução discreta.
+    /// estático expandido pelos half-extents deste corpo. Age se o
+    /// segmento `previous -> posição` entra na caixa vindo de fora, ou
+    /// se parte de contato na fronteira em direção ao interior (corpo
+    /// em repouso com impulso forte para dentro atravessaria sem a
+    /// resolução discreta ver sobreposição no fim do segmento).
+    /// Penetração inicial estrita continua com a resolução discreta;
+    /// contato deslizando ou afastando não grampeia.
     fn clamp_tunneling(&mut self, previous: Vec3, center: Vec3, combined: [f64; 3]) -> bool {
         let start = previous.to_array();
         let end = self.position.to_array();
         let center = center.to_array();
-        // Já dentro (ou sobre) a caixa expandida: sem varredura.
-        if (0..3).all(|axis| (start[axis] - center[axis]).abs() <= combined[axis]) {
-            return false;
+        // Fronteira com tolerância: a face gravada pela resolução
+        // discreta (`centro ± combined`) pode diferir de `combined`
+        // por arredondamento ao recomputar o delta.
+        let eps = |axis: usize| 1e-9 * combined[axis].max(1.0);
+        if (0..3).all(|axis| (start[axis] - center[axis]).abs() <= combined[axis] + eps(axis)) {
+            return self.clamp_boundary_contact(start, end, center, combined);
         }
         let mut t_enter = 0.0_f64;
         let mut t_exit = 1.0_f64;
@@ -286,6 +293,93 @@ impl Body {
             self.velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
         }
         true
+    }
+
+    /// Contato inicial na fronteira da caixa expandida. Só grampeia
+    /// se o segmento realmente entra no interior: eixo de contato com
+    /// movimento para dentro tem a coordenada grampeada na face e a
+    /// velocidade normal zerada, preservando o movimento tangencial.
+    /// Deslizar sobre a face, afastar-se ou sair pela quina (para
+    /// fora num eixo de contato e para dentro em outro) nunca entra
+    /// no interior e não é grampeado. Penetração inicial estrita
+    /// (nenhum eixo na fronteira) é da resolução discreta.
+    fn clamp_boundary_contact(
+        &mut self,
+        start: [f64; 3],
+        end: [f64; 3],
+        center: [f64; 3],
+        combined: [f64; 3],
+    ) -> bool {
+        let eps = |axis: usize| 1e-9 * combined[axis].max(1.0);
+        let contact = [0, 1, 2]
+            .map(|axis| ((start[axis] - center[axis]).abs() - combined[axis]).abs() <= eps(axis));
+        if !contact.iter().any(|c| *c) {
+            return false;
+        }
+        // Intervalo do segmento estritamente dentro da caixa (slab):
+        // vazio significa deslizar, afastar ou só tocar a quina.
+        let mut t_lo = 0.0_f64;
+        let mut t_hi = 1.0_f64;
+        for axis in 0..3 {
+            let direction = end[axis] - start[axis];
+            if direction == 0.0 {
+                // Sobre a face sem movimento no eixo, o segmento fica
+                // no plano da face e nunca entra no interior deste
+                // estático (cair ao longo da lateral/quina). Canto de
+                // dois estáticos é resolvido por estático: o chão
+                // grampeia y, a parede não interfere.
+                if contact[axis] {
+                    return false;
+                }
+                continue;
+            }
+            let low = center[axis] - combined[axis];
+            let high = center[axis] + combined[axis];
+            let mut t1 = (low - start[axis]) / direction;
+            let mut t2 = (high - start[axis]) / direction;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_lo = t_lo.max(t1);
+            t_hi = t_hi.min(t2);
+            if t_lo >= t_hi {
+                return false;
+            }
+        }
+        let mut position = end;
+        let mut velocity = self.velocity.to_array();
+        let mut clamped = false;
+        for axis in 0..3 {
+            if !contact[axis] {
+                continue;
+            }
+            let direction = end[axis] - start[axis];
+            // Lado da face; caixa degenerada (combined 0) não tem
+            // lado: qualquer travessia é para dentro do plano.
+            let sign = if combined[axis] == 0.0 {
+                if direction > 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else if start[axis] >= center[axis] {
+                1.0
+            } else {
+                -1.0
+            };
+            if direction * sign < 0.0 {
+                position[axis] = center[axis] + sign * combined[axis];
+                if velocity[axis] * sign < 0.0 {
+                    velocity[axis] = 0.0;
+                }
+                clamped = true;
+            }
+        }
+        if clamped {
+            self.position = Vec3::new(position[0], position[1], position[2]);
+            self.velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
+        }
+        clamped
     }
 
     /// Integra um substep usando Euler semi-implícito (simplético).

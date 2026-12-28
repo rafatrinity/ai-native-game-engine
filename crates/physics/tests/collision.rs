@@ -279,3 +279,165 @@ fn dynamic_dynamic_collision_is_ignored_as_declared() {
     assert_eq!(body(&world, "a_hero").position().y, 0.5);
     assert_eq!(body(&world, "b_hero").position().y, 0.5);
 }
+
+#[test]
+fn resting_body_strong_downward_impulse_does_not_tunnel() {
+    // Regressão: corpo em repouso sobre a face (contato na fronteira
+    // da caixa expandida) recebendo impulso descendente forte
+    // atravessava o chão inteiro num substep, porque o anti-tunneling
+    // tratava fronteira como "já dentro" e a resolução discreta não
+    // via sobreposição no fim do segmento.
+    let hero = spec(
+        "hero",
+        Vec3::new(0.0, 0.5, 0.0),
+        BodyKind::Dynamic,
+        Some(Vec3::new(0.5, 0.5, 0.5)),
+    );
+    let mut world = gravity_world(&[floor(), hero]);
+    assert!(world.step(30).is_ok());
+    assert_eq!(body(&world, "hero").position().y, 0.5);
+    let id = BodyId::new("hero").expect("id válido");
+    assert!(world
+        .apply_impulse(&id, Vec3::new(0.0, -1000.0, 0.0))
+        .is_ok());
+    assert!(world.step(1).is_ok());
+    assert_eq!(body(&world, "hero").position().y, 0.5, "não atravessa");
+    assert_eq!(body(&world, "hero").velocity().y, 0.0, "normal zerada");
+    assert!(world.step(30).is_ok());
+    assert_eq!(body(&world, "hero").position().y, 0.5);
+}
+
+#[test]
+fn lateral_contact_clamps_normal_and_preserves_tangential() {
+    // Contato lateral com parede (face x=0.5, centro do hero em x=0):
+    // impulso forte para dentro da parede grampeia x e zera vx, sem
+    // travar o movimento tangencial.
+    let wall = spec(
+        "wall",
+        Vec3::new(1.0, 0.0, 0.0),
+        BodyKind::Static,
+        Some(Vec3::new(0.5, 10.0, 10.0)),
+    );
+    let hero = spec(
+        "hero",
+        Vec3::new(0.0, 0.0, 0.0),
+        BodyKind::Dynamic,
+        Some(Vec3::new(0.5, 0.5, 0.5)),
+    );
+    let config = WorldConfig::new(1.0 / 60.0, 7).with_substeps(4);
+    let mut world = build_world(&config, &[wall, hero]).expect("mundo válido");
+    let id = BodyId::new("hero").expect("id válido");
+    assert!(world
+        .apply_impulse(&id, Vec3::new(1000.0, 10.0, 0.0))
+        .is_ok());
+    assert!(world.step(1).is_ok());
+    assert_eq!(body(&world, "hero").position().x, 0.0, "grampeado na face");
+    assert_eq!(body(&world, "hero").velocity().x, 0.0);
+    assert!(
+        body(&world, "hero").position().y > 0.1,
+        "tangencial preservado: y={}",
+        body(&world, "hero").position().y
+    );
+}
+
+#[test]
+fn contact_moving_away_does_not_stick() {
+    // Em repouso sobre o chão, impulso para cima/lateral afasta sem
+    // grudar na face nem teleportar de volta.
+    let hero = spec(
+        "hero",
+        Vec3::new(0.0, 0.5, 0.0),
+        BodyKind::Dynamic,
+        Some(Vec3::new(0.5, 0.5, 0.5)),
+    );
+    let mut world = gravity_world(&[floor(), hero]);
+    assert!(world.step(30).is_ok());
+    let id = BodyId::new("hero").expect("id válido");
+    assert!(world.apply_impulse(&id, Vec3::new(2.0, 5.0, 0.0)).is_ok());
+    assert!(world.step(1).is_ok());
+    assert!(body(&world, "hero").position().y > 0.5, "afastou do chão");
+    assert!(body(&world, "hero").position().x > 0.0, "deslizou lateral");
+    assert!(body(&world, "hero").velocity().y > 0.0);
+}
+
+#[test]
+fn corner_contact_diagonal_inward_clamps_both_faces() {
+    // Canto chão+parede: impulso diagonal forte para dentro do canto
+    // grampeia os dois eixos normais, sem atravessar nenhum.
+    let wall = spec(
+        "wall",
+        Vec3::new(1.0, 0.5, 0.0),
+        BodyKind::Static,
+        Some(Vec3::new(0.5, 1.0, 10.0)),
+    );
+    let hero = spec(
+        "hero",
+        Vec3::new(0.0, 0.5, 0.0),
+        BodyKind::Dynamic,
+        Some(Vec3::new(0.5, 0.5, 0.5)),
+    );
+    let mut world = gravity_world(&[floor(), wall, hero]);
+    assert!(world.step(30).is_ok());
+    let id = BodyId::new("hero").expect("id válido");
+    assert!(world
+        .apply_impulse(&id, Vec3::new(1000.0, -1000.0, 0.0))
+        .is_ok());
+    assert!(world.step(1).is_ok());
+    assert_eq!(body(&world, "hero").position().x, 0.0);
+    assert_eq!(body(&world, "hero").position().y, 0.5);
+    assert_eq!(body(&world, "hero").velocity().x, 0.0);
+    assert_eq!(body(&world, "hero").velocity().y, 0.0);
+}
+
+#[test]
+fn corner_contact_moving_outward_and_down_falls_past_edge() {
+    // Na quina do chão (contato em x e y), movimento para fora e para
+    // baixo não entra no interior: não pode grudar na face superior.
+    let hero = spec(
+        "hero",
+        Vec3::new(10.5, 0.5, 0.0),
+        BodyKind::Dynamic,
+        Some(Vec3::new(0.5, 0.5, 0.5)),
+    );
+    let mut world = gravity_world(&[floor(), hero]);
+    let id = BodyId::new("hero").expect("id válido");
+    assert!(world
+        .apply_impulse(&id, Vec3::new(10.0, -1000.0, 0.0))
+        .is_ok());
+    assert!(world.step(1).is_ok());
+    assert!(body(&world, "hero").position().x > 10.5, "saiu pela quina");
+    assert!(
+        body(&world, "hero").position().y < 0.5,
+        "caiu além da quina: y={}",
+        body(&world, "hero").position().y
+    );
+}
+
+#[test]
+fn corner_contact_straight_down_impulse_does_not_tunnel() {
+    // Canto chão+parede com impulso reto para baixo (sem movimento no
+    // eixo do contato lateral): o contato em x não pode impedir o
+    // grampo em y.
+    let wall = spec(
+        "wall",
+        Vec3::new(1.0, 0.5, 0.0),
+        BodyKind::Static,
+        Some(Vec3::new(0.5, 1.0, 10.0)),
+    );
+    let hero = spec(
+        "hero",
+        Vec3::new(0.0, 0.5, 0.0),
+        BodyKind::Dynamic,
+        Some(Vec3::new(0.5, 0.5, 0.5)),
+    );
+    let mut world = gravity_world(&[floor(), wall, hero]);
+    assert!(world.step(30).is_ok());
+    let id = BodyId::new("hero").expect("id válido");
+    assert!(world
+        .apply_impulse(&id, Vec3::new(0.0, -1000.0, 0.0))
+        .is_ok());
+    assert!(world.step(1).is_ok());
+    assert_eq!(body(&world, "hero").position().y, 0.5);
+    assert_eq!(body(&world, "hero").velocity().y, 0.0);
+    assert_eq!(body(&world, "hero").position().x, 0.0);
+}
