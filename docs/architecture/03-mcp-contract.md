@@ -16,7 +16,7 @@ versão maior + ADR, como no IR.
 | `project_validate` | `project-validate.request` | `project-validate.response` | Leitura: valida schemas + regras semânticas, devolve `revision`/`ir_hash` atuais. |
 | `scene_patch` | `scene-patch.request` | `scene-patch.response` | Escrita atômica com controle otimista e idempotência. |
 | `shader_check` | `shader-check.request` | `shader-check.response` | Leitura: compila Slang para os targets e devolve bindings/hashes. |
-| `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `state_hash`. |
+| `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `world_state_hash`/`simulation_result_hash` (e `state_hash` deprecated). |
 | `render_capture` | `render-capture.request` | `render-capture.response` | Render headless com passes de debug; detecta black-frame. |
 | `regression_diff` | `regression-diff.request` | `regression-diff.response` | Compara baseline (golden) × candidato: SSIM/LPIPS e state hash. |
 | `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
@@ -60,6 +60,28 @@ histórico é gravidade nula e um substep. Massa dinâmica default de
 estruturado e velocidade inicial zero valem nos dois caminhos, com
 paridade de posições e hash provada tick a tick em teste. O MCP não
 depende de `engine-runtime` em produção (só em teste de paridade).
+
+## Hashes do `physics_step` (ADR 0010, issue #68 fatia 3)
+
+- **`world_state_hash`**: hash interno do mundo físico, idêntico ao
+  `Runtime::state_hash`. É o hash de paridade pública MCP × runtime.
+- **`simulation_result_hash`**: composto versionado
+  (`simulation-result-v1`) da execução: mundo canônico + `ir_hash` +
+  cena + rotações canônicas + parâmetros (`seed`, `dt`, ticks
+  simulados, substeps, gravidade). Identifica a execução inteira.
+- **`state_hash`** (**deprecated**): composição histórica exata e valor
+  inalterado, mantido só para compatibilidade. Código novo usa os dois
+  campos acima; remoção só em versão maior futura, com ADR próprio.
+- **`ir_hash`**: hash de bytes/snapshot exato dos arquivos do projeto,
+  sem canonicalização — reformatação e `-0.0` textual mudam o valor.
+  Identidade de bytes, não identidade semântica.
+
+Canonicalização de `-0.0`/NaN e rotação em bits canônicos foram
+classificadas como correção de bug dentro da v1; os campos novos são
+adição compatível. Nenhuma quebra incompatível foi confirmada, então
+não há MCP v2 por causa da #68. Simulação com script roda pelo mesmo
+motor de passo do runtime (construtor único + hooks determinísticos);
+o MCP não tem caminho paralelo de script.
 
 ## Limites do servidor local (hardening, issue #67)
 

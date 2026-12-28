@@ -1040,17 +1040,30 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
             })
         })
         .collect();
-    // Composição histórica do `state_hash` preservada nesta fatia (#68):
-    // estado físico canônico + `ir_hash` (hash de bytes do projeto) + cena
-    // + rotações canônicas. Separar `world_state_hash` de
-    // `simulation_result_hash` é decisão do ADR da fatia 3; até lá, o
-    // `-0.0` textual ainda muda este hash pelo componente de bytes, mesmo
-    // com a contribuição da rotação já canonicalizada.
+    // Hashes do ADR 0010 (#68, fatia 3):
+    // - `world_state_hash`: hash interno do mundo físico, idêntico ao
+    //   `Runtime::state_hash` — é o hash de paridade pública.
+    // - `simulation_result_hash`: composto versionado (mundo canônico +
+    //   `ir_hash` + cena + rotações canônicas + parâmetros da simulação).
+    // - `state_hash` (deprecated): composição histórica exata — estado
+    //   físico canônico + `ir_hash` (hash de bytes do projeto) + cena +
+    //   rotações canônicas. Valor inalterado; não usar em código novo.
+    let ir_hash = hash_project(&loaded.raw);
     let mut hash_input = world.canonical_bytes();
-    hash_input.extend_from_slice(hash_project(&loaded.raw).as_bytes());
+    hash_input.extend_from_slice(ir_hash.as_bytes());
     hash_input.extend_from_slice(scene_id.as_bytes());
     append_canonical_rotations(&mut hash_input, &rotations)?;
     let state_hash = sha256_prefixed(&hash_input);
+    let world_state_hash = world.state_hash();
+    let simulation_result_hash = simulation_result_hash(
+        &world,
+        &ir_hash,
+        scene_id,
+        &rotations,
+        seed,
+        dt,
+        ticks_simulated,
+    )?;
     let mut diagnostics: Vec<Value> = step_diagnostics
         .iter()
         .map(|d| {
@@ -1061,7 +1074,7 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
         })
         .collect();
     diagnostics.extend(warnings);
-    let mut response = json!({"state_hash":state_hash,"ticks_simulated":ticks_simulated,"nan_detected":nan_detected,"diagnostics":diagnostics});
+    let mut response = json!({"state_hash":state_hash,"world_state_hash":world_state_hash,"simulation_result_hash":simulation_result_hash,"ticks_simulated":ticks_simulated,"nan_detected":nan_detected,"diagnostics":diagnostics});
     if !nan_detected {
         response["entities"] = json!(entities);
     }
@@ -1069,6 +1082,43 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
     // consome o orçamento da chamada.
     deadline.check()?;
     Ok(response)
+}
+
+/// Versão do formato do `simulation_result_hash` (ADR 0010).
+const SIMULATION_RESULT_HASH_VERSION: &str = "simulation-result-v1";
+
+/// Hash composto do resultado de uma simulação (ADR 0010): identifica a
+/// execução inteira, não só o mundo final. Composição, nesta ordem:
+/// cabeçalho de versão, bytes canônicos do mundo, `ir_hash` (hash de
+/// bytes do projeto), `scene_id`, rotações canônicas e parâmetros
+/// (`seed` u64 BE, `dt` bits canônicos BE, ticks simulados u64 BE,
+/// substeps u32 BE, gravidade em bits canônicos BE por componente).
+fn simulation_result_hash(
+    world: &World,
+    ir_hash: &str,
+    scene_id: &str,
+    rotations: &BTreeMap<String, Value>,
+    seed: u64,
+    dt: f64,
+    ticks_simulated: u64,
+) -> Result<String, ToolError> {
+    let mut input = Vec::new();
+    input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&world.canonical_bytes());
+    input.extend_from_slice(ir_hash.as_bytes());
+    input.push(0);
+    input.extend_from_slice(scene_id.as_bytes());
+    input.push(0);
+    append_canonical_rotations(&mut input, rotations)?;
+    input.extend_from_slice(&seed.to_be_bytes());
+    engine_core::write_canonical_f64_be(&mut input, dt);
+    input.extend_from_slice(&ticks_simulated.to_be_bytes());
+    input.extend_from_slice(&world.substeps().to_be_bytes());
+    for component in world.gravity().to_array() {
+        engine_core::write_canonical_f64_be(&mut input, component);
+    }
+    Ok(sha256_prefixed(&input))
 }
 
 enum LineRead {
@@ -1502,6 +1552,100 @@ mod tests {
         }
         let hero = mcp_world.bodies().values().next();
         assert!(hero.is_some_and(|body| body.position().y < 2.0));
+    }
+
+    #[test]
+    fn physics_step_hashes_follow_adr_0010() {
+        // ADR 0010: world_state_hash é o hash interno do mundo (paridade
+        // pública com o runtime), simulation_result_hash identifica a
+        // execução e state_hash mantém a composição histórica exata.
+        use engine_runtime::Runtime;
+
+        let (dir, _root, _cleanup, raw) = write_parity_project();
+        let dt = 1.0 / 60.0;
+        let run = |seed: u64, ticks: u64| {
+            dispatch_tool(
+                "physics_step",
+                json!({
+                    "contract_version": 1,
+                    "project_path": dir,
+                    "scene_id": "main_hall",
+                    "seed": seed,
+                    "dt": dt,
+                    "ticks": ticks
+                }),
+            )
+        };
+        let base = run(99, 12);
+        assert!(base.is_ok(), "{base:?}");
+        let Ok(base) = base else { return };
+
+        // Paridade pública: runtime com a mesma configuração chega ao
+        // mesmo world_state_hash após os mesmos ticks.
+        let runtime_config = WorldConfig::new(dt, 99)
+            .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+            .with_substeps(4);
+        let runtime = Runtime::new_with_config(parity_runtime_scene(), runtime_config);
+        assert!(runtime.is_ok());
+        let Ok(mut runtime) = runtime else { return };
+        for _ in 0..12 {
+            assert!(runtime.step().is_ok());
+        }
+        assert_eq!(base["world_state_hash"], runtime.state_hash());
+
+        // simulation_result_hash: estável entre repetições idênticas e
+        // sensível a seed e a ticks.
+        let repeat = run(99, 12);
+        let other_seed = run(100, 12);
+        let other_ticks = run(99, 13);
+        assert!(repeat.is_ok() && other_seed.is_ok() && other_ticks.is_ok());
+        if let (Ok(repeat), Ok(other_seed), Ok(other_ticks)) = (repeat, other_seed, other_ticks) {
+            assert_eq!(
+                base["simulation_result_hash"],
+                repeat["simulation_result_hash"]
+            );
+            assert_ne!(
+                base["simulation_result_hash"],
+                other_seed["simulation_result_hash"]
+            );
+            assert_ne!(
+                base["simulation_result_hash"],
+                other_ticks["simulation_result_hash"]
+            );
+            assert_ne!(base["simulation_result_hash"], base["world_state_hash"]);
+            assert_ne!(base["simulation_result_hash"], base["state_hash"]);
+        }
+
+        // state_hash inalterado: valor calculado pela fórmula histórica
+        // (mundo canônico + ir_hash + cena + rotações canônicas).
+        let scene_document: Value = serde_json::from_str(PARITY_SCENE).unwrap_or(Value::Null);
+        let physics_document: Value = serde_json::from_str(PARITY_PHYSICS).unwrap_or(Value::Null);
+        let config = world_config_from_physics_documents(
+            dt,
+            99,
+            &[("world.physics.json", &physics_document)],
+        );
+        assert!(config.is_ok());
+        let Ok(config) = config else { return };
+        let built = build_mcp_world(
+            &scene_document,
+            "scenes/main.scene.json",
+            "main_hall",
+            &config,
+        );
+        assert!(built.is_ok());
+        let Ok((mut world, rotations, _warnings)) = built else {
+            return;
+        };
+        for _ in 0..12 {
+            assert!(world.step(1).is_ok());
+        }
+        let mut historical = world.canonical_bytes();
+        historical.extend_from_slice(hash_project(&raw).as_bytes());
+        historical.extend_from_slice(b"main_hall");
+        assert!(append_canonical_rotations(&mut historical, &rotations).is_ok());
+        assert_eq!(base["state_hash"], sha256_prefixed(&historical));
+        assert_eq!(base["world_state_hash"], world.state_hash());
     }
 
     #[test]
