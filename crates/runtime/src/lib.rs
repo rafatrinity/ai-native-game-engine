@@ -1,17 +1,26 @@
 //! Runtime headless de passo fixo sobre cenas e física determinísticas.
 //!
-//! A fatia 1 integra somente engine-scene e engine-physics. Cada chamada
-//! a Runtime::step avança exatamente um tick de duração dt; não há
-//! relógio de parede, acumulador de frame ou estado global.
+//! Integra engine-scene, engine-physics e, opcionalmente, um script WASM
+//! de engine-script (ADR 0009) cujos impulsos são aplicados ao mundo
+//! candidato antes da integração. Cada chamada a Runtime::step avança
+//! exatamente um tick de duração dt; não há relógio de parede,
+//! acumulador de frame ou estado global.
 
 use engine_physics::{
-    build_world, sha256_prefixed, BodyKind, BodySpec, BuildWorldError, PhysicsError, Vec3, World,
-    WorldConfig,
+    build_world, sha256_prefixed, BodyId, BodyKind, BodySpec, BuildWorldError, PhysicsError, Vec3,
+    World, WorldConfig,
 };
 use engine_scene::{BodyType, Component, Scene};
+use engine_script::{ScriptHost, ScriptInstance, TickContext as ScriptTickContext};
 
 /// Configuração de mundo aceita pelo runtime (gravidade/substeps/dt/seed).
 pub use engine_physics::WorldConfig as RuntimeWorldConfig;
+/// Limites de sandbox do runtime de scripts (ADR 0009).
+pub use engine_script::Limits as ScriptLimits;
+/// Erro estruturado retornado pelo runtime de scripts WASM.
+pub use engine_script::ScriptError;
+/// Versão da ABI de scripts aceita pelo runtime.
+pub use engine_script::ABI_VERSION as SCRIPT_ABI_VERSION;
 
 /// Falhas estruturadas ao construir ou avançar um runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +53,11 @@ pub enum RuntimeError {
         /// Falha estruturada produzida pelo hook.
         error: HookError,
     },
+    /// Falha ao carregar, trocar ou executar o script WASM; o estado anterior é mantido.
+    ScriptFailed {
+        /// Falha estruturada retornada pelo runtime de scripts.
+        error: ScriptError,
+    },
 }
 
 impl RuntimeError {
@@ -56,6 +70,7 @@ impl RuntimeError {
             Self::Physics { .. } => "RUNTIME_PHYSICS_ERROR",
             Self::NonFiniteState => "RUNTIME_NON_FINITE_STATE",
             Self::HookFailed { .. } => "RUNTIME_HOOK_FAILED",
+            Self::ScriptFailed { .. } => "RUNTIME_SCRIPT_FAILED",
         }
     }
 
@@ -79,6 +94,7 @@ impl RuntimeError {
                 "Hook {phase:?} #{hook_index} falhou ({}): {}",
                 error.code, error.message
             ),
+            Self::ScriptFailed { error } => format!("Falha no script: {error}"),
         }
     }
 }
@@ -88,6 +104,12 @@ impl From<PhysicsError> for RuntimeError {
         Self::Physics {
             message: error.to_string(),
         }
+    }
+}
+
+impl From<ScriptError> for RuntimeError {
+    fn from(error: ScriptError) -> Self {
+        Self::ScriptFailed { error }
     }
 }
 
@@ -243,6 +265,37 @@ pub trait PostTickHook {
     fn after_tick(&self, snapshot: &RenderSnapshot) -> Result<(), HookError>;
 }
 
+struct AttachedScript {
+    host: ScriptHost,
+    instance: ScriptInstance,
+    /// Bytes do módulo ativo, retidos para reinstanciar a instância e
+    /// desfazer escritas do guest (memória/globais) num tick que falhar.
+    wasm: Vec<u8>,
+}
+
+impl AttachedScript {
+    /// Restaura a instância ao estado de antes do tick que falhou: nova
+    /// instância do mesmo módulo (memória/globais/tabelas do zero) com a
+    /// região de estado declarada restaurada do snapshot pré-tick. Se a
+    /// reinstanciação falhar, ao menos a região declarada é restaurada na
+    /// instância atual.
+    fn rollback(&mut self, snapshot: Option<&[u8]>) {
+        if let Ok(mut fresh) = self.host.load_tick(&self.wasm) {
+            let restored = match snapshot {
+                Some(state) => fresh.restore(state).is_ok(),
+                None => true,
+            };
+            if restored {
+                self.instance = fresh;
+                return;
+            }
+        }
+        if let Some(state) = snapshot {
+            let _ = self.instance.restore(state);
+        }
+    }
+}
+
 /// Runtime headless determinístico com passo de simulação fixo.
 pub struct Runtime {
     world: World,
@@ -250,6 +303,7 @@ pub struct Runtime {
     warnings: Vec<String>,
     pre_tick_hooks: Vec<Box<dyn PreTickHook>>,
     post_tick_hooks: Vec<Box<dyn PostTickHook>>,
+    script: Option<AttachedScript>,
 }
 
 impl Runtime {
@@ -341,6 +395,7 @@ impl Runtime {
             warnings,
             pre_tick_hooks: Vec::new(),
             post_tick_hooks: Vec::new(),
+            script: None,
         })
     }
 
@@ -369,6 +424,67 @@ impl Runtime {
         self.post_tick_hooks.push(Box::new(hook));
     }
 
+    /// Carrega e anexa um script WASM usando os limites padrão do ADR 0009
+    /// (64 MiB, 10_000_000 fuel por chamada, 4 ms de epoch).
+    ///
+    /// Se já houver script anexado, realiza troca transacional preservando o
+    /// anterior caso validação, ABI ou restauração de estado falhem.
+    pub fn attach_script(&mut self, wasm: &[u8]) -> Result<(), RuntimeError> {
+        self.attach_script_with_limits(wasm, ScriptLimits::default())
+    }
+
+    /// Carrega e anexa um script WASM com limites explícitos validados pelo
+    /// contrato de `engine-script` (ADR 0009).
+    ///
+    /// Se já houver script anexado, realiza troca transacional preservando o
+    /// anterior caso validação, ABI ou restauração de estado falhem.
+    pub fn attach_script_with_limits(
+        &mut self,
+        wasm: &[u8],
+        limits: ScriptLimits,
+    ) -> Result<(), RuntimeError> {
+        let host = ScriptHost::new(limits)?;
+        let mut candidate = host.load_tick(wasm)?;
+        if let Some(current) = &self.script {
+            if let Some(state) = current.instance.snapshot() {
+                candidate.restore(&state)?;
+            }
+        }
+        self.script = Some(AttachedScript {
+            host,
+            instance: candidate,
+            wasm: wasm.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// Troca o módulo do script anexado validando imports, ABI, export
+    /// `on_tick: (i32) -> i32` e estado antes da substituição.
+    ///
+    /// Em qualquer falha, o módulo anterior permanece ativo e intacto.
+    pub fn reload_script(&mut self, wasm: &[u8]) -> Result<(), RuntimeError> {
+        let Some(attached) = self.script.as_mut() else {
+            return Err(RuntimeError::ScriptFailed {
+                error: ScriptError::InvalidState {
+                    reason: "nenhum script anexado para recarregar".to_owned(),
+                },
+            });
+        };
+        attached.host.reload_tick(&mut attached.instance, wasm)?;
+        attached.wasm = wasm.to_vec();
+        Ok(())
+    }
+
+    /// Remove o script anexado, se houver.
+    pub fn detach_script(&mut self) {
+        self.script = None;
+    }
+
+    /// Indica se há um script WASM anexado ao runtime.
+    pub fn has_script(&self) -> bool {
+        self.script.is_some()
+    }
+
     /// Cria uma visão imutável do último estado confirmado.
     pub fn render_snapshot(&self) -> RenderSnapshot {
         RenderSnapshot::from_world(&self.world)
@@ -376,19 +492,25 @@ impl Runtime {
 
     /// Avança um tick transacionalmente e devolve o hash SHA-256 pós-tick.
     ///
-    /// Ordem determinística: hooks pré-tick por ordem de registro; uma
-    /// integração física; hooks pós-tick por ordem de registro; commit.
-    /// A física opera numa cópia candidata. Qualquer erro (hook ou física)
-    /// descarta essa cópia, sem avançar tick, hash ou histórico do runtime.
+    /// Ordem determinística: hooks pré-tick por ordem de registro; script
+    /// WASM (se anexado) lendo as posições confirmadas pré-tick e devolvendo
+    /// impulsos; impulsos aplicados ao mundo candidato na ordem emitida;
+    /// uma integração física; hooks pós-tick por ordem de registro; commit.
+    /// A física opera numa cópia candidata. Qualquer erro (hook, script ou
+    /// física) descarta essa cópia, sem avançar tick, hash ou histórico do
+    /// runtime, e restaura a instância do script ao estado pré-tick
+    /// (reinstanciação + região de estado declarada), de modo que repetir o
+    /// tick é determinístico e nenhum efeito parcial fica silencioso.
     pub fn step(&mut self) -> Result<String, RuntimeError> {
+        let next_tick = self
+            .world
+            .tick()
+            .checked_add(1)
+            .ok_or_else(|| RuntimeError::Physics {
+                message: "contador de ticks excedido".to_owned(),
+            })?;
         let context = TickContext {
-            tick: self
-                .world
-                .tick()
-                .checked_add(1)
-                .ok_or_else(|| RuntimeError::Physics {
-                    message: "contador de ticks excedido".to_owned(),
-                })?,
+            tick: next_tick,
             dt: self.world.dt(),
             seed: self.world.seed(),
             previous_state_hash: self.world.state_hash(),
@@ -402,7 +524,49 @@ impl Runtime {
                 })?;
         }
 
+        let script_snapshot = self
+            .script
+            .as_ref()
+            .and_then(|script| script.instance.snapshot());
+        match self.step_candidate(next_tick) {
+            Ok(hash) => Ok(hash),
+            Err(error) => {
+                if let Some(script) = self.script.as_mut() {
+                    script.rollback(script_snapshot.as_deref());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn step_candidate(&mut self, next_tick: u64) -> Result<String, RuntimeError> {
         let mut candidate = self.world.clone();
+        if let Some(script) = self.script.as_mut() {
+            let body_ids: Vec<BodyId> = candidate.bodies().keys().cloned().collect();
+            let positions: Vec<[f64; 3]> = candidate
+                .bodies()
+                .values()
+                .map(|body| body.position().to_array())
+                .collect();
+            let script_context = ScriptTickContext {
+                tick: next_tick,
+                positions,
+            };
+            let impulses = script.instance.run_tick(script_context)?;
+            for impulse in impulses {
+                let body_id =
+                    body_ids
+                        .get(impulse.entity)
+                        .ok_or_else(|| RuntimeError::Physics {
+                            message: format!(
+                                "índice de entidade de script fora do intervalo: {}",
+                                impulse.entity
+                            ),
+                        })?;
+                let vector = Vec3::new(impulse.vector[0], impulse.vector[1], impulse.vector[2]);
+                candidate.apply_impulse(body_id, vector)?;
+            }
+        }
         let report = candidate.step(1)?;
         if report.nan_detected {
             return Err(RuntimeError::NonFiniteState);

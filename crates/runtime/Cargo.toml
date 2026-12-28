@@ -10,6 +10,7 @@ description = "Runtime nativo standalone sem dependência de nuvem/MCP."
 engine-core = { path = "../core" }
 engine-physics = { path = "../physics" }
 engine-scene = { path = "../scene" }
+engine-script = { path = "../script" }
 
 [lints]
 workspace = true

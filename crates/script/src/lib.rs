@@ -232,6 +232,40 @@ impl ScriptHost {
         *current = candidate;
         Ok(())
     }
+
+    /// Compila, valida os imports/ABI e instancia um módulo exigindo o export
+    /// `on_tick: (i32) -> i32`.
+    ///
+    /// # Errors
+    ///
+    /// Os de [`ScriptHost::load`] e [`ScriptError::MissingExport`] se `on_tick`
+    /// estiver ausente ou tiver assinatura divergente.
+    pub fn load_tick(&self, wasm: &[u8]) -> Result<ScriptInstance, ScriptError> {
+        let mut instance = self.load(wasm)?;
+        instance.check_tick_export()?;
+        Ok(instance)
+    }
+
+    /// Substitui `current` por um módulo de tick validando imports/ABI, export
+    /// `on_tick: (i32) -> i32` e compatibilidade de estado antes da troca.
+    ///
+    /// Em qualquer falha, `current` permanece intacto.
+    ///
+    /// # Errors
+    ///
+    /// Os de [`ScriptHost::load_tick`] e [`ScriptError::StateMismatch`].
+    pub fn reload_tick(
+        &self,
+        current: &mut ScriptInstance,
+        wasm: &[u8],
+    ) -> Result<(), ScriptError> {
+        let mut candidate = self.load_tick(wasm)?;
+        if let Some(state) = current.snapshot() {
+            candidate.restore(&state)?;
+        }
+        *current = candidate;
+        Ok(())
+    }
 }
 
 /// Módulo instanciado, com seu próprio estado e limites.
@@ -292,6 +326,21 @@ impl ScriptInstance {
                 ScriptError::Trap { reason }
             })
         })
+    }
+
+    /// Valida se o módulo exporta `on_tick: (i32) -> i32`.
+    ///
+    /// # Errors
+    ///
+    /// [`ScriptError::MissingExport`] se `on_tick` estiver ausente ou tiver
+    /// assinatura diferente de `(i32) -> i32`.
+    pub fn check_tick_export(&mut self) -> Result<(), ScriptError> {
+        self.instance
+            .get_typed_func::<i32, i32>(&mut self.store, "on_tick")
+            .map(|_| ())
+            .map_err(|_| ScriptError::MissingExport {
+                name: "on_tick".to_owned(),
+            })
     }
 
     /// Executa o export `on_tick: (i32) -> i32` com o binding ativo.
