@@ -124,8 +124,8 @@ flowchart LR
 - `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização.
 - `crates/scene` (`engine-scene`): scene graph e componentes declarativos.
 - `crates/render` (`engine-render`): shaders/Slang, PBR, Vulkan RT (`VK_KHR_ray_tracing_pipeline`), passes de debug e denoiser.
-- `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP.
+- `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP; script WASM opcional via `engine-script`, impulsos aplicados ao mundo candidato antes da integração, tick transacional (falha de hook/script/física descarta o candidato e restaura a instância do script por reinstanciação + replay dos ticks confirmados, com histórico limitado por teto de contextos/posições; rollback sem restauração integral garantida — falha de replay ou histórico truncado — marca o script inválido com erro explícito até attach/reload válido, nunca continuação silenciosa).
 - `crates/mcp` (`engine-mcp`): servidor MCP/gRPC para autoria por agentes na nuvem.
 - `crates/export` (`engine-export`): pipeline IR → binário nativo standalone.
-- `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009); fatia 1 isolada, sem ABI de cena nem integração com o runtime. Ver [README](../../crates/script/README.md).
+- `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009) com binding `engine_v1` (tick/posições/impulsos) integrado ao `engine-runtime` (fatia 2 da #69). Ver [README](../../crates/script/README.md).
 - Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-shaders` (Slang → SPIR-V/DXIL/MSL), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).

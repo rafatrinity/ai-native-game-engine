@@ -154,6 +154,22 @@ impl World {
         self.halted
     }
 
+    /// Aplica um impulso linear instantâneo a um corpo existente.
+    ///
+    /// A operação é transacional: valores não-finitos ou overflow de
+    /// velocidade retornam erro sem alterar o corpo.
+    pub fn apply_impulse(&mut self, body_id: &BodyId, impulse: Vec3) -> Result<(), PhysicsError> {
+        if self.halted {
+            return Err(PhysicsError::SimulationHalted { tick: self.tick });
+        }
+        match self.bodies.get_mut(body_id) {
+            Some(body) => body.apply_impulse(impulse),
+            None => Err(PhysicsError::BodyNotFound {
+                id: body_id.as_str().to_string(),
+            }),
+        }
+    }
+
     /// Aplica um impulso pseudoaleatório derivado da seed a um corpo existente.
     ///
     /// Cada componente do impulso é sorteada em `[-max_magnitude, max_magnitude)`.

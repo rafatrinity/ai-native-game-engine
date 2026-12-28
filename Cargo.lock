@@ -435,6 +435,7 @@ dependencies = [
  "engine-core",
  "engine-physics",
  "engine-scene",
+ "engine-script",
 ]
 
 [[package]]
