@@ -42,7 +42,7 @@ impl Fixture {
 }
 
 #[test]
-fn mcp_and_runtime_rest_on_floor_with_same_hash() {
+fn mcp_and_runtime_rest_on_floor_with_same_hash() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new();
     let response = dispatch_tool(
         "physics_step",
@@ -94,22 +94,19 @@ fn mcp_and_runtime_rest_on_floor_with_same_hash() {
 
     // Runtime a partir dos mesmos arquivos do fixture.
     let root = PathBuf::from(&fixture.dir);
-    let scene_document: Value = serde_json::from_str(
-        &fs::read_to_string(root.join("scenes/main.scene.json")).expect("cena do fixture"),
-    )
-    .expect("JSON da cena");
+    let scene_document: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("scenes/main.scene.json"))?)?;
     let scene_entities = scene_document["entities"]
         .as_array()
-        .expect("entities")
+        .ok_or("entities ausente na cena do fixture")?
         .iter()
         .map(|entity| serde_json::from_value::<Entity>(entity.clone()))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("entidades tipadas");
+        .collect::<Result<Vec<_>, _>>()?;
     let config = RuntimeWorldConfig::new(1.0 / 60.0, 99)
         .with_gravity(Vec3::new(0.0, -9.81, 0.0))
         .with_substeps(4);
-    let mut runtime =
-        Runtime::new_with_config(Scene::from_entities(scene_entities), config).expect("runtime");
+    let mut runtime = Runtime::new_with_config(Scene::from_entities(scene_entities), config)
+        .map_err(|error| format!("runtime do fixture: {error:?}"))?;
     assert!(
         runtime
             .warnings()
@@ -120,4 +117,5 @@ fn mcp_and_runtime_rest_on_floor_with_same_hash() {
     );
     assert!(runtime.run(180).is_ok());
     assert_eq!(response["world_state_hash"], runtime.state_hash());
+    Ok(())
 }

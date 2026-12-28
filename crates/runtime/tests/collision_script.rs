@@ -95,7 +95,7 @@ fn guest_impulse_down() -> Vec<u8> {
 }
 
 #[test]
-fn script_impulse_down_is_absorbed_by_floor() {
+fn script_impulse_down_is_absorbed_by_floor() -> Result<(), Box<dyn std::error::Error>> {
     let scene = Scene::from_entities(vec![
         entity("a_hero", 2.0, BodyType::Dynamic, [1.0, 1.0, 1.0]),
         entity("z_floor", -0.5, BodyType::Static, [20.0, 1.0, 20.0]),
@@ -103,7 +103,8 @@ fn script_impulse_down_is_absorbed_by_floor() {
     let config = RuntimeWorldConfig::new(1.0 / 60.0, 7)
         .with_gravity(Vec3::new(0.0, -9.81, 0.0))
         .with_substeps(4);
-    let mut runtime = Runtime::new_with_config(scene, config).expect("runtime válido");
+    let mut runtime = Runtime::new_with_config(scene, config)
+        .map_err(|error| format!("runtime válido: {error:?}"))?;
     let heights = Rc::new(RefCell::new(Vec::new()));
     runtime.add_post_tick_hook(Capture(Rc::clone(&heights)));
     assert!(runtime.attach_script(&guest_impulse_down()).is_ok());
@@ -115,4 +116,5 @@ fn script_impulse_down_is_absorbed_by_floor() {
         "nunca atravessa o chão: {heights:?}"
     );
     assert_eq!(heights.last(), Some(&0.5));
+    Ok(())
 }
