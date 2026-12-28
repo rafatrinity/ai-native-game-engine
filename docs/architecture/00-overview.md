@@ -121,7 +121,7 @@ flowchart LR
 
 - `crates/ir` (`engine-ir`): parser, validador e migrações do IR (sem GPU, zero I/O). ✓ implementado
 - `crates/core` (`engine-core`): tipos base, matemática determinística e RNG com seed explícita.
-- `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização.
+- `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização; colisão mínima dinâmico×estático AABB (#70), forma fora do hash canônico.
 - `crates/scene` (`engine-scene`): scene graph e componentes declarativos.
 - `crates/render` (`engine-render`): shaders/Slang, PBR, Vulkan RT (`VK_KHR_ray_tracing_pipeline`), passes de debug e denoiser.
 - `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP; script WASM opcional via `engine-script`, impulsos aplicados ao mundo candidato antes da integração, tick transacional (falha de hook/script/física descarta o candidato e restaura a instância do script por reinstanciação + replay dos ticks confirmados, com histórico limitado por teto de contextos/posições; rollback sem restauração integral garantida — falha de replay ou histórico truncado — marca o script inválido com erro explícito até attach/reload válido, nunca continuação silenciosa).

@@ -1061,6 +1061,68 @@ fn map_build_world_error(error: BuildWorldError, scene_id: &str) -> ToolError {
     }
 }
 
+/// Converte o `shape` JSON em half-extents AABB (#70), espelhando o
+/// runtime: box `size*0.5`, esfera `radius`, cápsula
+/// `[r, height*0.5 + r, r]`, mesh sem colisor. Devolve também o código
+/// de warning das aproximações restantes. Valores inválidos são erro
+/// estruturado, nunca colisor silenciosamente errado.
+fn shape_half_extents(
+    shape: &Value,
+    entity_id: &str,
+) -> Result<(Option<Vec3>, &'static str, &'static str), ToolError> {
+    const AABB: (&str, &str) = (
+        "PHYSICS_SHAPE_AABB_APPROXIMATION",
+        "shape declarado vira colisor AABB dinâmico-estático; dinâmico-dinâmico, rotação e atrito são ignorados",
+    );
+    let invalid = || {
+        ToolError::new(
+            "PHYSICS_INVALID_BODY",
+            format!("Shape inválido na entidade '{entity_id}'."),
+            Some("Informe dimensões positivas e finitas para o shape."),
+        )
+    };
+    let positive = |value: Option<&Value>| -> Result<f64, ToolError> {
+        value
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(invalid)
+    };
+    match shape.get("kind").and_then(Value::as_str) {
+        Some("box") => {
+            let size = shape
+                .get("size")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .ok_or_else(invalid)?;
+            let half = Vec3::new(
+                positive(size.first())? * 0.5,
+                positive(size.get(1))? * 0.5,
+                positive(size.get(2))? * 0.5,
+            );
+            Ok((Some(half), AABB.0, AABB.1))
+        }
+        Some("sphere") => {
+            let radius = positive(shape.get("radius"))?;
+            Ok((Some(Vec3::new(radius, radius, radius)), AABB.0, AABB.1))
+        }
+        Some("capsule") => {
+            let radius = positive(shape.get("radius"))?;
+            let height = positive(shape.get("height"))?;
+            Ok((
+                Some(Vec3::new(radius, height * 0.5 + radius, radius)),
+                AABB.0,
+                AABB.1,
+            ))
+        }
+        Some("mesh") => Ok((
+            None,
+            "PHYSICS_SHAPE_MESH_UNSUPPORTED",
+            "shape mesh ainda não tem colisor; o corpo é simulado como ponto",
+        )),
+        _ => Err(invalid()),
+    }
+}
+
 /// Mundo montado para o `physics_step`, rotações declaradas e warnings.
 type McpWorldBuild = (World, BTreeMap<String, Value>, Vec<Value>);
 
@@ -1103,12 +1165,23 @@ fn build_mcp_world(
             }
             let component_pointer =
                 format!("/entities/{entity_index}/components/{component_index}");
+            let mut half_extents = None;
+            if let Some(shape) = component.get("shape").filter(|v| !v.is_null()) {
+                let (half, code, message) = shape_half_extents(shape, id).map_err(|error| {
+                    error
+                        .file(scene_path)
+                        .pointer(format!("{component_pointer}/shape"))
+                })?;
+                half_extents = half;
+                warnings.push(json!({
+                    "code": code, "severity": "warning", "file": scene_path,
+                    "line": null, "json_pointer": format!("{component_pointer}/shape"),
+                    "message": format!("Entidade '{id}': {message}."),
+                    "suggestion": "Colisão mínima do C1: apenas dinâmico contra estático, sem atrito nem restituição.",
+                    "retryable": false
+                }));
+            }
             for (field, code, message) in [
-                (
-                    "shape",
-                    "PHYSICS_SHAPE_POINT_APPROXIMATION",
-                    "shape declarado é simulado como ponto; colisão ainda não tem efeito",
-                ),
                 (
                     "physics_material",
                     "PHYSICS_MATERIAL_IGNORED",
@@ -1170,6 +1243,7 @@ fn build_mcp_world(
                 position,
                 kind,
                 mass_kg,
+                half_extents,
             });
             rotations.insert(id.to_owned(), rotation);
         }
@@ -3084,7 +3158,7 @@ mod tests {
         assert_eq!(
             codes,
             [
-                "PHYSICS_SHAPE_POINT_APPROXIMATION",
+                "PHYSICS_SHAPE_AABB_APPROXIMATION",
                 "PHYSICS_MATERIAL_IGNORED",
                 "PHYSICS_COLLISION_LAYER_IGNORED"
             ],

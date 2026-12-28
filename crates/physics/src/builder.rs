@@ -86,6 +86,9 @@ pub struct BodySpec {
     pub kind: BodyKind,
     /// Massa declarada em kg, quando presente.
     pub mass_kg: Option<f64>,
+    /// Half-extents do colisor AABB convertido da forma declarada
+    /// (#70); `None` é ponto/mesh sem colisor.
+    pub half_extents: Option<Vec3>,
 }
 
 /// Falhas estruturadas da montagem única. Cada consumidor mapeia para
@@ -178,6 +181,7 @@ pub fn build_world(config: &WorldConfig, bodies: &[BodySpec]) -> Result<World, B
         let inverse_mass = validate_body_metadata(&spec.id, spec.kind, spec.mass_kg)?;
         let body = BodyId::new(&spec.id)
             .and_then(|id| Body::from_inv_mass(id, spec.position, Vec3::ZERO, inverse_mass))
+            .and_then(|body| body.with_half_extents(spec.half_extents))
             .map_err(|source| BuildWorldError::Body {
                 entity_id: spec.id.clone(),
                 source,
@@ -203,6 +207,7 @@ mod tests {
             position: Vec3::new(0.0, 1.0, 0.0),
             kind,
             mass_kg,
+            half_extents: None,
         }
     }
 

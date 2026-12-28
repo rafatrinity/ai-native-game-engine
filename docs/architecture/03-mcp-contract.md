@@ -148,9 +148,14 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
 - Leituras de cena: `scene_get` até 1.000 entidades, `entity_list`
   até 10.000 e resposta serializada até 1 MiB nas duas
   (`SCENE_RESPONSE_TOO_LARGE` acima disso, sem truncar).
-- Campos declarados do IR sem efeito na simulação (shape, material
-  físico, camada de colisão) geram warnings estruturados no
-  `physics_step`, nunca descarte silencioso.
+- Shape declarado vira colisor AABB (box/esfera/cápsula) com colisão
+  mínima dinâmico×estático (#70): menor penetração, restituição 0,
+  anti-tunneling por segmento; dinâmico×dinâmico, rotação e atrito
+  ignorados, e shape mesh sem colisor — tudo declarado em warnings
+  estruturados (`PHYSICS_SHAPE_AABB_APPROXIMATION`,
+  `PHYSICS_SHAPE_MESH_UNSUPPORTED`), nunca descarte silencioso.
+  Material físico e camada de colisão seguem sem efeito, também com
+  warning.
 - Log JSON por chamada de ferramenta em `stderr` (ferramenta, duração,
   ok/erro, id de correlação, sem payload); `stdout` carrega só JSON-RPC.
 
