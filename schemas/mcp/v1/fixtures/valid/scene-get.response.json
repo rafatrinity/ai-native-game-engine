@@ -1,0 +1,56 @@
+{
+  "scene_id": "main_hall",
+  "scene_name": "Main Hall",
+  "scene_path": "scenes/main_hall.scene.json",
+  "revision": 7,
+  "ir_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "scene_revision_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "entity_count": 1,
+  "environment": {
+    "ambient_color": [
+      0.2,
+      0.2,
+      0.25,
+      1.0
+    ]
+  },
+  "entities": [
+    {
+      "id": "hero",
+      "name": "Hero",
+      "parent": null,
+      "transform": {
+        "position": [
+          0,
+          1,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "type": "rigid_body",
+          "body_type": "dynamic",
+          "mass_kg": 80,
+          "shape": {
+            "kind": "capsule",
+            "radius": 0.35,
+            "height": 1.8
+          }
+        }
+      ]
+    }
+  ],
+  "extensions": null,
+  "diagnostics": []
+}

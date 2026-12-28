@@ -14,6 +14,8 @@ versão maior + ADR, como no IR.
 | Ferramenta | Request | Response | Natureza |
 | :--- | :--- | :--- | :--- |
 | `project_validate` | `project-validate.request` | `project-validate.response` | Leitura: valida schemas + regras semânticas, devolve `revision`/`ir_hash` atuais. |
+| `scene_get` | `scene-get.request` | `scene-get.response` | Leitura: devolve a cena validada (entidades ordenadas por id, transform com defaults, componentes, environment/extensions), revisão global e hashes. |
+| `entity_list` | `entity-list.request` | `entity-list.response` | Leitura: resume as entidades da cena validada (id, nome, parent e tipos de componentes presentes), revisão global e hashes. |
 | `scene_patch` | `scene-patch.request` | `scene-patch.response` | Escrita atômica com controle otimista e idempotência. |
 | `shader_check` | `shader-check.request` | `shader-check.response` | Leitura: compila Slang para os targets e devolve bindings/hashes. |
 | `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `world_state_hash`/`simulation_result_hash` (e `state_hash` deprecated). |
@@ -37,9 +39,10 @@ versão maior + ADR, como no IR.
   `idempotency_key`. Repetir a mesma chave com o mesmo payload devolve o
   resultado original sem reaplicar; mesma chave com payload diferente é
   `INTERNAL_IDEMPOTENCY_KEY_REUSE` (`retryable: false`).
-- **Leituras** (`project_validate`, `shader_check`, `physics_step`,
-  `render_capture`, `regression_diff`) não mutam o projeto e podem rodar em
-  paralelo. Escritas no mesmo projeto são serializadas pelo servidor.
+- **Leituras** (`project_validate`, `scene_get`, `entity_list`,
+  `shader_check`, `physics_step`, `render_capture`, `regression_diff`)
+  não mutam o projeto e podem rodar em paralelo. Escritas no mesmo
+  projeto são serializadas pelo servidor.
 - **Determinismo:** `physics_step` e `render_capture` exigem seed explícita
   quando há simulação/amostragem; `dt` é fixo por request, nunca variável.
 - **Orçamento e timeout:** requests caras aceitam `budget`
@@ -47,6 +50,31 @@ versão maior + ADR, como no IR.
   `BUDGET_EXCEEDED` antes de gastar; timeout é `INTERNAL_TIMEOUT`
   (`retryable: true` para leituras, `false` para escritas sem chave
   confirmada).
+
+## Leitura de cena (`scene_get`/`entity_list`, issue #69 fatia 1)
+
+As duas ferramentas carregam e validam o projeto pelo mesmo caminho das
+demais (scan com os tetos da #67, deadline cooperativo e diagnóstico de
+erro do projeto devolvido como erro estruturado antes da leitura). Cena
+não declarada no manifesto ou documento ausente é `SCENE_NOT_FOUND`.
+Entidades saem ordenadas por id, independente da ordem no arquivo.
+
+- **`scene_get`** devolve a cena completa: `scene_id`, `scene_name`,
+  `scene_path`, `environment`, entidades com transform (defaults do IR
+  v1 materializados) e componentes como declarados, `extensions`,
+  diagnósticos não-erro, `revision` global, `ir_hash` (identidade de
+  bytes do projeto, ADR 0010) e `scene_revision_hash` (hash semântico
+  canônico das entidades de `engine-scene`; não inclui `environment`
+  nem `extensions`).
+- **`entity_list`** devolve o mesmo cabeçalho de revisão/hashes e um
+  resumo por entidade: `entity_id`, `name` quando declarado, `parent`
+  e `component_types` únicos ordenados alfabeticamente.
+- **Limites de payload, sem truncamento silencioso:** `scene_get`
+  aceita até 1.000 entidades e `entity_list` até 10.000; a resposta
+  JSON serializada de qualquer uma aceita até 1 MiB. Acima de qualquer
+  teto, a chamada falha com `SCENE_RESPONSE_TOO_LARGE` — o agente usa
+  `entity_list` para o resumo ou divide a cena. Não há paginação nesta
+  fatia.
 
 ## Construção única de mundo (issue #68, fatia 2)
 
@@ -117,6 +145,9 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
   lock entre processos. A escrita exige contenção na raiz do projeto e
   recusa symlink em qualquer componente do caminho
   (`SCENE_WRITE_PATH_UNSAFE`).
+- Leituras de cena: `scene_get` até 1.000 entidades, `entity_list`
+  até 10.000 e resposta serializada até 1 MiB nas duas
+  (`SCENE_RESPONSE_TOO_LARGE` acima disso, sem truncar).
 - Campos declarados do IR sem efeito na simulação (shape, material
   físico, camada de colisão) geram warnings estruturados no
   `physics_step`, nunca descarte silencioso.

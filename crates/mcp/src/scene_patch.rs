@@ -1043,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn three_tools_are_discovered() {
+    fn implemented_tools_are_discovered() {
         let tools = list_tools();
         let names: Vec<&str> = tools["tools"]
             .as_array()
@@ -1051,8 +1051,17 @@ mod tests {
             .flatten()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(names, ["project_validate", "physics_step", "scene_patch"]);
-        assert!(tools["tools"][2]["inputSchema"].is_object());
+        assert_eq!(
+            names,
+            [
+                "project_validate",
+                "physics_step",
+                "scene_get",
+                "entity_list",
+                "scene_patch"
+            ]
+        );
+        assert!(tools["tools"][4]["inputSchema"].is_object());
     }
 
     #[test]
