@@ -1043,8 +1043,9 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
     // Hashes do ADR 0010 (#68, fatia 3):
     // - `world_state_hash`: hash interno do mundo físico, idêntico ao
     //   `Runtime::state_hash` — é o hash de paridade pública.
-    // - `simulation_result_hash`: composto versionado (mundo canônico +
-    //   `ir_hash` + cena + rotações canônicas + parâmetros da simulação).
+    // - `simulation_result_hash`: composto versionado com framing por
+    //   campo (mundo canônico + `ir_hash` + cena + rotações canônicas +
+    //   parâmetros da simulação).
     // - `state_hash` (deprecated): composição histórica exata — estado
     //   físico canônico + `ir_hash` (hash de bytes do projeto) + cena +
     //   rotações canônicas. Valor inalterado; não usar em código novo.
@@ -1087,12 +1088,56 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
 /// Versão do formato do `simulation_result_hash` (ADR 0010).
 const SIMULATION_RESULT_HASH_VERSION: &str = "simulation-result-v1";
 
+/// Anexa um campo com framing inequívoco: tag ASCII, byte `0x00`,
+/// comprimento do payload em u64 big-endian e o payload. Sem isso, a
+/// concatenação de campos variáveis (mundo, `ir_hash`, cena, rotações)
+/// admitiria colisões por deslocamento de fronteira entre campos.
+fn append_framed_field(input: &mut Vec<u8>, tag: &str, payload: &[u8]) {
+    input.extend_from_slice(tag.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    input.extend_from_slice(payload);
+}
+
+/// Serialização `simulation-result-v1` (ADR 0010): cabeçalho de versão
+/// seguido dos campos com framing (tag + comprimento u64 BE + payload),
+/// nesta ordem: `world` (bytes canônicos do mundo), `ir_hash` (hash de
+/// bytes do projeto), `scene_id`, `rotations` (rotações canônicas) e
+/// `parameters` (`seed` u64 BE, `dt` bits canônicos BE, ticks simulados
+/// u64 BE, substeps u32 BE, gravidade em bits canônicos BE por
+/// componente — largura fixa dentro do payload).
+fn simulation_result_hash_input(
+    world: &World,
+    ir_hash: &str,
+    scene_id: &str,
+    rotations: &BTreeMap<String, Value>,
+    seed: u64,
+    dt: f64,
+    ticks_simulated: u64,
+) -> Result<Vec<u8>, ToolError> {
+    let mut rotation_bytes = Vec::new();
+    append_canonical_rotations(&mut rotation_bytes, rotations)?;
+    let mut parameters = Vec::new();
+    parameters.extend_from_slice(&seed.to_be_bytes());
+    engine_core::write_canonical_f64_be(&mut parameters, dt);
+    parameters.extend_from_slice(&ticks_simulated.to_be_bytes());
+    parameters.extend_from_slice(&world.substeps().to_be_bytes());
+    for component in world.gravity().to_array() {
+        engine_core::write_canonical_f64_be(&mut parameters, component);
+    }
+    let mut input = Vec::new();
+    input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION.as_bytes());
+    input.push(0);
+    append_framed_field(&mut input, "world", &world.canonical_bytes());
+    append_framed_field(&mut input, "ir_hash", ir_hash.as_bytes());
+    append_framed_field(&mut input, "scene_id", scene_id.as_bytes());
+    append_framed_field(&mut input, "rotations", &rotation_bytes);
+    append_framed_field(&mut input, "parameters", &parameters);
+    Ok(input)
+}
+
 /// Hash composto do resultado de uma simulação (ADR 0010): identifica a
-/// execução inteira, não só o mundo final. Composição, nesta ordem:
-/// cabeçalho de versão, bytes canônicos do mundo, `ir_hash` (hash de
-/// bytes do projeto), `scene_id`, rotações canônicas e parâmetros
-/// (`seed` u64 BE, `dt` bits canônicos BE, ticks simulados u64 BE,
-/// substeps u32 BE, gravidade em bits canônicos BE por componente).
+/// execução inteira, não só o mundo final.
 fn simulation_result_hash(
     world: &World,
     ir_hash: &str,
@@ -1102,23 +1147,15 @@ fn simulation_result_hash(
     dt: f64,
     ticks_simulated: u64,
 ) -> Result<String, ToolError> {
-    let mut input = Vec::new();
-    input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION.as_bytes());
-    input.push(0);
-    input.extend_from_slice(&world.canonical_bytes());
-    input.extend_from_slice(ir_hash.as_bytes());
-    input.push(0);
-    input.extend_from_slice(scene_id.as_bytes());
-    input.push(0);
-    append_canonical_rotations(&mut input, rotations)?;
-    input.extend_from_slice(&seed.to_be_bytes());
-    engine_core::write_canonical_f64_be(&mut input, dt);
-    input.extend_from_slice(&ticks_simulated.to_be_bytes());
-    input.extend_from_slice(&world.substeps().to_be_bytes());
-    for component in world.gravity().to_array() {
-        engine_core::write_canonical_f64_be(&mut input, component);
-    }
-    Ok(sha256_prefixed(&input))
+    Ok(sha256_prefixed(&simulation_result_hash_input(
+        world,
+        ir_hash,
+        scene_id,
+        rotations,
+        seed,
+        dt,
+        ticks_simulated,
+    )?))
 }
 
 enum LineRead {
@@ -1646,6 +1683,90 @@ mod tests {
         assert!(append_canonical_rotations(&mut historical, &rotations).is_ok());
         assert_eq!(base["state_hash"], sha256_prefixed(&historical));
         assert_eq!(base["world_state_hash"], world.state_hash());
+    }
+
+    #[test]
+    fn simulation_result_hash_framing_and_sensitivity() {
+        // ADR 0010: cada campo variável entra com tag + comprimento
+        // u64 BE; mudar dt, substeps, gravidade, cena ou rotação muda o
+        // composto, e a serialização segue o vetor esperado.
+        let rotations = BTreeMap::from([("hero".to_owned(), json!([0.0, 0.0, 0.0, 1.0]))]);
+        let hash_for = |gravity: Vec3,
+                        dt: f64,
+                        substeps: u32,
+                        scene_id: &str,
+                        rotations: &BTreeMap<String, Value>| {
+            let world = World::new(gravity, dt, substeps, 99);
+            assert!(world.is_ok());
+            world.ok().and_then(|world| {
+                simulation_result_hash(&world, "sha256:ir", scene_id, rotations, 99, dt, 12).ok()
+            })
+        };
+        let gravity = Vec3::new(0.0, -9.81, 0.0);
+        let base = hash_for(gravity, 1.0 / 60.0, 4, "main_hall", &rotations);
+        assert!(base.is_some());
+        let other_rotation = BTreeMap::from([(
+            "hero".to_owned(),
+            json!([0.0, 0.0, 0.5, 0.8660254037844386]),
+        )]);
+        for variant in [
+            hash_for(gravity, 1.0 / 30.0, 4, "main_hall", &rotations),
+            hash_for(gravity, 1.0 / 60.0, 2, "main_hall", &rotations),
+            hash_for(
+                Vec3::new(0.0, -1.62, 0.0),
+                1.0 / 60.0,
+                4,
+                "main_hall",
+                &rotations,
+            ),
+            hash_for(gravity, 1.0 / 60.0, 4, "other_hall", &rotations),
+            hash_for(gravity, 1.0 / 60.0, 4, "main_hall", &other_rotation),
+        ] {
+            assert!(variant.is_some());
+            assert_ne!(base, variant);
+        }
+
+        // Vetor de serialização: cabeçalho + campos com framing, na
+        // ordem documentada, sem ambiguidade de fronteira.
+        let world = World::new(gravity, 1.0 / 60.0, 4, 99);
+        assert!(world.is_ok());
+        let Ok(world) = world else { return };
+        let input = simulation_result_hash_input(
+            &world,
+            "sha256:ir",
+            "main_hall",
+            &rotations,
+            99,
+            1.0 / 60.0,
+            12,
+        );
+        assert!(input.is_ok());
+        let Ok(input) = input else { return };
+        let mut expected = b"simulation-result-v1\0".to_vec();
+        let mut rotation_bytes = Vec::new();
+        assert!(append_canonical_rotations(&mut rotation_bytes, &rotations).is_ok());
+        let mut parameters = Vec::new();
+        parameters.extend_from_slice(&99_u64.to_be_bytes());
+        engine_core::write_canonical_f64_be(&mut parameters, 1.0 / 60.0);
+        parameters.extend_from_slice(&12_u64.to_be_bytes());
+        parameters.extend_from_slice(&4_u32.to_be_bytes());
+        for component in gravity.to_array() {
+            engine_core::write_canonical_f64_be(&mut parameters, component);
+        }
+        for (tag, payload) in [
+            ("world", world.canonical_bytes()),
+            ("ir_hash", b"sha256:ir".to_vec()),
+            ("scene_id", b"main_hall".to_vec()),
+            ("rotations", rotation_bytes),
+            ("parameters", parameters),
+        ] {
+            expected.extend_from_slice(tag.as_bytes());
+            expected.push(0);
+            expected.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            expected.extend_from_slice(&payload);
+        }
+        assert_eq!(input, expected);
+        assert_eq!(base, Some(sha256_prefixed(&expected)));
     }
 
     #[test]

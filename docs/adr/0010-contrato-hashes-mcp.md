@@ -29,14 +29,24 @@ do C0, issue #69).
   não exige nova versão de contrato. Valores absolutos de
   `revision_hash`, snapshot e `state_hash` mudam apenas para entradas
   com `-0.0`/NaN.
-- **Adição compatível:** `world_state_hash` e
-  `simulation_result_hash` são campos novos na resposta do
-  `physics_step`; nenhum campo existente muda de nome, tipo ou valor.
-  O schema v1 passa a declará-los (o schema fecha propriedades, então
-  schema, fixture e baseline golden de schemas são atualizados de forma
-  deliberada, com revisão humana do diff).
-- **Incompatível:** nenhuma confirmada. Não há v2 do contrato MCP por
-  causa desta issue.
+- **Incompatível para consumidores estritos do schema v1:**
+  `world_state_hash` e `simulation_result_hash` são campos novos e
+  obrigatórios na resposta do `physics_step`. Nenhum campo existente
+  muda de nome, tipo ou valor, mas o schema v1 é fechado
+  (`additionalProperties: false`): um consumidor que valide a resposta
+  contra o schema v1 anterior rejeita os campos novos, e um que exija
+  os campos novos rejeita respostas antigas. Não é, portanto, uma
+  "adição compatível" sem ressalva — é uma quebra para consumidores
+  estritos, assumida deliberadamente dentro da v1 pela estratégia
+  abaixo.
+- **Estratégia da quebra:** o projeto é pré-1.0, sem consumidores
+  externos conhecidos; o único consumidor é o agente do dono, e schema
+  e servidor evoluem juntos no mesmo repositório (schema, fixture e
+  baseline golden de schemas atualizados no mesmo PR, com revisão
+  humana do diff). Não há v2 do contrato MCP por causa desta issue.
+  Qualquer consumidor externo futuro exige negociação de versão do
+  contrato antes de depender destes campos — a partir daí, adição de
+  campo em schema fechado volta a exigir nova versão maior.
 
 ### Hashes
 
@@ -45,11 +55,16 @@ do C0, issue #69).
   runtime: mesmo fixture, mesmos parâmetros, mesmo valor tick a tick.
 - **`simulation_result_hash`** (novo): identifica a execução inteira,
   não só o mundo final. Composição versionada
-  (`simulation-result-v1`), nesta ordem: cabeçalho de versão, bytes
-  canônicos do mundo, `ir_hash`, `scene_id`, rotações canônicas e
-  parâmetros (`seed`, `dt` em bits canônicos, ticks simulados,
-  substeps, gravidade em bits canônicos). Muda com seed/ticks/dt/
-  substeps/gravidade e é estável entre repetições idênticas.
+  (`simulation-result-v1`), nesta ordem: cabeçalho de versão e os
+  campos `world` (bytes canônicos do mundo), `ir_hash`, `scene_id`,
+  `rotations` (rotações canônicas) e `parameters` (`seed` u64 BE,
+  `dt` em bits canônicos BE, ticks simulados u64 BE, substeps u32 BE,
+  gravidade em bits canônicos BE por componente). Cada campo entra com
+  framing inequívoco — tag ASCII, byte `0x00`, comprimento do payload
+  em u64 big-endian e o payload — para nenhuma fronteira entre campos
+  variáveis poder deslocar e colidir. Muda com seed/ticks/dt/
+  substeps/gravidade/cena/rotação e é estável entre repetições
+  idênticas.
 - **`state_hash`** (deprecated): mantido com a composição histórica
   exata (mundo canônico + `ir_hash` + cena + rotações canônicas) e
   valor inalterado. Não renomear em silêncio nem mudar a composição;
@@ -83,8 +98,10 @@ Alternativas rejeitadas:
   diferentes sem erro.
 - **Remover `state_hash` já na v1:** quebra incompatível sem ganho; a
   deprecação com valor preservado dá caminho de migração.
-- **MCP v2 só para os hashes:** nenhuma quebra incompatível foi
-  confirmada; adição compatível resolve dentro da v1.
+- **MCP v2 só para os hashes:** a quebra para consumidores estritos é
+  real, mas sem consumidores externos e com schema e servidor no mesmo
+  repositório, uma v2 agora só criaria duas versões para manter; a
+  negociação de versão fica exigida quando houver consumidor externo.
 
 ## Consequências
 

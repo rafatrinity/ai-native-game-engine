@@ -66,9 +66,10 @@ depende de `engine-runtime` em produção (só em teste de paridade).
 - **`world_state_hash`**: hash interno do mundo físico, idêntico ao
   `Runtime::state_hash`. É o hash de paridade pública MCP × runtime.
 - **`simulation_result_hash`**: composto versionado
-  (`simulation-result-v1`) da execução: mundo canônico + `ir_hash` +
-  cena + rotações canônicas + parâmetros (`seed`, `dt`, ticks
-  simulados, substeps, gravidade). Identifica a execução inteira.
+  (`simulation-result-v1`) da execução, com framing por campo (tag +
+  comprimento u64 BE + payload): mundo canônico + `ir_hash` + cena +
+  rotações canônicas + parâmetros (`seed`, `dt`, ticks simulados,
+  substeps, gravidade). Identifica a execução inteira.
 - **`state_hash`** (**deprecated**): composição histórica exata e valor
   inalterado, mantido só para compatibilidade. Código novo usa os dois
   campos acima; remoção só em versão maior futura, com ADR próprio.
@@ -77,9 +78,14 @@ depende de `engine-runtime` em produção (só em teste de paridade).
   Identidade de bytes, não identidade semântica.
 
 Canonicalização de `-0.0`/NaN e rotação em bits canônicos foram
-classificadas como correção de bug dentro da v1; os campos novos são
-adição compatível. Nenhuma quebra incompatível foi confirmada, então
-não há MCP v2 por causa da #68. Simulação com script roda pelo mesmo
+classificadas como correção de bug dentro da v1. Os campos novos são
+incompatíveis para consumidores estritos do schema v1 fechado
+(`additionalProperties: false`): a quebra é assumida dentro da v1
+porque o projeto é pré-1.0, sem consumidores externos conhecidos, o
+único consumidor é o agente do dono e schema e servidor evoluem
+juntos neste repositório; qualquer consumidor externo futuro exige
+negociação de versão antes. Não há MCP v2 por causa da #68.
+Simulação com script roda pelo mesmo
 motor de passo do runtime (construtor único + hooks determinísticos);
 o MCP não tem caminho paralelo de script.
 
