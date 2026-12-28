@@ -22,6 +22,24 @@ pub use engine_script::ScriptError;
 /// Versão da ABI de scripts aceita pelo runtime.
 pub use engine_script::ABI_VERSION as SCRIPT_ABI_VERSION;
 
+/// Teto de contextos de ticks confirmados retidos para rollback por replay.
+///
+/// Ao atingir o teto (este ou o de posições), o histórico é dobrado numa
+/// base (snapshot da região declarada) e marcado como truncado: a memória
+/// e o custo de replay ficam limitados, mas um rollback posterior não
+/// consegue mais garantir globais/tabelas/memória fora da região e marca
+/// o script como inválido em vez de continuar em silêncio (ver
+/// [`Runtime::step`]). Attach/reload válido zera o histórico e o truncamento.
+pub const SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS: usize = 1024;
+
+/// Teto de posições (corpos × ticks) retidas no histórico de rollback.
+///
+/// Cada posição ocupa 24 bytes mais overhead de alocação; com este teto o
+/// histórico fica na ordem de 1,5 MiB de posições, qualquer que seja o
+/// número de corpos. Semântica de dobra/truncamento idêntica à de
+/// [`SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS`].
+pub const SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS: usize = 65_536;
+
 /// Falhas estruturadas ao construir ou avançar um runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -58,6 +76,15 @@ pub enum RuntimeError {
         /// Falha estruturada retornada pelo runtime de scripts.
         error: ScriptError,
     },
+    /// O script está inválido/envenenado: um rollback anterior não pôde
+    /// garantir a restauração integral do estado do guest (falha de
+    /// reinstanciação/replay ou histórico truncado pelo teto). Nenhum
+    /// passo executa o guest nesse estado; só attach/reload válido (ou
+    /// detach) recupera.
+    ScriptInvalid {
+        /// Motivo pelo qual a restauração integral não é garantida.
+        reason: String,
+    },
 }
 
 impl RuntimeError {
@@ -71,6 +98,7 @@ impl RuntimeError {
             Self::NonFiniteState => "RUNTIME_NON_FINITE_STATE",
             Self::HookFailed { .. } => "RUNTIME_HOOK_FAILED",
             Self::ScriptFailed { .. } => "RUNTIME_SCRIPT_FAILED",
+            Self::ScriptInvalid { .. } => "RUNTIME_SCRIPT_INVALID",
         }
     }
 
@@ -95,6 +123,9 @@ impl RuntimeError {
                 error.code, error.message
             ),
             Self::ScriptFailed { error } => format!("Falha no script: {error}"),
+            Self::ScriptInvalid { reason } => format!(
+                "Script inválido ({reason}); recarregue ou anexe um módulo válido para recuperar."
+            ),
         }
     }
 }
@@ -271,53 +302,128 @@ struct AttachedScript {
     /// Bytes do módulo ativo, retidos para reinstanciar a instância e
     /// desfazer escritas do guest (memória/globais) num tick que falhar.
     wasm: Vec<u8>,
-    /// Região de estado declarada restaurada no attach/reload: é a base
-    /// sobre a qual o replay dos ticks confirmados reconstrói o estado.
-    /// `None` quando nada foi restaurado (instância nova parte do zero).
+    /// Região de estado declarada restaurada no attach/reload (ou dobrada
+    /// do histórico ao atingir o teto): é a base sobre a qual o replay dos
+    /// ticks confirmados reconstrói o estado. `None` quando nada foi
+    /// restaurado (instância nova parte do zero) ou o guest não declara
+    /// região.
     base_state: Option<Vec<u8>>,
-    /// Contextos dos ticks confirmados desde o attach/reload, na ordem.
+    /// Contextos dos ticks confirmados desde o attach/reload (ou desde a
+    /// última dobra), na ordem.
     ///
     /// O guest é determinístico e só observa o binding (tick/posições),
     /// então reexecutar esses contextos numa instância nova — partindo de
     /// `base_state` — reconstrói o estado mutável completo (globais,
-    /// tabelas, memória inteira e região declarada), não só a região.
+    /// tabelas, memória inteira e região declarada), não só a região,
+    /// enquanto `truncated` for falso.
     ///
-    /// Custo: memória O(ticks confirmados × corpos) para os contextos
-    /// (24 bytes de posição por corpo/tick, mais overhead) e rollback
-    /// O(ticks confirmados) reexecuções, cada uma sob os limites de
-    /// fuel/epoch do ADR 0009. Não há teto nem compactação nesta fatia:
-    /// sessões longas pagam esse custo até um checkpoint futuro.
+    /// Custo limitado pelos tetos públicos
+    /// [`SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS`] e
+    /// [`SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS`]: memória
+    /// O(posições retidas) e rollback O(contextos retidos) reexecuções,
+    /// cada uma sob os limites de fuel/epoch do ADR 0009.
     confirmed: Vec<ScriptTickContext>,
+    /// Verdadeiro depois que o histórico atingiu um teto e foi dobrado em
+    /// `base_state`. A dobra preserva só a região declarada; globais,
+    /// tabelas e memória fora dela não são reconstruíveis por replay a
+    /// partir da base, então qualquer rollback posterior marca o script
+    /// como inválido em vez de fingir restauração integral.
+    truncated: bool,
+    /// Motivo do envenenamento quando um rollback não garantiu restauração
+    /// integral. Enquanto presente, nenhum passo executa o guest; só
+    /// attach/reload válido (ou detach) limpa.
+    invalid: Option<String>,
+    /// Se a região declarada da instância atual pode ser copiada num
+    /// attach/reload de recuperação. Falso só quando nem a restauração da
+    /// região pré-tick funcionou no rollback que envenenou o script; nesse
+    /// caso a recuperação descarta a região em vez de propagar estado
+    /// corrompido.
+    region_trustworthy: bool,
 }
 
 impl AttachedScript {
+    /// Registra um tick confirmado e dobra o histórico ao atingir um teto:
+    /// a região declarada atual vira a nova base, os contextos são
+    /// descartados e o truncamento fica marcado (ver `truncated`).
+    fn record_confirmed(&mut self, context: ScriptTickContext) {
+        self.confirmed.push(context);
+        let positions: usize = self
+            .confirmed
+            .iter()
+            .map(|context| context.positions.len())
+            .sum();
+        if self.confirmed.len() >= SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS
+            || positions >= SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS
+        {
+            self.base_state = self.instance.snapshot();
+            self.confirmed.clear();
+            self.truncated = true;
+        }
+    }
+
     /// Restaura a instância ao estado de antes do tick que falhou,
     /// preservando o estado mutável completo dos ticks já confirmados:
     /// nova instância do mesmo módulo, região declarada restaurada da
     /// base de attach/reload e replay dos contextos confirmados
-    /// (impulsos descartados). Se reinstanciação ou replay falharem —
-    /// o replay só pode falhar por limite de parede (epoch), já que os
-    /// mesmos contextos executaram com sucesso — ao menos a região
-    /// declarada pré-tick é restaurada na instância atual.
+    /// (impulsos descartados).
+    ///
+    /// Se a restauração integral não for garantida — histórico truncado,
+    /// falha de reinstanciação, da restauração da base ou do replay (este
+    /// só pode falhar por limite de parede, já que os mesmos contextos
+    /// executaram com sucesso) — o script é marcado inválido/envenenado:
+    /// a região declarada pré-tick ainda é restaurada quando possível
+    /// (para um attach/reload de recuperação copiá-la), mas nenhum passo
+    /// seguinte executa o guest até attach/reload válido. Nunca há
+    /// continuação silenciosa com estado parcial.
     fn rollback(&mut self, snapshot: Option<&[u8]>) {
-        if let Ok(mut fresh) = self.host.load_tick(&self.wasm) {
-            let restored = match &self.base_state {
-                Some(state) => fresh.restore(state).is_ok(),
-                None => true,
-            };
-            let replayed = restored
-                && self
-                    .confirmed
-                    .iter()
-                    .all(|context| fresh.run_tick(context.clone()).is_ok());
-            if replayed {
+        self.rollback_with(snapshot, |host, wasm| host.load_tick(wasm));
+    }
+
+    /// Núcleo do rollback com a reinstanciação injetável, para o teste de
+    /// falha forçada de replay exercitar o mesmo caminho de produção.
+    fn rollback_with(
+        &mut self,
+        snapshot: Option<&[u8]>,
+        load: impl FnOnce(&ScriptHost, &[u8]) -> Result<ScriptInstance, ScriptError>,
+    ) {
+        if self.truncated {
+            self.poison(
+                snapshot,
+                "histórico de rollback truncado pelo teto; globais fora da região declarada não são reconstruíveis"
+                    .to_owned(),
+            );
+            return;
+        }
+        let restored = load(&self.host, &self.wasm).and_then(|mut fresh| {
+            if let Some(state) = &self.base_state {
+                fresh.restore(state)?;
+            }
+            for context in &self.confirmed {
+                fresh.run_tick(context.clone())?;
+            }
+            Ok(fresh)
+        });
+        match restored {
+            Ok(fresh) => {
                 self.instance = fresh;
-                return;
+            }
+            Err(error) => {
+                self.poison(
+                    snapshot,
+                    format!("rollback não restaurou o estado integral do guest: {error}"),
+                );
             }
         }
-        if let Some(state) = snapshot {
-            let _ = self.instance.restore(state);
-        }
+    }
+
+    /// Marca o script inválido, restaurando a região pré-tick quando
+    /// possível só para a recuperação via attach/reload poder copiá-la.
+    fn poison(&mut self, snapshot: Option<&[u8]>, reason: String) {
+        self.region_trustworthy = match snapshot {
+            Some(state) => self.instance.restore(state).is_ok(),
+            None => true,
+        };
+        self.invalid = Some(reason);
     }
 }
 
@@ -453,7 +559,8 @@ impl Runtime {
     /// (64 MiB, 10_000_000 fuel por chamada, 4 ms de epoch).
     ///
     /// Se já houver script anexado, realiza troca transacional preservando o
-    /// anterior caso validação, ABI ou restauração de estado falhem.
+    /// anterior caso validação, ABI ou restauração de estado falhem. Também
+    /// é o caminho de recuperação de um script inválido/envenenado.
     pub fn attach_script(&mut self, wasm: &[u8]) -> Result<(), RuntimeError> {
         self.attach_script_with_limits(wasm, ScriptLimits::default())
     }
@@ -471,11 +578,18 @@ impl Runtime {
         let host = ScriptHost::new(limits)?;
         let mut candidate = host.load_tick(wasm)?;
         // A região restaurada vira a base do replay; o histórico de ticks
-        // confirmados zera porque o módulo (e seus globais) é novo.
-        let base_state = self
-            .script
-            .as_ref()
-            .and_then(|current| current.instance.snapshot());
+        // confirmados zera porque o módulo (e seus globais) é novo. Um
+        // script inválido/envenenado é substituído (recuperação), mas a
+        // região dele só é copiada se for confiável; região corrompida é
+        // descartada em vez de propagada. Em falha, nada muda — inclusive
+        // o envenenamento anterior.
+        let base_state = self.script.as_ref().and_then(|current| {
+            if current.region_trustworthy {
+                current.instance.snapshot()
+            } else {
+                None
+            }
+        });
         if let Some(state) = &base_state {
             candidate.restore(state)?;
         }
@@ -485,6 +599,9 @@ impl Runtime {
             wasm: wasm.to_vec(),
             base_state,
             confirmed: Vec::new(),
+            truncated: false,
+            invalid: None,
+            region_trustworthy: true,
         });
         Ok(())
     }
@@ -493,6 +610,7 @@ impl Runtime {
     /// `on_tick: (i32) -> i32` e estado antes da substituição.
     ///
     /// Em qualquer falha, o módulo anterior permanece ativo e intacto.
+    /// Reload válido recupera um script inválido/envenenado.
     pub fn reload_script(&mut self, wasm: &[u8]) -> Result<(), RuntimeError> {
         let Some(attached) = self.script.as_mut() else {
             return Err(RuntimeError::ScriptFailed {
@@ -503,12 +621,24 @@ impl Runtime {
         };
         // A região restaurada na troca é a base do replay posterior;
         // globais/tabelas/memória fora dela vêm do módulo novo, então o
-        // histórico de ticks confirmados zera. Em falha, nada muda.
-        let base_state = attached.instance.snapshot();
-        attached.host.reload_tick(&mut attached.instance, wasm)?;
+        // histórico de ticks confirmados e o truncamento zeram. Reload
+        // válido também recupera um script inválido/envenenado; se a
+        // região dele não for confiável, ela é descartada em vez de
+        // copiada. Em falha, nada muda — inclusive o envenenamento.
+        let base_state = if attached.region_trustworthy {
+            let state = attached.instance.snapshot();
+            attached.host.reload_tick(&mut attached.instance, wasm)?;
+            state
+        } else {
+            attached.instance = attached.host.load_tick(wasm)?;
+            None
+        };
         attached.wasm = wasm.to_vec();
         attached.base_state = base_state;
         attached.confirmed.clear();
+        attached.truncated = false;
+        attached.invalid = None;
+        attached.region_trustworthy = true;
         Ok(())
     }
 
@@ -539,8 +669,19 @@ impl Runtime {
     /// completo (reinstanciação + região base de attach/reload + replay
     /// dos ticks confirmados), de modo que repetir o tick é determinístico
     /// mesmo após ticks confirmados e nenhum efeito parcial fica
-    /// silencioso.
+    /// silencioso. Se um rollback anterior não pôde garantir a
+    /// restauração integral (falha de reinstanciação/replay ou histórico
+    /// truncado pelo teto), o script está inválido e todo passo retorna
+    /// [`RuntimeError::ScriptInvalid`] sem executar o guest, até
+    /// attach/reload válido recuperar.
     pub fn step(&mut self) -> Result<String, RuntimeError> {
+        if let Some(reason) = self
+            .script
+            .as_ref()
+            .and_then(|script| script.invalid.clone())
+        {
+            return Err(RuntimeError::ScriptInvalid { reason });
+        }
         let next_tick = self
             .world
             .tick()
@@ -571,7 +712,7 @@ impl Runtime {
             Ok((hash, script_context)) => {
                 // Só tick confirmado entra no histórico de replay.
                 if let (Some(script), Some(context)) = (self.script.as_mut(), script_context) {
-                    script.confirmed.push(context);
+                    script.record_confirmed(context);
                 }
                 Ok(hash)
             }
@@ -1112,5 +1253,178 @@ mod tests {
         }
         assert_eq!(seen.borrow().len(), 1);
         assert!(seen.borrow()[0].starts_with("1 0.01 45 sha256:"));
+    }
+
+    /// Guest mínimo montado em bytes: aplica impulso `(ix, 0, 0)` na
+    /// entidade 0 e, se `trap`, executa `unreachable` depois do impulso.
+    fn guest_impulse(ix: f64, trap: bool) -> Vec<u8> {
+        fn leb(out: &mut Vec<u8>, mut value: u32) {
+            loop {
+                let byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value == 0 {
+                    out.push(byte);
+                    return;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+            out.push(id);
+            leb(out, u32::try_from(body.len()).unwrap_or(0));
+            out.extend_from_slice(body);
+        }
+        let mut out = b"\0asm\x01\0\0\0".to_vec();
+        // Tipos: 0=(i32,f64,f64,f64)->i32, 1=(i32)->i32.
+        section(
+            &mut out,
+            1,
+            &[
+                2, 0x60, 4, 0x7f, 0x7c, 0x7c, 0x7c, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f,
+            ],
+        );
+        let mut imports = vec![1, 9];
+        imports.extend_from_slice(b"engine_v1");
+        imports.push(13);
+        imports.extend_from_slice(b"apply_impulse");
+        imports.extend_from_slice(&[0x00, 0]);
+        section(&mut out, 2, &imports);
+        section(&mut out, 3, &[1, 1]);
+        let mut exports = vec![1, 7];
+        exports.extend_from_slice(b"on_tick");
+        exports.extend_from_slice(&[0x00, 1]);
+        section(&mut out, 7, &exports);
+        let mut code = vec![0x41, 0x00, 0x44];
+        code.extend_from_slice(&ix.to_le_bytes());
+        code.push(0x44);
+        code.extend_from_slice(&0.0f64.to_le_bytes());
+        code.push(0x44);
+        code.extend_from_slice(&0.0f64.to_le_bytes());
+        code.extend_from_slice(&[0x10, 0x00, 0x1a]); // call apply_impulse; drop
+        if trap {
+            code.push(0x00); // unreachable
+        }
+        code.extend_from_slice(&[0x41, 0x00]);
+        let mut body = vec![1];
+        leb(&mut body, u32::try_from(code.len() + 2).unwrap_or(0));
+        body.push(0);
+        body.extend_from_slice(&code);
+        body.push(0x0b);
+        section(&mut out, 10, &body);
+        out
+    }
+
+    #[test]
+    fn forced_replay_failure_poisons_script_until_valid_reload() {
+        // B1: replay do rollback falhando (aqui forçado injetando uma
+        // instância que trapa no tick confirmado) não pode deixar o guest
+        // corrompido executando em silêncio: passos seguintes retornam
+        // ScriptInvalid sem avançar tick nem executar o guest, reload
+        // inválido mantém o envenenamento e reload válido recupera.
+        let wasm = guest_impulse(10.0, false);
+        let trap_wasm = guest_impulse(10.0, true);
+        let mut runtime = Runtime::new(scene_with_body(), 51, 0.1);
+        assert!(runtime.is_ok());
+        if let Ok(runtime) = &mut runtime {
+            assert!(runtime.attach_script(&wasm).is_ok());
+            assert!(runtime.step().is_ok()); // tick 1 confirmado, dv = 5
+            assert_eq!(runtime.tick(), 1);
+            let velocity = runtime.render_snapshot().bodies()[0].velocity();
+            assert_eq!(velocity, [5.0, 0.0, 0.0]);
+
+            if let Some(script) = runtime.script.as_mut() {
+                // Snapshot incompatível força também a falha da restauração
+                // da região: ela fica marcada não confiável e o reload de
+                // recuperação precisa descartá-la, não copiá-la.
+                script.rollback_with(Some(&[0_u8; 4]), |host, _wasm| host.load_tick(&trap_wasm));
+                assert!(script.invalid.is_some());
+                assert!(!script.region_trustworthy);
+            }
+
+            for _ in 0..2 {
+                let step = runtime.step();
+                assert!(matches!(&step, Err(RuntimeError::ScriptInvalid { .. })));
+                if let Err(error) = &step {
+                    assert_eq!(error.code(), "RUNTIME_SCRIPT_INVALID");
+                }
+                assert_eq!(runtime.tick(), 1);
+                assert_eq!(runtime.hash_history().len(), 1);
+                assert_eq!(runtime.render_snapshot().bodies()[0].velocity(), velocity);
+            }
+
+            // Reload inválido não limpa o envenenamento.
+            assert!(runtime.reload_script(b"not wasm").is_err());
+            assert!(matches!(
+                runtime.step(),
+                Err(RuntimeError::ScriptInvalid { .. })
+            ));
+
+            // Reload válido recupera e o script volta a aplicar impulso.
+            assert!(runtime.reload_script(&wasm).is_ok());
+            assert!(runtime.step().is_ok());
+            assert_eq!(runtime.tick(), 2);
+            assert_eq!(
+                runtime.render_snapshot().bodies()[0].velocity(),
+                [10.0, 0.0, 0.0]
+            );
+        }
+    }
+
+    #[test]
+    fn forced_reinstantiation_failure_poisons_script_until_valid_attach() {
+        // B1, ramo da reinstanciação: load do rollback falhando também
+        // envenena; attach válido recupera.
+        let wasm = guest_impulse(10.0, false);
+        let mut runtime = Runtime::new(scene_with_body(), 52, 0.1);
+        assert!(runtime.is_ok());
+        if let Ok(runtime) = &mut runtime {
+            assert!(runtime.attach_script(&wasm).is_ok());
+            assert!(runtime.step().is_ok());
+
+            if let Some(script) = runtime.script.as_mut() {
+                let snapshot = script.instance.snapshot();
+                script.rollback_with(snapshot.as_deref(), |_host, _wasm| {
+                    Err(engine_script::ScriptError::HostInit {
+                        reason: "falha forçada de teste".to_owned(),
+                    })
+                });
+                assert!(script.invalid.is_some());
+            }
+
+            assert!(matches!(
+                runtime.step(),
+                Err(RuntimeError::ScriptInvalid { .. })
+            ));
+            assert_eq!(runtime.tick(), 1);
+
+            assert!(runtime.attach_script(&wasm).is_ok());
+            assert!(runtime.step().is_ok());
+            assert_eq!(runtime.tick(), 2);
+            assert_eq!(
+                runtime.render_snapshot().bodies()[0].velocity(),
+                [10.0, 0.0, 0.0]
+            );
+        }
+    }
+
+    #[test]
+    fn history_positions_cap_folds_and_marks_truncated() {
+        // B2, teto por posições: um único contexto com posições no teto já
+        // dobra o histórico (base = região atual) e marca truncado, sem
+        // depender do número de contextos.
+        let wasm = guest_impulse(10.0, false);
+        let mut runtime = Runtime::new(scene_with_body(), 53, 0.1);
+        assert!(runtime.is_ok());
+        if let Ok(runtime) = &mut runtime {
+            assert!(runtime.attach_script(&wasm).is_ok());
+            if let Some(script) = runtime.script.as_mut() {
+                script.record_confirmed(engine_script::TickContext {
+                    tick: 1,
+                    positions: vec![[0.0; 3]; super::SCRIPT_ROLLBACK_HISTORY_MAX_POSITIONS],
+                });
+                assert!(script.truncated);
+                assert!(script.confirmed.is_empty());
+            }
+        }
     }
 }

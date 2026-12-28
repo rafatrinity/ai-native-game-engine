@@ -711,3 +711,58 @@ fn retry_after_reload_replays_from_restored_region_base() -> Result<(), RuntimeE
     assert_eq!(&*velocities.borrow(), &[23.0, 23.0]);
     Ok(())
 }
+
+#[test]
+fn history_cap_folds_and_later_rollback_poisons_explicitly() -> Result<(), RuntimeError> {
+    // B2: o histórico de contextos confirmados tem teto. Ao atingi-lo, ele
+    // é dobrado na base e marcado truncado; ticks seguintes continuam
+    // normalmente, mas um rollback posterior não pode garantir globais
+    // fora da região declarada, então o script fica inválido com erro
+    // explícito (nunca continuação silenciosa) até reload válido.
+    use engine_runtime::SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS;
+
+    let wasm = guest_counter_impulse(false);
+    let mut runtime = Runtime::new(single_body_scene(), 20, 0.1)?;
+    runtime.attach_script(&wasm)?;
+
+    // Preenche o histórico até a dobra e confirma mais um tick depois dela:
+    // a dobra não quebra a simulação em andamento.
+    let cap = u64::try_from(SCRIPT_ROLLBACK_HISTORY_MAX_CONTEXTS).unwrap_or(0);
+    runtime.run(cap)?;
+    assert_eq!(runtime.tick(), cap);
+    runtime.step()?;
+    assert_eq!(runtime.tick(), cap + 1);
+
+    // Hook rejeita o próximo tick: o rollback não garante globais e
+    // envenena o script. O erro deste passo é o do hook; os seguintes são
+    // ScriptInvalid sem executar o guest nem avançar o tick.
+    runtime.add_post_tick_hook(RejectTickOnce {
+        tick: cap + 2,
+        armed: std::cell::Cell::new(true),
+        velocities: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+    });
+    assert!(matches!(
+        runtime.step(),
+        Err(RuntimeError::HookFailed { .. })
+    ));
+    assert_eq!(runtime.tick(), cap + 1);
+
+    let err = runtime.step();
+    assert!(matches!(err, Err(RuntimeError::ScriptInvalid { .. })));
+    if let Err(error) = &err {
+        assert_eq!(error.code(), "RUNTIME_SCRIPT_INVALID");
+    }
+    assert_eq!(runtime.tick(), cap + 1);
+
+    // Reload válido recupera: histórico e truncamento zeram, o guest novo
+    // volta a aplicar impulso (contador do zero: impulso 1, dv = 0.5).
+    let velocity_before = runtime.render_snapshot().bodies()[0].velocity()[0];
+    runtime.reload_script(&wasm)?;
+    runtime.step()?;
+    assert_eq!(runtime.tick(), cap + 2);
+    assert_eq!(
+        runtime.render_snapshot().bodies()[0].velocity()[0],
+        velocity_before + 0.5
+    );
+    Ok(())
+}
