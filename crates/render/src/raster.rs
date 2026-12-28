@@ -9,6 +9,7 @@
 //! da entrada. Sem GPU, sem antialiasing, sem sombreamento: é o produtor de
 //! frames do gate visual em CI CPU, não um renderer de jogo.
 
+use crate::png::MAX_PNG_DIMENSION;
 use crate::Rgba8Frame;
 
 /// Tipo do corpo para cor fixa da rasterização.
@@ -94,7 +95,13 @@ pub fn rasterize_ortho(
     bodies: &[SnapshotBody],
     view: OrthoView,
 ) -> Result<Rgba8Frame, RasterError> {
-    if view.width == 0 || view.height == 0 {
+    // Mesmo teto do PNG (2^31-1 por eixo): frame maior nem codificaria, e
+    // rejeitar aqui evita alocação hostil antes do checked_mul do buffer.
+    if view.width == 0
+        || view.height == 0
+        || view.width > MAX_PNG_DIMENSION
+        || view.height > MAX_PNG_DIMENSION
+    {
         return Err(RasterError::InvalidDimensions {
             width: view.width,
             height: view.height,

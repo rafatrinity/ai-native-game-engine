@@ -17,6 +17,23 @@ use crate::Rgba8Frame;
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
+/// Limite da especificação PNG: largura/altura (e comprimento de chunk)
+/// vão de 1 a 2^31-1. Acima disso é erro estruturado, nunca cálculo com
+/// wrap — `row_bytes`/total de dimensões hostis transbordariam `usize`.
+pub(crate) const MAX_PNG_DIMENSION: u32 = 0x7FFF_FFFF;
+
+/// Tamanhos derivados das dimensões, todos com `checked_*`: bytes por
+/// linha de pixels, bytes crus com filtro por scanline e bytes de pixels.
+/// `None` em qualquer overflow (dimensões legais por eixo ainda podem
+/// transbordar o total).
+fn checked_sizes(width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let scanline_bytes = row_bytes.checked_add(1)?;
+    let raw_len = scanline_bytes.checked_mul(height as usize)?;
+    let pixels_len = row_bytes.checked_mul(height as usize)?;
+    Some((row_bytes, scanline_bytes, raw_len, pixels_len))
+}
+
 /// Falha de encode/decode PNG, sem panic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PngError {
@@ -26,7 +43,8 @@ pub enum PngError {
     BadSignature,
     /// Chunk truncado, CRC divergente ou ordem/tipo inesperado.
     BadChunk,
-    /// IHDR fora do subconjunto suportado (só RGBA 8-bit, sem interlace).
+    /// IHDR fora do subconjunto suportado (só RGBA 8-bit, sem interlace,
+    /// dimensões de 1 a 2^31-1 por eixo e total representável em `usize`).
     UnsupportedFormat,
     /// Stream zlib fora do subconjunto stored ou Adler32 divergente.
     BadZlibStream,
@@ -91,12 +109,30 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// # Errors
 /// [`PngError::InvalidFrame`] em frame malformado ou dimensão zero.
 pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
-    if frame.width == 0 || frame.height == 0 || !frame.is_well_formed() {
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > MAX_PNG_DIMENSION
+        || frame.height > MAX_PNG_DIMENSION
+        || !frame.is_well_formed()
+    {
+        return Err(PngError::InvalidFrame);
+    }
+    // Tamanhos com checked_* antes de alocar; o IDAT único também precisa
+    // caber no comprimento de chunk da especificação (2^31-1), senão o
+    // campo de comprimento truncaria em silêncio.
+    let (row_bytes, _scanline_bytes, raw_len, _pixels_len) =
+        checked_sizes(frame.width, frame.height).ok_or(PngError::InvalidFrame)?;
+    let blocks = raw_len.div_ceil(65_535).max(1);
+    let idat_len = blocks
+        .checked_mul(5)
+        .and_then(|overhead| raw_len.checked_add(overhead))
+        .and_then(|len| len.checked_add(2 + 4))
+        .ok_or(PngError::InvalidFrame)?;
+    if idat_len > MAX_PNG_DIMENSION as usize {
         return Err(PngError::InvalidFrame);
     }
     // Scanlines com byte de filtro 0 antes de cada linha.
-    let row_bytes = frame.width as usize * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * frame.height as usize);
+    let mut raw = Vec::with_capacity(raw_len);
     for row in frame.pixels.chunks_exact(row_bytes) {
         raw.push(0);
         raw.extend_from_slice(row);
@@ -148,8 +184,11 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
         if bytes.len() - pos < 12 {
             return Err(PngError::BadChunk);
         }
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        if len > MAX_PNG_DIMENSION {
+            return Err(PngError::BadChunk);
+        }
+        let len = len as usize;
         let kind = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
         let data_end = data_start.checked_add(len).ok_or(PngError::BadChunk)?;
@@ -177,7 +216,12 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
                 }
                 let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                if width == 0 || height == 0 || data[8..] != [8, 6, 0, 0, 0] {
+                if width == 0
+                    || height == 0
+                    || width > MAX_PNG_DIMENSION
+                    || height > MAX_PNG_DIMENSION
+                    || data[8..] != [8, 6, 0, 0, 0]
+                {
                     return Err(PngError::UnsupportedFormat);
                 }
                 dimensions = Some((width, height));
@@ -202,13 +246,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
     if !saw_iend || idat.is_empty() {
         return Err(PngError::BadChunk);
     }
+    // row_bytes/total com checked_* antes de inflar ou alocar: dimensões
+    // legais por eixo ainda podem transbordar o total em usize.
+    let (_row_bytes, scanline_bytes, raw_len, pixels_len) =
+        checked_sizes(width, height).ok_or(PngError::UnsupportedFormat)?;
     let raw = inflate_stored(&idat)?;
-    let row_bytes = width as usize * 4;
-    if raw.len() != (row_bytes + 1) * height as usize {
+    if raw.len() != raw_len {
         return Err(PngError::BadZlibStream);
     }
-    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
-    for row in raw.chunks_exact(row_bytes + 1) {
+    let mut pixels = Vec::with_capacity(pixels_len);
+    for row in raw.chunks_exact(scanline_bytes) {
         if row[0] != 0 {
             return Err(PngError::UnsupportedFilter);
         }
