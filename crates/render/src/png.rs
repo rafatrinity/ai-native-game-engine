@@ -11,7 +11,10 @@
 //! Decoder: o subconjunto exato que o encoder produz (RGBA 8-bit, filtro 0,
 //! zlib stored), validando assinatura, CRC de cada chunk, Adler32 e
 //! tamanhos. PNG de fora desse subconjunto reprova com erro estruturado —
-//! não é um decoder PNG geral e não finge ser.
+//! não é um decoder PNG geral e não finge ser. O orçamento de memória é
+//! derivado do IHDR: IDAT acumulado no máximo `raw_len` + overhead stored
+//! e inflate produzindo no máximo `raw_len`, rejeitando antes de alocar
+//! além disso.
 
 use crate::Rgba8Frame;
 
@@ -68,10 +71,11 @@ impl std::fmt::Display for PngError {
 impl std::error::Error for PngError {}
 
 /// CRC32 IEEE (polinômio 0xEDB88320), bit a bit: lento e óbvio, suficiente
-/// para frames de gate.
-fn crc32(bytes: &[u8]) -> u32 {
+/// para frames de gate. Incremental sobre duas fatias (tipo + dados do
+/// chunk) para nunca copiar um chunk hostil só para conferir o CRC.
+fn crc32_parts(first: &[u8], second: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
+    for &byte in first.iter().chain(second) {
         crc ^= u32::from(byte);
         for _ in 0..8 {
             crc = if crc & 1 != 0 {
@@ -82,6 +86,39 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Tamanho máximo legítimo do stream IDAT para `raw_len` bytes de
+/// scanlines: os próprios bytes crus mais o overhead zlib stored —
+/// 2 de cabeçalho, 4 de Adler32 e 5 por bloco de até 65.535 bytes.
+/// É o orçamento de memória do decoder: IDAT acumulado além disso é
+/// rejeitado antes de inflar, e o inflate nunca produz mais que
+/// `raw_len`. `None` em overflow.
+fn max_idat_len(raw_len: usize) -> Option<usize> {
+    let blocks = raw_len.div_ceil(65_535).max(1);
+    blocks
+        .checked_mul(5)
+        .and_then(|overhead| raw_len.checked_add(overhead))
+        .and_then(|len| len.checked_add(2 + 4))
+}
+
+/// Reserva espaço para `additional` bytes sem a capacidade passar de
+/// `limit`: crescimento amortizado (dobra) grampeado no orçamento, em vez
+/// do dobro livre do `Vec` ou de reserva exata a cada chunk pequeno.
+fn reserve_within(buffer: &mut Vec<u8>, additional: usize, limit: usize) -> Result<(), PngError> {
+    let needed = buffer
+        .len()
+        .checked_add(additional)
+        .filter(|total| *total <= limit)
+        .ok_or(PngError::BadZlibStream)?;
+    if buffer.capacity() < needed {
+        let doubled = buffer.capacity().checked_mul(2).unwrap_or(limit);
+        let target = needed.max(doubled).min(limit);
+        buffer
+            .try_reserve_exact(target - buffer.capacity())
+            .map_err(|_| PngError::BadZlibStream)?;
+    }
+    Ok(())
 }
 
 /// Adler32 do stream zlib.
@@ -98,10 +135,7 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(kind);
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    out.extend_from_slice(&crc32_parts(kind, data).to_be_bytes());
 }
 
 /// Codifica o frame como PNG RGBA 8-bit determinístico (ver módulo).
@@ -122,12 +156,7 @@ pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
     // campo de comprimento truncaria em silêncio.
     let (row_bytes, _scanline_bytes, raw_len, _pixels_len) =
         checked_sizes(frame.width, frame.height).ok_or(PngError::InvalidFrame)?;
-    let blocks = raw_len.div_ceil(65_535).max(1);
-    let idat_len = blocks
-        .checked_mul(5)
-        .and_then(|overhead| raw_len.checked_add(overhead))
-        .and_then(|len| len.checked_add(2 + 4))
-        .ok_or(PngError::InvalidFrame)?;
+    let idat_len = max_idat_len(raw_len).ok_or(PngError::InvalidFrame)?;
     if idat_len > MAX_PNG_DIMENSION as usize {
         return Err(PngError::InvalidFrame);
     }
@@ -177,8 +206,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
         return Err(PngError::BadSignature);
     }
     let mut pos = SIGNATURE.len();
-    let mut dimensions: Option<(u32, u32)> = None;
+    // Dimensões e tamanhos derivados do IHDR, incluindo o orçamento do
+    // stream IDAT: conhecidos antes de acumular qualquer IDAT, para a
+    // acumulação já nascer limitada por `raw_len` + overhead stored.
+    let mut header: Option<(u32, u32, usize, usize, usize, usize, usize)> = None;
     let mut idat: Vec<u8> = Vec::new();
+    // Estouro do orçamento não armazena mais nada, mas a rejeição só é
+    // reportada depois da estrutura de chunks: erro estrutural (ex.:
+    // IEND ausente) mantém a precedência histórica de BadChunk.
+    let mut idat_over_budget = false;
     let mut saw_iend = false;
     while pos < bytes.len() {
         if bytes.len() - pos < 12 {
@@ -203,15 +239,12 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
             bytes[data_end + 2],
             bytes[data_end + 3],
         ]);
-        let mut crc_input = Vec::with_capacity(4 + len);
-        crc_input.extend_from_slice(kind);
-        crc_input.extend_from_slice(data);
-        if crc32(&crc_input) != stored_crc {
+        if crc32_parts(kind, data) != stored_crc {
             return Err(PngError::BadChunk);
         }
         match kind {
             b"IHDR" => {
-                if dimensions.is_some() || len != 13 {
+                if header.is_some() || len != 13 {
                     return Err(PngError::BadChunk);
                 }
                 let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
@@ -224,13 +257,42 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
                 {
                     return Err(PngError::UnsupportedFormat);
                 }
-                dimensions = Some((width, height));
+                // row_bytes/total com checked_* antes de acumular IDAT:
+                // dimensões legais por eixo ainda podem transbordar o
+                // total em usize, e o orçamento nasce do raw_len.
+                let (row_bytes, scanline_bytes, raw_len, pixels_len) =
+                    checked_sizes(width, height).ok_or(PngError::UnsupportedFormat)?;
+                let idat_budget = max_idat_len(raw_len).ok_or(PngError::UnsupportedFormat)?;
+                header = Some((
+                    width,
+                    height,
+                    row_bytes,
+                    scanline_bytes,
+                    raw_len,
+                    pixels_len,
+                    idat_budget,
+                ));
             }
             b"IDAT" => {
-                if dimensions.is_none() {
+                let Some((.., idat_budget)) = header else {
                     return Err(PngError::BadChunk);
+                };
+                // Acumulação limitada ao orçamento derivado do IHDR:
+                // checked_add e rejeição antes de copiar o chunk, para
+                // IDAT gigante (único ou fatiado) nunca virar alocação
+                // além de raw_len + overhead stored.
+                let accumulated = idat
+                    .len()
+                    .checked_add(len)
+                    .filter(|total| *total <= idat_budget);
+                match accumulated {
+                    Some(total) if !idat_over_budget => {
+                        reserve_within(&mut idat, len, idat_budget)?;
+                        idat.extend_from_slice(data);
+                        debug_assert_eq!(idat.len(), total);
+                    }
+                    _ => idat_over_budget = true,
                 }
-                idat.extend_from_slice(data);
             }
             b"IEND" => {
                 if len != 0 || crc_end != bytes.len() {
@@ -242,25 +304,32 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
         }
         pos = crc_end;
     }
-    let (width, height) = dimensions.ok_or(PngError::BadChunk)?;
-    if !saw_iend || idat.is_empty() {
+    let (width, height, row_bytes, scanline_bytes, raw_len, pixels_len, _idat_budget) =
+        header.ok_or(PngError::BadChunk)?;
+    if !saw_iend {
         return Err(PngError::BadChunk);
     }
-    // row_bytes/total com checked_* antes de inflar ou alocar: dimensões
-    // legais por eixo ainda podem transbordar o total em usize.
-    let (_row_bytes, scanline_bytes, raw_len, pixels_len) =
-        checked_sizes(width, height).ok_or(PngError::UnsupportedFormat)?;
-    let raw = inflate_stored(&idat)?;
-    if raw.len() != raw_len {
+    if idat_over_budget {
         return Err(PngError::BadZlibStream);
     }
-    let mut pixels = Vec::with_capacity(pixels_len);
-    for row in raw.chunks_exact(scanline_bytes) {
-        if row[0] != 0 {
+    if idat.is_empty() {
+        return Err(PngError::BadChunk);
+    }
+    let mut pixels = inflate_stored(&idat, raw_len)?;
+    if pixels.len() != raw_len {
+        return Err(PngError::BadZlibStream);
+    }
+    // Compacta as scanlines no próprio buffer inflado (remove o byte de
+    // filtro de cada linha), sem segunda alocação do tamanho do frame.
+    for row in 0..height as usize {
+        let source = row * scanline_bytes;
+        if pixels[source] != 0 {
             return Err(PngError::UnsupportedFilter);
         }
-        pixels.extend_from_slice(&row[1..]);
+        let target = row * row_bytes;
+        pixels.copy_within(source + 1..source + scanline_bytes, target);
     }
+    pixels.truncate(pixels_len);
     Ok(Rgba8Frame {
         width,
         height,
@@ -269,8 +338,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
 }
 
 /// Infla um stream zlib só de blocos stored, conferindo Adler32.
-fn inflate_stored(stream: &[u8]) -> Result<Vec<u8>, PngError> {
-    if stream.len() < 2 + 5 + 4 || stream[0] != 0x78 || stream[1] & 0x20 != 0 {
+/// Orçamento duplo derivado de `raw_len`: o stream não passa de
+/// `max_idat_len(raw_len)` e a saída nunca passa de `raw_len` — bloco
+/// que estouraria a saída reprova antes de copiar/alocar os bytes.
+fn inflate_stored(stream: &[u8], raw_len: usize) -> Result<Vec<u8>, PngError> {
+    let budget = max_idat_len(raw_len).ok_or(PngError::BadZlibStream)?;
+    if stream.len() < 2 + 5 + 4
+        || stream.len() > budget
+        || stream[0] != 0x78
+        || stream[1] & 0x20 != 0
+    {
         return Err(PngError::BadZlibStream);
     }
     // FCHECK: (CMF*256 + FLG) múltiplo de 31.
@@ -297,6 +374,9 @@ fn inflate_stored(stream: &[u8]) -> Result<Vec<u8>, PngError> {
         if stream.len() - pos < len {
             return Err(PngError::BadZlibStream);
         }
+        // Saída limitada a raw_len: checked_add e rejeição antes de
+        // copiar, capacidade grampeada no orçamento.
+        reserve_within(&mut raw, len, raw_len)?;
         raw.extend_from_slice(&stream[pos..pos + len]);
         pos += len;
         if header == 1 {
