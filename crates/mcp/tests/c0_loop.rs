@@ -11,13 +11,15 @@
 //! produção do MCP, ADR 0010); o C0 prova script no runtime.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_mcp::dispatch_tool;
 use engine_physics::Vec3;
 use engine_runtime::{Runtime, RuntimeWorldConfig};
-use engine_scene::{BodyType, Component, Entity, EntityId, Scene, Shape, Transform};
+use engine_scene::{Entity, Scene};
 use serde_json::{json, Value};
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -55,41 +57,35 @@ impl Fixture {
     }
 }
 
-fn runtime_scene(hero_x: f64) -> Scene {
-    let mut hero = Entity::new(EntityId::from_raw("hero"));
-    hero.transform = Transform {
-        position: [hero_x, 2.0, 0.0],
-        ..Transform::default()
-    };
-    hero.components.push(Component::RigidBody {
-        body_type: BodyType::Dynamic,
-        mass_kg: Some(2.0),
-        physics_material: None,
-        shape: Shape::Sphere { radius: 0.5 },
-        collision_layer: None,
-    });
-    let mut wall = Entity::new(EntityId::from_raw("wall"));
-    wall.transform = Transform {
-        position: [3.0, 0.0, 0.0],
-        ..Transform::default()
-    };
-    wall.components.push(Component::RigidBody {
-        body_type: BodyType::Static,
-        mass_kg: None,
-        physics_material: None,
-        shape: Shape::Box {
-            size: [1.0, 1.0, 1.0],
-        },
-        collision_layer: None,
-    });
-    Scene::from_entities(vec![hero, wall])
-}
-
-fn runtime(hero_x: f64) -> Option<Runtime> {
-    let config = RuntimeWorldConfig::new(1.0 / 60.0, 99)
-        .with_gravity(Vec3::new(0.0, -9.81, 0.0))
-        .with_substeps(4);
-    Runtime::new_with_config(runtime_scene(hero_x), config).ok()
+/// Constrói o `Runtime` a partir dos mesmos arquivos do fixture que o
+/// MCP lê (cena já patchada em disco + `.physics.json`), parseando com
+/// os tipos públicos — nenhuma cena/configuração duplicada à mão.
+/// `dt`/`seed` são os mesmos valores passados ao `physics_step`.
+fn runtime_from_fixture(fixture: &Fixture, dt: f64, seed: u64) -> Option<Runtime> {
+    let root = PathBuf::from(&fixture.dir);
+    let scene_document: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("scenes/main.scene.json")).ok()?)
+            .ok()?;
+    let entities = scene_document
+        .get("entities")?
+        .as_array()?
+        .iter()
+        .map(|entity| serde_json::from_value::<Entity>(entity.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let physics_document: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("world.physics.json")).ok()?).ok()?;
+    let gravity = physics_document.pointer("/world/gravity")?.as_array()?;
+    let gravity = Vec3::new(
+        gravity.first()?.as_f64()?,
+        gravity.get(1)?.as_f64()?,
+        gravity.get(2)?.as_f64()?,
+    );
+    let substeps = u32::try_from(physics_document.pointer("/tick/substeps")?.as_u64()?).ok()?;
+    let config = RuntimeWorldConfig::new(dt, seed)
+        .with_gravity(gravity)
+        .with_substeps(substeps);
+    Runtime::new_with_config(Scene::from_entities(entities), config).ok()
 }
 
 fn leb(out: &mut Vec<u8>, mut value: u32) {
@@ -232,7 +228,7 @@ fn c0_agent_reads_patches_and_simulates_only_through_mcp() {
     assert_eq!(simulated["ticks_simulated"], ticks, "{simulated}");
     assert_eq!(simulated["nan_detected"], false, "{simulated}");
 
-    let runtime = runtime(1.0);
+    let runtime = runtime_from_fixture(&fixture, 1.0 / 60.0, 99);
     assert!(runtime.is_some());
     let Some(mut runtime) = runtime else {
         return;
@@ -269,10 +265,11 @@ fn c0_agent_reads_patches_and_simulates_only_through_mcp() {
 
 #[test]
 fn c0_script_impulse_is_observable_deterministic_and_trap_is_atomic() {
+    let fixture = Fixture::new();
     let ticks = 30;
 
     let run = |script: Option<Vec<u8>>| -> Option<(String, f64)> {
-        let mut runtime = runtime(1.0)?;
+        let mut runtime = runtime_from_fixture(&fixture, 1.0 / 60.0, 99)?;
         if let Some(wasm) = script {
             runtime.attach_script(&wasm).ok()?;
         }
@@ -303,7 +300,7 @@ fn c0_script_impulse_is_observable_deterministic_and_trap_is_atomic() {
     assert!(with_first.1 > without.1);
 
     // Trap após aplicar impulso: nenhum efeito parcial silencioso.
-    let runtime = runtime(1.0);
+    let runtime = runtime_from_fixture(&fixture, 1.0 / 60.0, 99);
     assert!(runtime.is_some());
     let Some(mut runtime) = runtime else {
         return;
@@ -321,4 +318,208 @@ fn c0_script_impulse_is_observable_deterministic_and_trap_is_atomic() {
     assert!(runtime.step().is_err());
     assert_eq!(runtime.tick(), tick_before);
     assert_eq!(runtime.state_hash(), hash_before);
+}
+
+/// Cliente JSON-RPC mínimo sobre o transporte real: spawn do binário
+/// `engine-mcp`, uma linha por mensagem em stdio.
+struct StdioClient {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl StdioClient {
+    fn spawn() -> Option<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_engine-mcp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = BufReader::new(child.stdout.take()?);
+        Some(Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 0,
+        })
+    }
+
+    fn send(&mut self, message: &Value) -> bool {
+        writeln!(self.stdin, "{message}").is_ok() && self.stdin.flush().is_ok()
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Option<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        if !self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        })) {
+            return None;
+        }
+        let mut line = String::new();
+        if self.stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let response: Value = serde_json::from_str(&line).ok()?;
+        assert_eq!(response["jsonrpc"], "2.0", "{response}");
+        assert_eq!(response["id"], id, "{response}");
+        Some(response)
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Option<Value> {
+        let response = self.request("tools/call", json!({"name": name, "arguments": arguments}))?;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        Some(response["result"]["structuredContent"].clone())
+    }
+
+    fn finish(mut self) -> Option<String> {
+        drop(self.stdin);
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        let status = self.child.wait().ok()?;
+        assert!(status.success(), "engine-mcp saiu com {status}");
+        Some(stderr)
+    }
+}
+
+#[test]
+fn c0_loop_over_real_stdio_transport() {
+    let fixture = Fixture::new();
+    let client = StdioClient::spawn();
+    assert!(client.is_some());
+    let Some(mut client) = client else {
+        return;
+    };
+
+    let initialize = client.request(
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "c0-test", "version": "0"}}),
+    );
+    assert!(initialize.is_some());
+    let Some(initialize) = initialize else {
+        return;
+    };
+    assert_eq!(initialize["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(
+        initialize["result"]["serverInfo"]["name"],
+        "ai-native-game-engine"
+    );
+    assert!(client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})));
+
+    let tools = client.request("tools/list", json!({}));
+    assert!(tools.is_some());
+    let Some(tools) = tools else {
+        return;
+    };
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for expected in [
+        "project_validate",
+        "physics_step",
+        "scene_get",
+        "entity_list",
+        "scene_patch",
+    ] {
+        assert!(names.contains(&expected), "{names:?}");
+    }
+
+    let base = |extra: Value| {
+        let mut arguments = json!({
+            "contract_version": 1,
+            "project_path": fixture.dir,
+            "scene_id": "main_hall"
+        });
+        if let (Some(object), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        arguments
+    };
+
+    let list = client.call_tool("entity_list", base(json!({})));
+    assert!(list.is_some());
+    let Some(list) = list else {
+        return;
+    };
+    let ids: Vec<&str> = list["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entity| entity["entity_id"].as_str())
+        .collect();
+    assert_eq!(ids, ["hero", "wall"], "{list}");
+
+    let scene = client.call_tool("scene_get", base(json!({})));
+    assert!(scene.is_some());
+    let Some(scene) = scene else {
+        return;
+    };
+    assert_eq!(scene["revision"], 0, "{scene}");
+    let ir_hash = scene["ir_hash"].clone();
+    assert!(ir_hash.is_string(), "{scene}");
+
+    let patch = client.call_tool(
+        "scene_patch",
+        base(json!({
+            "base_ir_hash": ir_hash,
+            "expected_revision": 0,
+            "idempotency_key": format!("c0-stdio-{}", fixture.dir.trim_start_matches('.')),
+            "operations": [{
+                "op": "set_transform",
+                "entity_id": "hero",
+                "transform": {"position": [1.0, 2.0, 0.0]}
+            }]
+        })),
+    );
+    assert!(patch.is_some());
+    let Some(patch) = patch else {
+        return;
+    };
+    assert_eq!(patch["applied"], true, "{patch}");
+    assert_eq!(patch["new_revision"], 1, "{patch}");
+
+    let simulated = client.call_tool(
+        "physics_step",
+        base(json!({"seed": 99, "dt": 1.0 / 60.0, "ticks": 30})),
+    );
+    assert!(simulated.is_some());
+    let Some(simulated) = simulated else {
+        return;
+    };
+    assert_eq!(simulated["ticks_simulated"], 30, "{simulated}");
+    assert_eq!(simulated["nan_detected"], false, "{simulated}");
+    assert!(simulated["world_state_hash"].is_string(), "{simulated}");
+    let hero = simulated["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entity| entity["entity_id"] == "hero");
+    assert!(hero.is_some(), "{simulated}");
+    if let Some(hero) = hero {
+        assert_eq!(hero["position"][0], 1.0, "{hero}");
+        let y = hero["position"][1].as_f64();
+        assert!(y.is_some_and(|y| y < 2.0), "{hero}");
+    }
+
+    let stderr = client.finish();
+    assert!(stderr.is_some());
+    if let Some(stderr) = stderr {
+        // Uma linha JSON de log por tools/call, sem payload.
+        let calls = stderr.matches("\"event\":\"mcp_tool_call\"").count();
+        assert_eq!(calls, 4, "{stderr}");
+        assert!(stderr.contains("\"ok\":true"), "{stderr}");
+    }
 }

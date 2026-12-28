@@ -3,6 +3,16 @@
 Registro da fatia 3 da issue #69, executado em 2026-12-28 sobre a
 baseline `40dce87` (fatias 1 e 2 mergeadas).
 
+Agente: Muse, executado como subagente dirigido pelo orquestrador
+do projeto — não é um agente externo independente. O setup do
+fixture foi feito pelo próprio agente fora do MCP; depois do setup,
+ler/alterar/simular foi só por tools MCP.
+
+A transcrição bruta completa (entrada, saída e stderr exatos,
+comando, build/versão e hashes sem truncamento) está em
+`c0-execucao-registrada-evidencia.md`, neste mesmo diretório. Este
+documento é o resumo; a evidência auditável é aquele arquivo.
+
 ## Método
 
 - Binário real `engine-mcp` (build debug) dirigido por stdio JSON-RPC
@@ -24,9 +34,9 @@ baseline `40dce87` (fatias 1 e 2 mergeadas).
 |---|---|---|
 | 1 | `initialize` | `protocolVersion 2024-11-05`, servidor `ai-native-game-engine` |
 | 2 | `tools/list` | `project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch` |
-| 3 | `entity_list` (`main_hall`) | `hero` e `wall`, ambos `rigid_body`, revisão 0, `ir_hash sha256:9d901a71…c2a` |
+| 3 | `entity_list` (`main_hall`) | `hero` e `wall`, ambos `rigid_body`, revisão 0, `ir_hash sha256:9d901a7196364e73baf918f3ecb49106fce1bd2ae99c409664c4025336cf0c2a` |
 | 4 | `scene_get` (`main_hall`) | revisão 0, hero em `[0.0, 2.0, 0.0]`, mesmo `ir_hash` |
-| 5 | `scene_patch` (`set_transform` hero → `[1.0, 2.0, 0.0]`, `expected_revision 0`) | `applied: true`, `new_revision: 1`, `changed_files: ["scenes/main.scene.json"]`, `new_ir_hash sha256:0b1474ff…aa` |
+| 5 | `scene_patch` (`set_transform` hero → `[1.0, 2.0, 0.0]`, `expected_revision 0`) | `applied: true`, `new_revision: 1`, `changed_files: ["scenes/main.scene.json"]`, `new_ir_hash sha256:0b1474fffcdec6733cef26a05e5f5abd2e6d8f23e5428371d9093c37294c20aa` |
 | 6 | `scene_get` (`main_hall`) | revisão 1, hero em `[1.0, 2.0, 0.0]` |
 | 7 | `physics_step` (seed 99, dt 1/60, 30 ticks) | `ticks_simulated: 30`, `nan_detected: false`, hero em `[1.0, 0.7635312499999976, 0.0]`, wall em `[3.0, 0.0, 0.0]` |
 
@@ -44,7 +54,10 @@ simulado como ponto até a colisão mínima do C1.
 
 O mesmo loop é provado no CI por `crates/mcp/tests/c0_loop.rs`,
 incluindo igualdade de posições e `world_state_hash` com o `Runtime`
-e o impulso de script determinístico com trap atômico.
+construído a partir dos mesmos arquivos do fixture (cena patchada em
+disco + `.physics.json`), o impulso de script determinístico com
+trap atômico e o loop inteiro atravessando o transporte real
+(spawn do binário `engine-mcp`, JSON-RPC stdio).
 
 ## Onde o agente trava / ambiguidades
 
