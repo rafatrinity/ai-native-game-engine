@@ -417,12 +417,9 @@ pub fn render_bodies_vulkan(
     let vertices = build_vertices(bodies, view);
 
     let (_instance, adapter) = request_fallback_adapter()?;
-    // Cópia texture->buffer de depth exige a feature wgpu correspondente;
-    // sem ela no adapter, o readback de depth reprova na validação.
-    let features = adapter.features() & wgpu::Features::DEPTH_TEXTURE_AND_BUFFER_COPIES;
     let device_descriptor = wgpu::DeviceDescriptor {
         label: Some("engine-render vulkan lavapipe"),
-        required_features: features,
+        required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         ..Default::default()
     };

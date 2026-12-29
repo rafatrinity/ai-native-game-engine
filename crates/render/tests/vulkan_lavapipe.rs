@@ -405,8 +405,12 @@ fn vulkan_graph_depth_occlusion_order_independent() -> Result<(), Box<dyn std::e
     // Gate SSIM da cor contra ela mesma invertida reprova (sanidade) e
     // determinismo: segunda execução idêntica já provada por b.
     let evidence = encode_png(&a.color)?;
-    let path = std::env::var("VULKAN_GRAPH_EVIDENCE_PNG")
-        .unwrap_or_else(|_| "target/vulkan-graph.png".to_owned());
+    let path = std::env::var("VULKAN_GRAPH_EVIDENCE_PNG").unwrap_or_else(|_| {
+        std::env::temp_dir()
+            .join("vulkan-graph.png")
+            .to_string_lossy()
+            .into_owned()
+    });
     std::fs::write(&path, &evidence)?;
     println!("graph color PNG {} bytes em {path}", evidence.len());
     Ok(())
