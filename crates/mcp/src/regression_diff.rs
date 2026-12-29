@@ -102,8 +102,8 @@ const THRESHOLDS: GateThresholds = GateThresholds {
 };
 
 /// Diagnóstico no formato de `error.schema.json`, para as listas
-/// `diagnostics` da resposta e de cada resultado.
-#[allow(clippy::too_many_arguments)]
+/// `diagnostics` da resposta e de cada resultado. `retryable` nasce
+/// `false`; quem pode ser repetido passa por [`retryable`].
 fn diagnostic(
     code: &str,
     severity: &str,
@@ -111,7 +111,6 @@ fn diagnostic(
     json_pointer: Option<&str>,
     message: String,
     suggestion: &str,
-    retryable: bool,
     details: Option<Value>,
 ) -> Value {
     let mut value = json!({
@@ -122,11 +121,17 @@ fn diagnostic(
         "json_pointer": json_pointer,
         "message": message,
         "suggestion": suggestion,
-        "retryable": retryable,
+        "retryable": false,
     });
     if let Some(details) = details {
         value["details"] = details;
     }
+    value
+}
+
+/// Marca um diagnóstico como repetível (falha transitória de IO).
+fn retryable(mut value: Value) -> Value {
+    value["retryable"] = json!(true);
     value
 }
 
@@ -397,7 +402,6 @@ fn too_large_diagnostic(side: &Side, test_id: &str, message: String, details: Va
         None,
         message,
         "Recapture em até 4096 por eixo e 8388608 pixels, com PNG de até 36 MiB.",
-        false,
         Some(details),
     )
 }
@@ -429,16 +433,15 @@ fn load_side(side: &Side, test_id: &str, deadline: &Deadline) -> Result<SideLoad
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SideLoad::Missing),
         Err(e) => {
-            return Ok(SideLoad::Failed(diagnostic(
+            return Ok(SideLoad::Failed(retryable(diagnostic(
                 "INTERNAL_IO_ERROR",
                 "error",
                 Some(&display),
                 None,
                 format!("Falha ao acessar o PNG {} de '{test_id}': {e}", side.name),
                 "Verifique permissões de leitura do projeto.",
-                true,
                 Some(json!({ "side": side.name })),
-            )));
+            ))));
         }
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -452,7 +455,6 @@ fn load_side(side: &Side, test_id: &str, deadline: &Deadline) -> Result<SideLoad
                 side.name
             ),
             "Substitua por arquivo regular dentro do projeto.",
-            false,
             Some(json!({ "side": side.name })),
         )));
     }
@@ -474,16 +476,15 @@ fn load_side(side: &Side, test_id: &str, deadline: &Deadline) -> Result<SideLoad
     let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(e) => {
-            return Ok(SideLoad::Failed(diagnostic(
+            return Ok(SideLoad::Failed(retryable(diagnostic(
                 "INTERNAL_IO_ERROR",
                 "error",
                 Some(&display),
                 None,
                 format!("Falha ao abrir o PNG {} de '{test_id}': {e}", side.name),
                 "Verifique permissões de leitura do projeto.",
-                true,
                 Some(json!({ "side": side.name })),
-            )));
+            ))));
         }
     };
     let mut bytes = Vec::new();
@@ -494,16 +495,15 @@ fn load_side(side: &Side, test_id: &str, deadline: &Deadline) -> Result<SideLoad
             Ok(0) => break,
             Ok(read) => read,
             Err(e) => {
-                return Ok(SideLoad::Failed(diagnostic(
+                return Ok(SideLoad::Failed(retryable(diagnostic(
                     "INTERNAL_IO_ERROR",
                     "error",
                     Some(&display),
                     None,
                     format!("Falha ao ler o PNG {} de '{test_id}': {e}", side.name),
                     "Verifique permissões de leitura do projeto.",
-                    true,
                     Some(json!({ "side": side.name })),
-                )));
+                ))));
             }
         };
         if (bytes.len() + read) as u64 > MAX_PNG_BYTES {
@@ -549,7 +549,6 @@ fn load_side(side: &Side, test_id: &str, deadline: &Deadline) -> Result<SideLoad
                     side.name
                 ),
                 "Gere o PNG com render_capture (ou o encoder da engine) e tente de novo.",
-                false,
                 Some(json!({ "side": side.name, "png_error": error.to_string() })),
             )));
         }
@@ -623,7 +622,6 @@ fn run_test(
                         None,
                         format!("PNG {} de '{test_id}' ausente.", side.name),
                         "Gere o arquivo <test_id>.png nos dois diretórios ou ajuste tests/refs.",
-                        false,
                         Some(json!({ "side": side.name })),
                     )),
                     SideLoad::Failed(d) => diagnostics.push(d),
@@ -652,7 +650,6 @@ fn run_test(
                     candidate_frame.height
                 ),
                 "Recapture baseline e candidato na mesma resolução.",
-                false,
                 Some(json!({
                     "baseline": { "width": baseline_frame.width, "height": baseline_frame.height },
                     "candidate": { "width": candidate_frame.width, "height": candidate_frame.height },
@@ -675,7 +672,6 @@ fn run_test(
                 None,
                 format!("Gate visual C1 aprovado para '{test_id}'."),
                 "Nenhuma ação necessária.",
-                false,
                 Some(json!({
                     "mean_ssim": evidence.ssim,
                     "worst_block_ssim": evidence.worst_block_ssim,
@@ -714,7 +710,6 @@ fn run_test(
                                 f.metric, f.value, f.threshold
                             ),
                             "Recapture baseline e candidato na mesma resolução.",
-                            false,
                             Some(
                                 json!({ "metric": f.metric, "value": f.value, "threshold": f.threshold }),
                             ),
@@ -740,7 +735,6 @@ fn run_test(
                         failure.metric, failure.value, failure.threshold
                     ),
                     "Inspecione o pior bloco/canal em details; corrija a cena ou atualize o golden com revisão explícita.",
-                    false,
                     Some(json!({
                         "metric": failure.metric,
                         "value": failure.value,
@@ -888,7 +882,6 @@ pub(super) fn regression_diff(request: &Value, deadline: &Deadline) -> Result<Va
                         "{invalid_total} arquivo(s) .png com stem fora de stableId não viram teste e reprovam a chamada."
                     ),
                     "Renomeie para <stableId>.png (^[a-z][a-z0-9_-]{0,63}$) ou remova do diretório ref.",
-                    false,
                     Some(json!({
                         "count": invalid_total,
                         "examples": invalid.iter().take(8).collect::<Vec<_>>(),
@@ -936,7 +929,6 @@ pub(super) fn regression_diff(request: &Value, deadline: &Deadline) -> Result<Va
             Some("/tests"),
             "Nenhum teste para comparar: união dos diretórios vazia.".to_owned(),
             "Gere <test_id>.png no baseline/candidato ou informe tests explicitamente.",
-            false,
             None,
         ));
     }
