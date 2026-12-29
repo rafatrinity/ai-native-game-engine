@@ -329,12 +329,77 @@ def _attr_verdict(attr: str) -> tuple[bool, bool]:
     return False, False
 
 
-_MACRO_RULES = re.compile(r"macro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*")
-_MACRO_INVOCATION = re.compile(
-    r"(?:::\s*)?[A-Za-z_][A-Za-z0-9_]*"
-    r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s*!\s*"
-)
 _DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+
+
+def _is_xid_start(char: str) -> bool:
+    # Identificadores Rust seguem Unicode XID (mais "_"); o
+    # isidentifier do Python segue a mesma base XID.
+    return char == "_" or char.isidentifier()
+
+
+def _is_xid_continue(char: str) -> bool:
+    return ("x" + char).isidentifier()
+
+
+def _parse_rust_ident(code: str, index: int) -> tuple[int, str] | None:
+    """Identificador Rust (XID, com prefixo cru r# opcional)."""
+    start = index
+    if code.startswith("r#", index) and index + 2 < len(code):
+        if _is_xid_start(code[index + 2]) and code[index + 2] != "_":
+            start = index + 2
+    if start >= len(code) or not _is_xid_start(code[start]):
+        return None
+    end = start + 1
+    while end < len(code) and _is_xid_continue(code[end]):
+        end += 1
+    return end, code[start:end]
+
+
+def _skip_ws(code: str, index: int) -> int:
+    while index < len(code) and code[index].isspace():
+        index += 1
+    return index
+
+
+def _macro_delimiter_at(code: str, index: int) -> int | None:
+    """Posição do delimitador se há macro em index, senão None.
+
+    Cobre macro_rules! nome (nome XID qualquer) e invocação por
+    caminho simples (segmentos XID separados por ::, com :: inicial
+    opcional), sempre seguidos de token tree delimitado."""
+    cursor = index
+    if code.startswith("::", cursor):
+        cursor = _skip_ws(code, cursor + 2)
+    parsed = _parse_rust_ident(code, cursor)
+    if parsed is None:
+        return None
+    cursor, name = parsed
+    if name == "macro_rules":
+        cursor = _skip_ws(code, cursor)
+        if cursor >= len(code) or code[cursor] != "!":
+            return None
+        cursor = _skip_ws(code, cursor + 1)
+        parsed = _parse_rust_ident(code, cursor)
+        if parsed is None:
+            return None
+        cursor = _skip_ws(code, parsed[0])
+    else:
+        while True:
+            ahead = _skip_ws(code, cursor)
+            if not code.startswith("::", ahead):
+                cursor = ahead
+                break
+            parsed = _parse_rust_ident(code, _skip_ws(code, ahead + 2))
+            if parsed is None:
+                return None
+            cursor = parsed[0]
+        if cursor >= len(code) or code[cursor] != "!":
+            return None
+        cursor = _skip_ws(code, cursor + 1)
+    if cursor < len(code) and code[cursor] in _DELIMITERS:
+        return cursor
+    return None
 
 
 def _blank_macro_token_trees(code: str, rel: str) -> str:
@@ -350,20 +415,22 @@ def _blank_macro_token_trees(code: str, rel: str) -> str:
     size = len(code)
     index = 0
     while index < size:
-        if not (code[index].isalpha() or code[index] == "_"):
-            index += 1
-            continue
-        if index and (code[index - 1].isalnum() or code[index - 1] == "_"):
-            index += 1
-            continue
-        match = _MACRO_RULES.match(code, index) or _MACRO_INVOCATION.match(
-            code, index
+        starts_ident = _is_xid_start(code[index]) or code.startswith(
+            "::", index
         )
-        if not match or match.end() >= size or code[match.end()] not in _DELIMITERS:
-            index = match.end() if match else index + 1
+        if not starts_ident:
+            index += 1
             continue
-        stack = [_DELIMITERS[code[match.end()]]]
-        cursor = match.end() + 1
+        if index and _is_xid_continue(code[index - 1]):
+            index += 1
+            continue
+        delimiter = _macro_delimiter_at(code, index)
+        if delimiter is None:
+            parsed = _parse_rust_ident(code, index)
+            index = parsed[0] if parsed else index + 1
+            continue
+        stack = [_DELIMITERS[code[delimiter]]]
+        cursor = delimiter + 1
         while cursor < size and stack:
             char = code[cursor]
             if char in _DELIMITERS:
@@ -418,10 +485,43 @@ def _attribute_groups(code: str) -> list[tuple[list[str], int]]:
         index = cursor
 
 
-_FN_AFTER_ATTRS = re.compile(
-    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
-    r"fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\("
-)
+def _plain_fn_after_attrs(code: str, index: int) -> bool:
+    """fn comum (visibilidade opcional) com nome XID e parâmetros.
+
+    Só essa forma é executável pelo harness nativo de testes:
+    async/unsafe/const/extern mudam chamada ou retorno e não
+    contam como evidência, mesmo sob #[test]."""
+    cursor = index
+    parsed = _parse_rust_ident(code, cursor)
+    if parsed is not None and parsed[1] == "pub":
+        ahead = _skip_ws(code, parsed[0])
+        if ahead < len(code) and code[ahead] == "(":
+            depth = 0
+            while ahead < len(code):
+                if code[ahead] == "(":
+                    depth += 1
+                elif code[ahead] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        ahead += 1
+                        break
+                ahead += 1
+            else:
+                return False
+        if ahead == parsed[0]:
+            return False
+        cursor = _skip_ws(code, ahead)
+        parsed = _parse_rust_ident(code, cursor)
+    if parsed is None or parsed[1] != "fn":
+        return False
+    cursor = parsed[0]
+    if cursor >= len(code) or not code[cursor].isspace():
+        return False
+    parsed = _parse_rust_ident(code, _skip_ws(code, cursor))
+    if parsed is None:
+        return False
+    cursor = _skip_ws(code, parsed[0])
+    return cursor < len(code) and code[cursor] == "("
 
 
 def _check_rust_test(root: Path, rel: str) -> bool:
@@ -430,7 +530,7 @@ def _check_rust_test(root: Path, rel: str) -> bool:
         return False
     code = _blank_macro_token_trees(_strip_rust_non_code(text, rel), rel)
     for attrs, after in _attribute_groups(code):
-        if not _FN_AFTER_ATTRS.match(code, after):
+        if not _plain_fn_after_attrs(code, after):
             continue
         verdicts = [_attr_verdict(attr) for attr in attrs]
         if any(is_test for is_test, _ in verdicts) and not any(

@@ -313,6 +313,67 @@ class DocsFactsTest(unittest.TestCase):
                     docs_facts.check_docs(root)
                 self.assertIn("collision_parity.rs", str(ctx.exception))
 
+    def test_non_plain_fn_test_attribute_does_not_count(self) -> None:
+        # O harness nativo só executa fn comum: qualificadores que
+        # mudam a forma de chamada/retorno não são evidência.
+        cases = [
+            "#[test]\nasync fn fake() {}\n",
+            "#[test]\npub async fn fake() {}\n",
+            "#[test]\nunsafe fn fake() {}\n",
+            "#[test]\nasync unsafe fn fake() {}\n",
+            "#[test]\nconst fn fake() {}\n",
+            "#[test]\nconst unsafe fn fake() {}\n",
+            '#[test]\nextern "C" fn fake() {}\n',
+            "#[test]\nextern fn fake() {}\n",
+        ]
+        for content in cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("collision_parity.rs", str(ctx.exception))
+
+    def test_unicode_macro_names_do_not_count_but_unicode_fn_does(self) -> None:
+        # Identificadores Rust são Unicode XID: macro com nome
+        # Unicode continua sendo macro (token tree apagado), e fn
+        # real com nome Unicode continua sendo teste executável.
+        fake_cases = [
+            "macro_rules! geração { () => { #[test] fn fake() {} } }\n",
+            "macro_rules! geração { () => { #[test] fn fake() {} } }\n"
+            "geração!();\n",
+            "geração! { #[test] fn fake() {} }\n",
+            "crate::geração! { #[test] fn fake() {} }\n",
+            "macro_rules! α { () => { #[test] fn fake() {} } }\n",
+            "变量! { #[test] fn fake() {} }\n",
+            "ge\u0301n! { #[test] fn fake() {} }\n",
+        ]
+        for content in fake_cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("collision_parity.rs", str(ctx.exception))
+        real_cases = [
+            "#[test]\nfn válido() {}\n",
+            "#[test]\nfn 变量() {}\n",
+            "#[test]\nfn ge\u0301n() {}\n",
+            "geração! { #[test] fn fake() {} }\n"
+            "#[test]\nfn válido() {}\n",
+        ]
+        for content in real_cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                self.assertEqual(docs_facts.check_docs(root), [])
+
     def test_real_test_beside_macro_or_namespaced_attr_passes(self) -> None:
         cases = [
             "macro_rules! gen { () => { #[test] fn fake() {} } }\n"
