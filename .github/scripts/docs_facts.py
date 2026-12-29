@@ -6,7 +6,10 @@ Fatos derivados do repositório, nunca de constante neste script:
 - ferramentas MCP implementadas (`list_tools`) e declaradas sem
   implementação (dispatch) em `crates/mcp/src/lib.rs`;
 - ferramentas do contrato (pares request/response em `schemas/mcp/v1/`);
-- ADRs presentes em `docs/adr/`.
+- ADRs presentes em `docs/adr/`, conjunto completo e contínuo desde 0001;
+- estado C0/C1 derivado das evidências versionadas declaradas abaixo
+  (execução registrada + teste do loop; golden PNG + paridade de colisão
+  + doc do gate visual) — afirmação de fechamento sem evidência reprova.
 
 Os docs auditados declaram esses fatos em prosa; divergência, declaração
 ausente ou fonte ilegível reprova nomeando o fato (fail-closed).
@@ -50,6 +53,7 @@ def derive_facts(root: Path) -> dict:
     if not members:
         raise FactError("workspace sem crates declaradas")
 
+    workspace_deps = workspace.get("workspace", {}).get("dependencies", {})
     crates: dict[str, str] = {}  # diretório -> nome do pacote
     edges: set[tuple[str, str]] = set()  # pacote -> pacote (produção)
     for member in members:
@@ -60,9 +64,16 @@ def derive_facts(root: Path) -> dict:
         except (KeyError, TypeError, tomllib.TOMLDecodeError) as exc:
             raise FactError(f"manifest ilegível {manifest_rel}: {exc}") from exc
         crates[member.removeprefix("crates/")] = package
-        for key, dep in manifest.get("dependencies", {}).items():
-            if isinstance(dep, dict) and "path" in dep:
-                edges.add((package, dep.get("package", key)))
+        tables = [manifest.get("dependencies", {})]
+        for target in manifest.get("target", {}).values():
+            if isinstance(target, dict):
+                tables.append(target.get("dependencies", {}))
+        for table in tables:
+            for key, dep in table.items():
+                if isinstance(dep, dict) and dep.get("workspace") is True:
+                    dep = workspace_deps.get(key, {})
+                if isinstance(dep, dict) and "path" in dep:
+                    edges.add((package, dep.get("package", key)))
     packages = set(crates.values())
     for source, target in edges:
         if target not in packages:
@@ -86,12 +97,13 @@ def derive_facts(root: Path) -> dict:
     schema_dir = root / "schemas/mcp/v1"
     if not schema_dir.is_dir():
         raise FactError("schemas/mcp/v1 ausente")
-    contract = set()
-    for schema in schema_dir.glob("*.request.schema.json"):
-        name = schema.name.removesuffix(".request.schema.json").replace("-", "_")
-        if not (schema_dir / f"{schema.name.replace('.request.', '.response.')}").is_file():
-            raise FactError(f"schema sem par response: {schema.name}")
-        contract.add(name)
+    requests = {s.name.removesuffix(".request.schema.json") for s in schema_dir.glob("*.request.schema.json")}
+    responses = {s.name.removesuffix(".response.schema.json") for s in schema_dir.glob("*.response.schema.json")}
+    for orphan in sorted(requests - responses):
+        raise FactError(f"schema sem par response: {orphan}.request.schema.json")
+    for orphan in sorted(responses - requests):
+        raise FactError(f"schema sem par request: {orphan}.response.schema.json")
+    contract = {name.replace("-", "_") for name in requests}
     if set(implemented) | set(not_implemented) != contract:
         raise FactError(
             "código e schemas divergem: "
@@ -100,9 +112,31 @@ def derive_facts(root: Path) -> dict:
         )
 
     adr_dir = root / "docs/adr"
-    adrs = sorted(p.name[:4] for p in adr_dir.glob("[0-9][0-9][0-9][0-9]-*.md"))
-    if not adrs:
+    adr_ids = [int(p.name[:4]) for p in adr_dir.glob("[0-9][0-9][0-9][0-9]-*.md")]
+    if not adr_ids:
         raise FactError("nenhum ADR em docs/adr/")
+    if len(set(adr_ids)) != len(adr_ids):
+        raise FactError(f"IDs de ADR duplicados: {sorted(adr_ids)}")
+    missing = [f"{i:04d}" for i in range(1, max(adr_ids) + 1) if i not in adr_ids]
+    if missing:
+        raise FactError(f"ADR intermediário ausente: {', '.join(missing)}")
+    milestones = {
+        "C0": all(
+            (root / rel).is_file()
+            for rel in (
+                "docs/architecture/c0-execucao-registrada.md",
+                "crates/mcp/tests/c0_loop.rs",
+            )
+        ),
+        "C1": all(
+            (root / rel).is_file()
+            for rel in (
+                "crates/render/tests/golden/c1_caixa_no_chao.png",
+                "crates/mcp/tests/collision_parity.rs",
+                "docs/architecture/07-visual-gate.md",
+            )
+        ),
+    }
     return {
         "crates": crates,
         "packages": packages,
@@ -110,7 +144,8 @@ def derive_facts(root: Path) -> dict:
         "implemented": implemented,
         "not_implemented": not_implemented,
         "contract": contract,
-        "adr_max": adrs[-1],
+        "adr_max": f"{max(adr_ids):04d}",
+        "milestones": milestones,
     }
 
 
@@ -159,13 +194,65 @@ def check_docs(root: Path, overrides: dict[str, str] | None = None) -> list[str]
             True,
         )
 
+
+    # Identidade, não só contagem: conjuntos declarados == fontes reais.
+    def expect_set(doc: str, pattern: str, expected: set, fact: str):
+        match = re.search(pattern, texts[doc], re.S)
+        if not match:
+            errors.append(f"{DOCS[doc]}: identidade ausente ({fact})")
+            return
+        declared = set(re.findall(r"`([a-z][a-z0-9_-]*)`", match.group(1)))
+        if declared != expected:
+            errors.append(
+                f"{DOCS[doc]}: identidade de {fact} declara {sorted(declared)}, "
+                f"código diz {sorted(expected)}"
+            )
+
+    for doc in ("README.md", "SECURITY.md", "home"):
+        expect_set(doc, r"\d+ crates[^()]*\(([^)]*)\)", facts["packages"], "crates")
+    for doc in ("README.md", "overview", "home"):
+        expect_set(
+            doc,
+            r"\d+ implementadas\s*\(([^)]*)\)",
+            set(facts["implemented"]),
+            "ferramentas implementadas",
+        )
+        expect_set(
+            doc,
+            r"\d+ declaradas sem implementação\s*\(([^)]*)\)",
+            set(facts["not_implemented"]),
+            "ferramentas declaradas sem implementação",
+        )
+
+    # Estado C0/C1: afirmação de fechamento exige evidência versionada,
+    # e evidência presente exige a afirmação nas superfícies de status.
+    claims = {
+        "README.md": r"C0 e C1 fechados",
+        "SECURITY.md": r"C0/C1 fechados",
+        "home": r"C0 e C1 fechados",
+        "overview": r"C0 fechado.*C1 fechado",
+    }
+    for doc, pattern in claims.items():
+        claimed = re.search(pattern, texts[doc], re.S) is not None
+        for name, evidenced in facts["milestones"].items():
+            if claimed and not evidenced:
+                errors.append(
+                    f"{DOCS[doc]}: afirma {name} fechado sem evidência versionada"
+                )
+            if evidenced and not claimed:
+                errors.append(
+                    f"{DOCS[doc]}: evidência de {name} existe, afirmação ausente"
+                )
+
     # Overview: bullets de crates == workspace; planejados não existem ainda.
     overview = texts["overview"]
-    bullet_dirs = set(re.findall(r"^- `crates/([a-z]+)`", overview, re.M))
-    if bullet_dirs != set(facts["crates"]):
+    bullets = dict(
+        re.findall(r"^- `crates/([a-z]+)` \(`(engine-[a-z]+)`\)", overview, re.M)
+    )
+    if bullets != facts["crates"]:
         errors.append(
-            "overview: bullets de crates "
-            f"{sorted(bullet_dirs)} != workspace {sorted(facts['crates'])}"
+            "overview: bullets de crates (diretório -> pacote) "
+            f"{sorted(bullets.items())} != workspace {sorted(facts['crates'].items())}"
         )
     planned = re.search(r"### Módulos planejados.*?\n(.*?)\n\n- `crates/", overview, re.S)
     if not planned:
@@ -183,6 +270,11 @@ def check_docs(root: Path, overrides: dict[str, str] | None = None) -> list[str]
     else:
         graph_text = graph.group(1)
     nodes = dict(re.findall(r'([A-Z]+)\["(engine-[a-z]+)<br/>', graph_text))
+    if set(nodes.values()) != facts["packages"]:
+        errors.append(
+            "overview: nós do grafo "
+            f"{sorted(nodes.values())} != crates {sorted(facts['packages'])}"
+        )
     declared_edges = set()
     for source, target in re.findall(r"^\s+([A-Z]+) --> ([A-Z]+)$", graph_text, re.M):
         if source not in nodes or target not in nodes:

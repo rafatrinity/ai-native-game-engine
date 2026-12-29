@@ -1,6 +1,6 @@
 # AI-Native Cloud Game Engine
 
-> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 10 crates, fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 5 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`).
+> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 10 crates (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`), fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 5 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`) e 4 declaradas sem implementação (`shader_check`, `render_capture`, `regression_diff`, `export_build`).
 
 Motor de jogos próprio de alta fidelidade gráfica (**ray tracing, física determinística, shaders via IR único e assets PBR/glTF**), projetado desde o início para a arquitetura final: **operado por agentes de IA na nuvem**, dirigido por interface web leve (inclusive no celular) e capaz de exportar **jogos nativos standalone** sem dependência de streaming no produto final.
 

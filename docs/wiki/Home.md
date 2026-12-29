@@ -10,8 +10,9 @@
 > [!IMPORTANT]
 > **Status atual:** C0 e C1 fechados — loop vertical só-MCP provado (#69)
 > e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com
-> 10 crates implementadas, ADRs 0001–0011 e gates mecânicos de CI ativos.
-> Contrato MCP v1 com 9 ferramentas declaradas, 5 implementadas.
+> 10 crates implementadas (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`), ADRs 0001–0011 e gates mecânicos de CI ativos.
+> Contrato MCP v1 com 9 ferramentas declaradas, 5 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`)
+> e 4 declaradas sem implementação (`shader_check`, `render_capture`, `regression_diff`, `export_build`).
 > **Fonte da verdade:** esta Wiki é sincronizada automaticamente a partir de
 > `docs/` na branch `main`. Não edite páginas diretamente pela interface web
 > da Wiki — a próxima sincronização sobrescreve. (Foi assim que os diagramas

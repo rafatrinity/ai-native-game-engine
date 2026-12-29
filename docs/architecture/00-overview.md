@@ -107,7 +107,7 @@ MCP×runtime e script WASM no runtime. C1 fechado (#70): colisão mínima
 dinâmico×estático, gate visual por janela/canal e golden PNG em CPU.
 Contrato MCP v1 com 9 ferramentas declaradas e 5 implementadas
 (`project_validate`, `physics_step`, `scene_get`, `entity_list`,
-`scene_patch`); ADRs 0001–0011.
+`scene_patch`) e 4 declaradas sem implementação (`shader_check`, `render_capture`, `regression_diff`, `export_build`); ADRs 0001–0011.
 
 A política de fronteiras entre crates (arestas proibidas e isolamento do
 núcleo) tem fonte única em `architecture/crate-boundaries.json`, lida pelo
