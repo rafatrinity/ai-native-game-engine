@@ -25,6 +25,7 @@ use engine_physics::{
 };
 use serde_json::{json, Value};
 
+mod render_capture;
 mod scene_patch;
 mod shader_check;
 
@@ -53,6 +54,10 @@ const SHADER_REQUEST: &str =
     include_str!("../../../schemas/mcp/v1/shader-check.request.schema.json");
 const SHADER_RESPONSE: &str =
     include_str!("../../../schemas/mcp/v1/shader-check.response.schema.json");
+const RENDER_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/render-capture.request.schema.json");
+const RENDER_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/render-capture.response.schema.json");
 const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
 const IR_SCENE: &str = include_str!("../../../schemas/ir/v1/scene.schema.json");
 
@@ -141,6 +146,18 @@ impl Deadline {
     /// compilação (fatia 1 da #91).
     fn remaining(&self) -> Duration {
         self.end.saturating_duration_since(Clock::now())
+    }
+
+    /// Deadline com teto adicional: `min(restante, cap)` a partir de
+    /// agora. O `render_capture` usa `capped(30 s)` para o deadline
+    /// efetivo ser `min(timeout_ms, 30 s, restante da chamada)` mesmo
+    /// quando a request pede `timeout_ms` maior que o teto interno.
+    fn capped(&self, cap: Duration) -> Self {
+        Self {
+            end: self.end.min(Clock::now() + cap),
+            #[cfg(test)]
+            check_hook: self.check_hook.clone(),
+        }
     }
 
     fn check(&self) -> Result<(), ToolError> {
@@ -253,6 +270,8 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         ENTITY_LIST_RESPONSE,
         SHADER_REQUEST,
         SHADER_RESPONSE,
+        RENDER_REQUEST,
+        RENDER_RESPONSE,
         IR_COMMON,
         IR_SCENE,
     ] {
@@ -325,7 +344,8 @@ pub fn list_tools() -> Value {
         {"name":"scene_get","description":"Lê uma cena validada com entidades, revisão global e hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SCENE_GET_REQUEST).unwrap_or(Value::Null)},
         {"name":"entity_list","description":"Lista resumidamente as entidades de uma cena validada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(ENTITY_LIST_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)},
-        {"name":"shader_check","description":"Compila um shader Slang do projeto (entry main, stage fragment) para SPIR-V e devolve bindings/hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SHADER_REQUEST).unwrap_or(Value::Null)}
+        {"name":"shader_check","description":"Compila um shader Slang do projeto (entry main, stage fragment) para SPIR-V e devolve bindings/hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SHADER_REQUEST).unwrap_or(Value::Null)},
+        {"name":"render_capture","description":"Captura o pass color da cena no raster CPU determinístico e grava o PNG em artifacts/render/ do projeto; passes de debug são diagnóstico estruturado.","inputSchema":serde_json::from_str::<Value>(RENDER_REQUEST).unwrap_or(Value::Null)}
     ]})
 }
 
@@ -338,9 +358,9 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         "entity_list" => (ENTITY_LIST_REQUEST, ENTITY_LIST_RESPONSE),
         "scene_patch" => (PATCH_REQUEST, PATCH_RESPONSE),
         "shader_check" => (SHADER_REQUEST, SHADER_RESPONSE),
-        "render_capture" | "regression_diff" | "export_build" => {
+        "render_capture" => (RENDER_REQUEST, RENDER_RESPONSE),
+        "regression_diff" | "export_build" => {
             let code = match name {
-                "render_capture" => "RENDER_NOT_IMPLEMENTED",
                 "regression_diff" => "REGRESSION_NOT_IMPLEMENTED",
                 _ => "EXPORT_NOT_IMPLEMENTED",
             };
@@ -377,6 +397,7 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         "entity_list" => entity_list(&request, &deadline),
         "scene_patch" => scene_patch::scene_patch(&request, &deadline),
         "shader_check" => shader_check::shader_check(&request, &deadline),
+        "render_capture" => render_capture::render_capture(&request, &deadline),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
             "Ferramenta desconhecida.",
@@ -2592,10 +2613,11 @@ mod tests {
                 "scene_get",
                 "entity_list",
                 "scene_patch",
-                "shader_check"
+                "shader_check",
+                "render_capture"
             ]
         );
-        for name in ["render_capture", "regression_diff", "export_build"] {
+        for name in ["regression_diff", "export_build"] {
             let error = dispatch_tool(name, json!({})).err().unwrap_or(Value::Null);
             assert!(error["code"]
                 .as_str()
@@ -2926,14 +2948,13 @@ mod tests {
         assert_eq!(values[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(
             values[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(6)
+            Some(7)
         );
         assert_eq!(values[2]["result"]["isError"], true);
     }
     #[test]
     fn unimplemented_tools_use_their_namespace() {
         for (name, code) in [
-            ("render_capture", "RENDER_NOT_IMPLEMENTED"),
             ("regression_diff", "REGRESSION_NOT_IMPLEMENTED"),
             ("export_build", "EXPORT_NOT_IMPLEMENTED"),
         ] {

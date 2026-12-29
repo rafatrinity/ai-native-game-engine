@@ -405,6 +405,7 @@ dependencies = [
  "engine-core",
  "engine-ir",
  "engine-physics",
+ "engine-render",
  "engine-runtime",
  "engine-scene",
  "engine-shaders",

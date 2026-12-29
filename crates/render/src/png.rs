@@ -53,6 +53,9 @@ pub enum PngError {
     BadZlibStream,
     /// Linha com filtro diferente de 0 (fora do subconjunto).
     UnsupportedFilter,
+    /// Checkpoint cooperativo pediu interrupção (deadline do chamador);
+    /// nenhum PNG parcial é devolvido.
+    Cancelled,
 }
 
 impl std::fmt::Display for PngError {
@@ -64,6 +67,7 @@ impl std::fmt::Display for PngError {
             Self::UnsupportedFormat => "png: formato fora do subconjunto RGBA 8-bit",
             Self::BadZlibStream => "png: stream zlib inválido ou Adler32 divergente",
             Self::UnsupportedFilter => "png: filtro de linha fora do subconjunto (só 0)",
+            Self::Cancelled => "png: cancelado por checkpoint",
         };
         write!(f, "{message}")
     }
@@ -73,9 +77,8 @@ impl std::error::Error for PngError {}
 /// CRC32 IEEE (polinômio 0xEDB88320), bit a bit: lento e óbvio, suficiente
 /// para frames de gate. Incremental sobre duas fatias (tipo + dados do
 /// chunk) para nunca copiar um chunk hostil só para conferir o CRC.
-fn crc32_parts(first: &[u8], second: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in first.iter().chain(second) {
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
             crc = if crc & 1 != 0 {
@@ -85,7 +88,11 @@ fn crc32_parts(first: &[u8], second: &[u8]) -> u32 {
             };
         }
     }
-    !crc
+    crc
+}
+
+fn crc32_parts(first: &[u8], second: &[u8]) -> u32 {
+    !crc32_update(crc32_update(0xFFFF_FFFF, first), second)
 }
 
 /// Tamanho máximo legítimo do stream IDAT para `raw_len` bytes de
@@ -123,12 +130,16 @@ fn reserve_within(buffer: &mut Vec<u8>, additional: usize, limit: usize) -> Resu
 
 /// Adler32 do stream zlib.
 fn adler32(bytes: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+    let (a, b) = adler32_update((1, 0), bytes);
+    (b << 16) | a
+}
+
+fn adler32_update((mut a, mut b): (u32, u32), bytes: &[u8]) -> (u32, u32) {
     for &byte in bytes {
         a = (a + u32::from(byte)) % 65_521;
         b = (b + a) % 65_521;
     }
-    (b << 16) | a
+    (a, b)
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -138,11 +149,50 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32_parts(kind, data).to_be_bytes());
 }
 
+/// Como [`write_chunk`], mas CRC e cópia em blocos com checkpoint entre
+/// eles: chunk grande (IDAT de dezenas de MiB) não vira unidade
+/// não-interrompível. Bytes idênticos aos de [`write_chunk`].
+fn write_chunk_cancellable(
+    out: &mut Vec<u8>,
+    kind: &[u8; 4],
+    data: &[u8],
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<(), PngError> {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    let mut crc = crc32_update(0xFFFF_FFFF, kind);
+    for block in data.chunks(64 * 1024) {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
+        crc = crc32_update(crc, block);
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+    Ok(())
+}
+
 /// Codifica o frame como PNG RGBA 8-bit determinístico (ver módulo).
 ///
 /// # Errors
 /// [`PngError::InvalidFrame`] em frame malformado ou dimensão zero.
 pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
+    encode_png_cancellable(frame, &mut || true)
+}
+
+/// Como [`encode_png`], mas consultando `checkpoint` cooperativamente em
+/// blocos (scanlines, blocos stored, Adler32 e CRC/cópia dos chunks):
+/// retornar `false` interrompe com [`PngError::Cancelled`], sem PNG
+/// parcial. É como o chamador impõe deadline sem o núcleo ler relógio.
+/// Sem cancelamento, os bytes são idênticos aos de [`encode_png`].
+///
+/// # Errors
+/// [`PngError::InvalidFrame`] em frame malformado ou dimensão zero;
+/// [`PngError::Cancelled`] se o checkpoint interromper.
+pub fn encode_png_cancellable(
+    frame: &Rgba8Frame,
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<Vec<u8>, PngError> {
     if frame.width == 0
         || frame.height == 0
         || frame.width > MAX_PNG_DIMENSION
@@ -162,7 +212,10 @@ pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
     }
     // Scanlines com byte de filtro 0 antes de cada linha.
     let mut raw = Vec::with_capacity(raw_len);
-    for row in frame.pixels.chunks_exact(row_bytes) {
+    for (index, row) in frame.pixels.chunks_exact(row_bytes).enumerate() {
+        if index % 16 == 0 && !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
         raw.push(0);
         raw.extend_from_slice(row);
     }
@@ -174,6 +227,9 @@ pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
         idat.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
     }
     while let Some(block) = chunks.next() {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
         let last = chunks.peek().is_none();
         idat.push(u8::from(last));
         let len = block.len() as u16;
@@ -181,7 +237,14 @@ pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
         idat.extend_from_slice(&(!len).to_le_bytes());
         idat.extend_from_slice(block);
     }
-    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut adler = (1u32, 0u32);
+    for block in raw.chunks(64 * 1024) {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
+        adler = adler32_update(adler, block);
+    }
+    idat.extend_from_slice(&((adler.1 << 16) | adler.0).to_be_bytes());
 
     let mut png = Vec::new();
     png.extend_from_slice(&SIGNATURE);
@@ -191,7 +254,7 @@ pub fn encode_png(frame: &Rgba8Frame) -> Result<Vec<u8>, PngError> {
     // bit depth 8, color type 6 (RGBA), compressão/filtro/interlace 0.
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     write_chunk(&mut png, b"IHDR", &ihdr);
-    write_chunk(&mut png, b"IDAT", &idat);
+    write_chunk_cancellable(&mut png, b"IDAT", &idat, checkpoint)?;
     write_chunk(&mut png, b"IEND", &[]);
     Ok(png)
 }

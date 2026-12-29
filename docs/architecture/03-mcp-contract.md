@@ -19,15 +19,16 @@ versão maior + ADR, como no IR.
 | `scene_patch` | `scene-patch.request` | `scene-patch.response` | Escrita atômica com controle otimista e idempotência. |
 | `shader_check` | `shader-check.request` | `shader-check.response` | Leitura: compila Slang para os targets e devolve bindings/hashes. |
 | `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `world_state_hash`/`simulation_result_hash` (e `state_hash` deprecated). |
-| `render_capture` | `render-capture.request` | `render-capture.response` | Render headless com passes de debug; detecta black-frame. |
+| `render_capture` | `render-capture.request` | `render-capture.response` | Captura headless CPU do pass `color` (PNG no projeto); passes de debug são diagnóstico; detecta black-frame. |
 | `regression_diff` | `regression-diff.request` | `regression-diff.response` | Compara baseline (golden) × candidato: SSIM/LPIPS e state hash. |
 | `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
 
-Implementadas e expostas em `tools/list` (6): `project_validate`,
-`physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`.
+Implementadas e expostas em `tools/list` (7): `project_validate`,
+`physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`,
+`render_capture`.
 
-Declaradas no contrato e ainda não implementadas (3), fora de `tools/list` e com erro
-estruturado ao chamar: `render_capture`, `regression_diff`, `export_build`.
+Declaradas no contrato e ainda não implementadas (2), fora de `tools/list` e com erro
+estruturado ao chamar: `regression_diff`, `export_build`.
 
 ## Atomicidade, idempotência e concorrência
 
@@ -46,11 +47,15 @@ estruturado ao chamar: `render_capture`, `regression_diff`, `export_build`.
   resultado original sem reaplicar; mesma chave com payload diferente é
   `INTERNAL_IDEMPOTENCY_KEY_REUSE` (`retryable: false`).
 - **Leituras** (`project_validate`, `scene_get`, `entity_list`,
-  `shader_check`, `physics_step`, `render_capture`, `regression_diff`)
-  não mutam o projeto e podem rodar em paralelo. Escritas no mesmo
-  projeto são serializadas pelo servidor.
-- **Determinismo:** `physics_step` e `render_capture` exigem seed explícita
-  quando há simulação/amostragem; `dt` é fixo por request, nunca variável.
+  `shader_check`, `physics_step`, `regression_diff`) não mutam o projeto
+  e podem rodar em paralelo. Escritas no mesmo projeto são serializadas
+  pelo servidor. `render_capture` é leitura da cena com escrita do
+  artefato PNG em `artifacts/render/` (ver seção própria): não muta
+  documentos IR, mas grava arquivo no projeto.
+- **Determinismo:** `physics_step` exige seed explícita; `dt` é fixo por
+  request, nunca variável. `render_capture` é função pura de
+  cena+resolução (mesmo PNG e mesmo sha256); `seed` é aceita e não
+  altera o raster estático.
 - **Orçamento e timeout:** requests caras aceitam `budget`
   (`max_cost_usd`, `max_gpu_minutes`) e `timeout_ms`. Estourar orçamento é
   `BUDGET_EXCEEDED` antes de gastar; timeout é `INTERNAL_TIMEOUT`
@@ -145,6 +150,95 @@ convenções que ele não expressa são estas, registradas na #91:
   lock inter-processo ou abertura por descritor com `openat2`, decisão
   de arquitetura própria, não desta fatia.
 
+## Captura de render (`render_capture`, issue #91 fatia 2)
+
+Captura determinística do pass `color` sobre o raster CPU de
+`engine-render` (o MCP é composition root e depende dele; a aresta
+`mcp -> render` já era permitida pela política de fronteiras —
+`forbidden_edges.mcp` só contém `export` — e entra sem afrouxar
+fronteira alguma). Sem GPU. O schema v1 não mudou; as convenções que
+ele não expressa são estas:
+
+- **Vista derivada da câmera:** ortográfica sobre o plano XY, centrada
+  na posição declarada da entidade `camera_entity` (que precisa existir
+  na cena; ausência é erro de ferramenta `RENDER_CAMERA_NOT_FOUND`),
+  com extensão vertical fixa de 10 metros — a largura em metros deriva
+  do aspect da resolução pedida. Rotação, projeção e FOV/`ortho_size`
+  da câmera e a cadeia de `parent` não são compostos nesta fatia: as
+  posições são as declaradas, como no `physics_step`. Entidade nomeada
+  sem componente `camera` captura mesmo assim, com warning
+  `RENDER_CAMERA_COMPONENT_MISSING` — nunca em silêncio.
+- **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula
+  viram AABB pela mesma conversão do C1 (`shape_half_extents`),
+  meia-extensões multiplicadas por `|scale|`; pintados estáticos →
+  cinemáticos → dinâmicos, desempate por id (dinâmico sobre estático,
+  como no golden do C1; cinemático usa a cor de dinâmico). Rotação não
+  entra no AABB. `mesh_renderer` sem `rigid_body`/`shape` e shape
+  `mesh` não têm extensão conhecida: warning
+  `RENDER_ENTITY_NOT_DRAWN`/`RENDER_SHAPE_UNSUPPORTED` e a entidade não
+  é desenhada — nunca fingida. Shape/transform inválidos são erro
+  `RENDER_INVALID_ENTITY`/`RENDER_INVALID_TRANSFORM`.
+- **Passes:** só `color` tem produtor CPU. `albedo`, `normal`, `depth`,
+  `roughness`, `metallic` e `motion` retornam um diagnóstico
+  `RENDER_PASS_NOT_SUPPORTED` por pass (com `details.pass`), sem imagem
+  fingida nem descarte silencioso; `color` no mesmo pedido captura
+  normalmente e os diagnósticos acompanham a resposta (parcialidade
+  espelhando os targets do `shader_check`). Só passes de debug ⇒
+  `images: []` e `black_frame: true`.
+- **`frame`/`seed`/`budget`:** `frame > 0` é diagnóstico
+  `RENDER_FRAME_NOT_SUPPORTED` sem captura (não há simulação nesta
+  ferramenta; a captura é da cena como declarada, frame 0). `seed` é
+  aceita e não altera o raster estático determinístico. `budget` é
+  trivialmente atendido: custo e minutos de GPU do caminho CPU são
+  zero.
+- **Artefato:** PNG gravado dentro do projeto em
+  `artifacts/render/<scene_id>-color-<hash16>.png`, onde `hash16` são
+  os 16 primeiros hex do sha256 dos bytes do PNG — caminho
+  determinístico e endereçado por conteúdo: mesma cena+resolução ⇒
+  mesmo PNG, mesmo caminho, mesmo `sha256` na resposta (com `path`
+  relativo, `width`/`height`). A escrita é atômica (temporário no
+  mesmo diretório + `rename`), recusando symlink em qualquer
+  componente do destino e alvo existente que não seja arquivo regular
+  (`RENDER_ARTIFACT_PATH_UNSAFE`), com contenção revalidada
+  imediatamente antes do `rename`. Artefatos contam como arquivos no
+  scan do projeto (teto de 10.000), mas não como documentos IR nem no
+  `ir_hash`; o endereçamento por conteúdo limita o acúmulo a capturas
+  distintas.
+- **`black_frame`/`render_ms`:** com frame `color`, `black_frame` é
+  `mean_luma < 0,01` (limiar `min_mean_luma` do baseline do gate
+  visual), com warning `RENDER_BLACK_FRAME` e o PNG gravado mesmo
+  assim; sem frame produzido, `black_frame: true` e `images: []` —
+  nenhum dos dois finge sucesso. `render_ms` é o tempo total da
+  captura no servidor (carga, raster, encode e escrita); varia entre
+  chamadas e não entra no PNG nem no hash.
+- **Limites e deadline:** resolução de até 4096 por eixo e 8.388.608
+  pixels (`RENDER_RESOLUTION_TOO_LARGE`; eixo zero/ausente é
+  `RENDER_INVALID_RESOLUTION`), cena de até 10.000 entidades e
+  trabalho de raster de até 268.435.456 pixel-corpos
+  (`RENDER_SCENE_TOO_LARGE`), PNG de até 36 MiB
+  (`RENDER_CAPTURE_TOO_LARGE`). Projeto/cena inválidos são erro de
+  ferramenta pelo mesmo caminho das leituras (`SCENE_NOT_FOUND` e os
+  códigos de projeto existentes), antes de qualquer escrita. Deadline
+  efetivo `min(timeout_ms, 30 s, restante da chamada)`, checado
+  cooperativamente na carga, na coleta de corpos e **dentro** do
+  raster e do encode via checkpoints de `engine-render`
+  (`rasterize_ortho_cancellable`/`encode_png_cancellable`, blocos de
+  linhas/corpos e de bytes; o núcleo não lê relógio). Deadline
+  vencido no meio é `INTERNAL_TIMEOUT` sem artefato. A escrita grava
+  em blocos com checkpoint entre eles e imediatamente antes do
+  `sync_all` e do `rename` — deadline vencido durante a escrita não
+  sincroniza nem renomeia, e o temporário é removido; só `sync_all` e
+  `rename` são unidades não-interrompíveis.
+- **Modelo de ameaça (mutação concorrente):** o mesmo do
+  `shader_check`/`scene_patch`: servidor local single-writer sem lock
+  entre processos; outro processo trocando diretório/arquivo por
+  symlink entre a validação do destino e o `rename` (janela TOCTOU)
+  está **fora do modelo de ameaça**. As garantias de
+  contenção/sem-symlink valem para o estado do projeto estável
+  durante a chamada, com revalidação imediatamente antes do `rename`;
+  fechá-la exigiria lock inter-processo ou `openat2`, decisão de
+  arquitetura própria, não desta fatia.
+
 ## Construção única de mundo (issue #68, fatia 2)
 
 `physics_step` (MCP) e `engine-runtime` montam o mundo pela mesma
@@ -228,6 +322,11 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
 - `shader_check`: fonte `.slang` de até 2 MiB, caminho contido no
   projeto sem symlink, deadline de compilação
   `min(timeout_ms, 30 s, restante)` (ver seção própria acima).
+- `render_capture`: resolução de até 4096 por eixo e 8.388.608 pixels,
+  cena de até 10.000 entidades, trabalho de raster de até 268.435.456
+  pixel-corpos, PNG de até 36 MiB, artefato contido em
+  `artifacts/render/` sem symlink e deadline efetivo
+  `min(timeout_ms, 30 s, restante)` (ver seção própria acima).
 - Log JSON por chamada de ferramenta em `stderr` (ferramenta, duração,
   ok/erro, id de correlação, sem payload); `stdout` carrega só JSON-RPC.
 
@@ -246,7 +345,7 @@ Namespaces de código (prefixo obrigatório):
 | `SCENE_` | Patch e concorrência de cena | `SCENE_REVISION_CONFLICT`, `SCENE_ENTITY_NOT_FOUND`, `SCENE_INVALID_OPERATION` |
 | `SHADER_` | Compilação/reflexão Slang | `SHADER_COMPILE_ERROR`, `SHADER_BINDING_MISMATCH` |
 | `PHYSICS_` | Simulação | `PHYSICS_NAN_DETECTED`, `PHYSICS_INVALID_DT` |
-| `RENDER_` | Render/captura | `RENDER_BLACK_FRAME`, `RENDER_DEVICE_LOST` |
+| `RENDER_` | Render/captura | `RENDER_PASS_NOT_SUPPORTED`, `RENDER_CAMERA_NOT_FOUND`, `RENDER_BLACK_FRAME` |
 | `REGRESSION_` | Golden/diff | `REGRESSION_SSIM_BELOW_THRESHOLD`, `REGRESSION_STATE_HASH_MISMATCH` |
 | `EXPORT_` | Build standalone | `EXPORT_TARGET_UNSUPPORTED`, `EXPORT_LINK_ERROR` |
 | `BUDGET_` | Custo/tempo | `BUDGET_EXCEEDED` |

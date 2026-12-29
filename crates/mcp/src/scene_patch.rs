@@ -1059,7 +1059,8 @@ mod tests {
                 "scene_get",
                 "entity_list",
                 "scene_patch",
-                "shader_check"
+                "shader_check",
+                "render_capture"
             ]
         );
         assert!(tools["tools"][4]["inputSchema"].is_object());

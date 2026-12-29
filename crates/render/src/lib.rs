@@ -26,10 +26,10 @@
 pub mod png;
 pub mod raster;
 
-pub use png::{decode_png, encode_png, PngError};
+pub use png::{decode_png, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
-    rasterize_ortho, OrthoView, RasterError, SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA,
-    DYNAMIC_RGBA, STATIC_RGBA,
+    rasterize_ortho, rasterize_ortho_cancellable, OrthoView, RasterError, SnapshotBody,
+    SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
 };
 
 /// Nível de CI da evidência visual.
