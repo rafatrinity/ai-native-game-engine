@@ -196,10 +196,13 @@ ele não expressa são estas:
   os 16 primeiros hex do sha256 dos bytes do PNG — caminho
   determinístico e endereçado por conteúdo: mesma cena+resolução ⇒
   mesmo PNG, mesmo caminho, mesmo `sha256` na resposta (com `path`
-  relativo, `width`/`height`). Cada captura também atualiza
-  atomicamente o alias estável `artifacts/render/<scene_id>-color.png`
-  com os mesmos bytes (issue #97), depois do artefato por conteúdo —
-  é ele que o `regression_diff` pareia por cena. A escrita é atômica (temporário no
+  relativo, `width`/`height`). Cada captura publica primeiro,
+  atomicamente, o alias estável `artifacts/render/<scene_id>-color.png`
+  com os mesmos bytes (issue #97) e só depois o artefato por
+  conteúdo — é o alias que o `regression_diff` pareia por cena, e
+  falha/deadline entre as duas publicações deixa o alias já com a
+  captura atual e o artefato ausente, nunca o alias antigo aprovando
+  cena mudada. A escrita é atômica (temporário no
   mesmo diretório + `rename`), recusando symlink em qualquer
   componente do destino e alvo existente que não seja arquivo regular
   (`RENDER_ARTIFACT_PATH_UNSAFE`), com contenção revalidada
@@ -227,7 +230,9 @@ ele não expressa são estas:
   raster e do encode via checkpoints de `engine-render`
   (`rasterize_ortho_cancellable`/`encode_png_cancellable`, blocos de
   linhas/corpos e de bytes; o núcleo não lê relógio). Deadline
-  vencido no meio é `INTERNAL_TIMEOUT` sem artefato. A escrita grava
+  vencido no meio é `INTERNAL_TIMEOUT` sem publicação parcial de
+  cada arquivo (entre as publicações, vale a ordem alias → artefato
+  acima). A escrita grava
   em blocos com checkpoint entre eles e imediatamente antes do
   `sync_all` e do `rename` — deadline vencido durante a escrita não
   sincroniza nem renomeia, e o temporário é removido; só `sync_all` e

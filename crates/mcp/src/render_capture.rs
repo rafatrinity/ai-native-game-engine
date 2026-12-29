@@ -29,10 +29,12 @@
 //! dentro do projeto, onde `hash16` são os 16 primeiros hex do sha256 dos
 //! bytes do PNG — caminho determinístico e endereçado por conteúdo (mesma
 //! cena+resolução ⇒ mesmo PNG, mesmo caminho, mesmo hash), que é o
-//! caminho devolvido na resposta. Cada captura também atualiza
-//! atomicamente o alias estável `artifacts/render/<scene_id>-color.png`
-//! com os mesmos bytes (#97): é ele que o `regression_diff` pareia por
-//! cena, para artefato antigo nunca mascarar cena mudada. A escrita é
+//! caminho devolvido na resposta. Cada captura publica primeiro,
+//! atomicamente, o alias estável `artifacts/render/<scene_id>-color.png`
+//! com os mesmos bytes (#97) e só depois o artefato por conteúdo: é o
+//! alias que o `regression_diff` pareia por cena, e falha/deadline
+//! entre as duas publicações deixa o alias já com a captura atual e o
+//! artefato ausente — nunca o alias antigo aprovando cena mudada. A escrita é
 //! atômica (temporário no mesmo diretório + `rename`) recusando symlink
 //! em qualquer componente do destino e alvo que não seja arquivo regular.
 //!
@@ -760,13 +762,16 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
             .map(|hex| &hex[..16])
             .unwrap_or_default();
         let relative = format!("artifacts/render/{scene_id}-color-{short}.png");
-        write_artifact(&loaded.root, &relative, &png, deadline)?;
-        deadline.check()?;
-        // Alias estável da cena (#97), depois do artefato por conteúdo:
-        // se o deadline vencer entre os dois, o alias antigo continua
-        // apontando a captura anterior completa, nunca bytes parciais.
+        // Alias estável da cena (#97) publicado ANTES do artefato por
+        // conteúdo: falha/deadline depois da primeira publicação deixa
+        // o alias já com a captura atual e o artefato ausente — o
+        // regression_diff compara o alias novo (reprova cena mudada),
+        // nunca aprova a captura antiga. Na ordem inversa, o alias
+        // antigo sobreviveria a uma captura que falhou no meio.
         let alias = format!("artifacts/render/{scene_id}-color.png");
         write_artifact(&loaded.root, &alias, &png, deadline)?;
+        deadline.check()?;
+        write_artifact(&loaded.root, &relative, &png, deadline)?;
         deadline.check()?;
         images.push(json!({
             "pass": "color",
@@ -1145,6 +1150,97 @@ mod tests {
             })
             .unwrap_or(usize::MAX);
         assert_eq!(leftovers, 0, "temporário não pode sobrar");
+    }
+
+    #[test]
+    fn deadline_between_publications_never_approves_stale_capture() {
+        // #97: o alias estável é publicado ANTES do artefato por
+        // conteúdo. Deadline vencendo entre as duas publicações deixa
+        // o alias já com a captura atual (cena mudada) e o artefato
+        // por conteúdo ausente — o regression_diff compara o alias
+        // novo e reprova por SSIM, nunca aprova a captura antiga.
+        let fixture = Fixture::new();
+        let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+        let old_path = first["images"][0]["path"].as_str().unwrap_or_default();
+        let old_stem = old_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(".png")
+            .to_owned();
+        let alias_rel = "artifacts/render/main_hall-color.png";
+        let old_bytes = fs::read(fixture.root.join(alias_rel)).unwrap_or_default();
+        assert!(!old_bytes.is_empty());
+        // Baseline = alias da cena original.
+        assert!(fs::create_dir_all(fixture.root.join("golden")).is_ok());
+        assert!(fs::write(fixture.root.join("golden/main_hall-color.png"), &old_bytes).is_ok());
+
+        // Cena muda (hero desloca) e calibra as checagens de uma
+        // captura completa da cena nova.
+        let changed = SCENE.replace("[0.0,0.5,0.0]", "[2.0,0.5,0.0]");
+        assert_ne!(changed, SCENE);
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), changed).is_ok());
+        let (calibration, successes) = Deadline::counting(None);
+        let second =
+            render_capture(&fixture.request(json!({})), &calibration).unwrap_or(Value::Null);
+        let complete_checks = successes.load(std::sync::atomic::Ordering::Relaxed);
+        let new_path = second["images"][0]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert_ne!(new_path, old_path);
+        let new_bytes = fs::read(fixture.root.join(alias_rel)).unwrap_or_default();
+        assert_ne!(new_bytes, old_bytes);
+
+        // Restaura o estado pré-captura: alias antigo, sem o artefato
+        // por conteúdo novo.
+        assert!(fs::write(fixture.root.join(alias_rel), &old_bytes).is_ok());
+        assert!(fs::remove_file(fixture.root.join(&new_path)).is_ok());
+
+        // Orçamento que vence exatamente na checagem entre as duas
+        // publicações (restam 5 checagens após a primeira: a do meio,
+        // 3 da segunda escrita de 1 bloco e a final).
+        let (between, between_successes) = Deadline::counting(Some(complete_checks - 5));
+        let error = render_capture(&fixture.request(json!({})), &between).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+        assert_eq!(
+            between_successes.load(std::sync::atomic::Ordering::Relaxed),
+            complete_checks - 5,
+            "expiração deve cair entre as publicações"
+        );
+        // Alias já é a captura atual; artefato por conteúdo ausente
+        // não mascara nada.
+        assert_eq!(
+            sha256_prefixed(&fs::read(fixture.root.join(alias_rel)).unwrap_or_default()),
+            sha256_prefixed(&new_bytes)
+        );
+        assert!(!fixture.root.join(&new_path).exists());
+
+        // Gate sobre esse estado: reprova por SSIM contra o alias
+        // novo, no explícito no nome antigo e no automático.
+        for extra in [json!({ "tests": [old_stem] }), json!({})] {
+            let mut request = json!({
+                "project_path": fixture.dir,
+                "baseline_ref": "golden",
+            });
+            if let (Some(base), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+            let value = super::super::regression_diff::regression_diff(
+                &request,
+                &Deadline::from_request(&json!({})),
+            )
+            .unwrap_or(Value::Null);
+            assert_eq!(value["passed"], false, "{value}");
+            let results = value["results"].as_array().cloned().unwrap_or_default();
+            assert_eq!(results.len(), 1, "{value}");
+            assert_eq!(results[0]["status"], "failed", "{value}");
+        }
     }
 
     #[test]
