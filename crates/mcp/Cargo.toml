@@ -10,6 +10,7 @@ description = "Servidor MCP stdio local para ferramentas de autoria da engine."
 engine-core = { path = "../core" }
 engine-ir = { path = "../ir" }
 engine-physics = { path = "../physics" }
+engine-render = { path = "../render" }
 engine-scene = { path = "../scene" }
 engine-shaders = { path = "../shaders" }
 jsonschema = { version = "0.67.0", default-features = false }

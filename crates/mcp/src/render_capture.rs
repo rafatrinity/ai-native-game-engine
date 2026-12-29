@@ -1,0 +1,1250 @@
+//! `render_capture` (Fase 1, fatia 2 da #91): captura determinística do
+//! pass `color` sobre o raster CPU de `engine-render`, sem GPU e sem
+//! ampliar o schema v1 congelado.
+//!
+//! Convenções documentadas (o schema não as expressa; contrato completo em
+//! `docs/architecture/03-mcp-contract.md`): a vista é ortográfica sobre o
+//! plano XY, centrada na posição declarada da entidade `camera_entity`,
+//! com extensão vertical fixa de [`VIEW_HEIGHT_METERS`] metros (a largura
+//! em metros deriva do aspect da resolução pedida); rotação/projeção/FOV
+//! da câmera e cadeia de `parent` não são compostos nesta fatia — as
+//! posições são as declaradas, como no `physics_step`. Corpos são as
+//! entidades com `rigid_body`+`shape` (box/esfera/cápsula viram AABB pela
+//! mesma conversão do C1, meia-extensões multiplicadas por `|scale|`),
+//! pintados estáticos → cinemáticos → dinâmicos, desempate por id, para o
+//! dinâmico ficar sobre o estático como no golden do C1. Passes de debug
+//! (`albedo`/`normal`/`depth`/`roughness`/`metallic`/`motion`) não têm
+//! produtor CPU: cada um vira diagnóstico `RENDER_PASS_NOT_SUPPORTED`,
+//! nunca imagem fingida nem descarte silencioso; `color` no mesmo pedido
+//! captura normalmente (parcialidade espelhando os targets do
+//! `shader_check`). `frame > 0` é `RENDER_FRAME_NOT_SUPPORTED` sem
+//! captura (não há simulação nesta ferramenta); `seed` não altera o
+//! raster estático determinístico e `budget` é trivialmente atendido
+//! (custo e GPU são zero no caminho CPU). Sem frame `color` produzido,
+//! `black_frame` é `true` e `images` é vazio — nenhum dos dois finge
+//! sucesso; com frame, `black_frame` é `mean_luma < 0,01` (limiar do
+//! baseline do gate visual).
+//!
+//! Artefato: PNG em `artifacts/render/<scene_id>-color-<hash16>.png`
+//! dentro do projeto, onde `hash16` são os 16 primeiros hex do sha256 dos
+//! bytes do PNG — caminho determinístico e endereçado por conteúdo (mesma
+//! cena+resolução ⇒ mesmo PNG, mesmo caminho, mesmo hash). A escrita é
+//! atômica (temporário no mesmo diretório + `rename`) recusando symlink
+//! em qualquer componente do destino e alvo que não seja arquivo regular.
+//!
+//! Limites e deadline: resolução de até [`MAX_AXIS_PIXELS`] por eixo e
+//! [`MAX_PIXELS`] pixels, cena de até [`MAX_RENDER_ENTITIES`] entidades,
+//! trabalho de raster de até [`MAX_RASTER_WORK`] pixel-corpos e PNG de
+//! até [`MAX_PNG_BYTES`] bytes, todos com erro estruturado estável. O
+//! deadline efetivo é `min(timeout_ms, 30 s, restante da chamada)`,
+//! checado cooperativamente na carga, na coleta de corpos e ao redor do
+//! raster/encode/escrita (o raster em si é uma unidade limitada pelo
+//! teto de trabalho, não interrompível no meio).
+//!
+//! Modelo de ameaça: servidor local single-writer, sem lock entre
+//! processos; mutação concorrente do workspace durante a chamada (trocar
+//! diretório/arquivo por symlink entre validação e `rename` — janela
+//! TOCTOU) está fora do modelo, como no `shader_check` e no
+//! `scene_patch` (contrato em `docs/architecture/03-mcp-contract.md`). A
+//! contenção é revalidada imediatamente antes do `rename`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use engine_physics::sha256_prefixed;
+use engine_render::{encode_png, rasterize_ortho, OrthoView, SnapshotBody, SnapshotBodyKind};
+use serde_json::{json, Value};
+
+use super::{load_project, shape_half_extents, Clock, Deadline, ToolError, DEFAULT_TIMEOUT};
+
+/// Extensão vertical fixa da vista ortográfica, em metros.
+const VIEW_HEIGHT_METERS: f64 = 10.0;
+/// Teto de pixels por eixo da resolução pedida.
+const MAX_AXIS_PIXELS: u64 = 4_096;
+/// Teto de pixels totais do frame (4096×2048).
+const MAX_PIXELS: u64 = 8_388_608;
+/// Teto de entidades da cena capturada (como `entity_list`).
+const MAX_RENDER_ENTITIES: usize = 10_000;
+/// Teto de trabalho do raster: pixels × corpos. O raster CPU testa cada
+/// pixel contra cada corpo; acima disso a chamada falha antes de alocar
+/// em vez de travar o servidor single-writer.
+const MAX_RASTER_WORK: u64 = 268_435_456;
+/// Teto de bytes do PNG gravado. O encoder stored gera ~4 bytes/pixel,
+/// então o teto de pixels já limita a ~33,6 MiB; este é a defesa final
+/// antes da escrita.
+const MAX_PNG_BYTES: usize = 36 * 1024 * 1024;
+/// Limiar de black-frame: luminância média abaixo disso (baseline do
+/// gate visual, `min_mean_luma`).
+const BLACK_FRAME_MIN_MEAN_LUMA: f64 = 0.01;
+/// Passes do schema v1 sem produtor CPU nesta fatia.
+const UNSUPPORTED_PASSES: [&str; 6] = [
+    "albedo",
+    "normal",
+    "depth",
+    "roughness",
+    "metallic",
+    "motion",
+];
+
+/// Diagnóstico no formato de `error.schema.json`, para a lista
+/// `diagnostics` da resposta.
+fn diagnostic(
+    code: &str,
+    severity: &str,
+    file: Option<&str>,
+    json_pointer: Option<&str>,
+    message: String,
+    suggestion: &str,
+    details: Option<Value>,
+) -> Value {
+    let mut value = json!({
+        "code": code,
+        "severity": severity,
+        "file": file,
+        "line": Value::Null,
+        "json_pointer": json_pointer,
+        "message": message,
+        "suggestion": suggestion,
+        "retryable": false,
+    });
+    if let Some(details) = details {
+        value["details"] = details;
+    }
+    value
+}
+
+fn resolution_error(code: &str, message: String) -> ToolError {
+    ToolError::new(
+        code,
+        message,
+        Some("Peça resolução de até 4096 por eixo e 8388608 pixels no total."),
+    )
+    .pointer("/resolution")
+}
+
+/// Valida a resolução pedida contra os tetos antes de carregar o projeto
+/// (falha barata, como o teto de ticks do `physics_step`).
+fn parse_resolution(request: &Value) -> Result<(u32, u32), ToolError> {
+    let resolution = request.get("resolution");
+    let axis = |name: &str| resolution.and_then(|r| r.get(name)).and_then(Value::as_u64);
+    let (Some(width), Some(height)) = (axis("width"), axis("height")) else {
+        return Err(resolution_error(
+            "RENDER_INVALID_RESOLUTION",
+            "resolution.width/height devem ser inteiros positivos.".to_owned(),
+        ));
+    };
+    if width == 0 || height == 0 {
+        return Err(resolution_error(
+            "RENDER_INVALID_RESOLUTION",
+            format!("Resolução {width}x{height} tem eixo zero."),
+        ));
+    }
+    if width > MAX_AXIS_PIXELS || height > MAX_AXIS_PIXELS || width * height > MAX_PIXELS {
+        return Err(resolution_error(
+            "RENDER_RESOLUTION_TOO_LARGE",
+            format!(
+                "Resolução {width}x{height} excede o teto de {MAX_AXIS_PIXELS} por eixo e {MAX_PIXELS} pixels."
+            ),
+        ));
+    }
+    Ok((width as u32, height as u32))
+}
+
+/// Vetor `[x, y, z]` declarado do transform, com default do IR v1.
+/// Componente não-finita ou comprimento errado é erro estruturado,
+/// nunca fallback silencioso.
+fn transform_vec3(
+    entity: &Value,
+    field: &str,
+    default: [f64; 3],
+    scene_path: &str,
+    pointer: &str,
+) -> Result<[f64; 3], ToolError> {
+    let Some(value) = entity
+        .get("transform")
+        .and_then(|transform| transform.get(field))
+    else {
+        return Ok(default);
+    };
+    let invalid = || {
+        ToolError::new(
+            "RENDER_INVALID_TRANSFORM",
+            format!("transform.{field} deve ter três componentes finitas."),
+            Some("Informe exatamente três números finitos."),
+        )
+        .file(scene_path.to_owned())
+        .pointer(pointer.to_owned())
+    };
+    let components = value
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(invalid)?;
+    let mut result = [0.0; 3];
+    for (slot, component) in result.iter_mut().zip(components) {
+        *slot = component
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(invalid)?;
+    }
+    Ok(result)
+}
+
+/// Corpo coletado com a chave de ordem de pintura (tipo, id).
+struct CollectedBody {
+    rank: u8,
+    id: String,
+    body: SnapshotBody,
+}
+
+fn artifact_path_unsafe(detail: &str) -> ToolError {
+    ToolError::new(
+        "RENDER_ARTIFACT_PATH_UNSAFE",
+        format!("Destino do artefato inseguro ({detail})."),
+        Some("Remova symlink/arquivo de artifacts/render ou aponte o projeto para dentro do workspace."),
+    )
+    .pointer("/project_path")
+}
+
+/// Garante os diretórios pais de `relative` dentro da raiz, recusando
+/// symlink ou não-diretório em qualquer componente, e devolve o pai
+/// canonicalizado contido na raiz.
+fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
+    let rel = Path::new(relative);
+    if rel.as_os_str().is_empty()
+        || relative.contains('\\')
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(artifact_path_unsafe("relativo sem '..'"));
+    }
+    let parent = rel
+        .parent()
+        .ok_or_else(|| artifact_path_unsafe("sem diretório pai"))?;
+    let mut cursor = root.to_path_buf();
+    for component in parent.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(artifact_path_unsafe("componente symlink"));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(artifact_path_unsafe("componente não é diretório")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&cursor) {
+                    Ok(()) => {}
+                    // Outro escritor criou no meio: revalida como dir
+                    // regular antes de seguir (sem aceitar symlink).
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let metadata = fs::symlink_metadata(&cursor).map_err(super::io_error)?;
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            return Err(artifact_path_unsafe("componente symlink"));
+                        }
+                    }
+                    Err(e) => return Err(super::io_error(e)),
+                }
+            }
+            Err(e) => return Err(super::io_error(e)),
+        }
+    }
+    let canonical = cursor.canonicalize().map_err(super::io_error)?;
+    if !canonical.starts_with(root) {
+        return Err(artifact_path_unsafe("resolve para fora do projeto"));
+    }
+    Ok(canonical)
+}
+
+/// Grava o artefato via temporário no mesmo diretório + `rename`,
+/// revalidando a contenção imediatamente antes do `rename` (mesma
+/// postura da escrita do `scene_patch`).
+fn write_artifact(
+    root: &Path,
+    relative: &str,
+    bytes: &[u8],
+    deadline: &Deadline,
+) -> Result<(), ToolError> {
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let parent = ensure_artifact_parent(root, relative)?;
+    let name = Path::new(relative)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| artifact_path_unsafe("sem arquivo"))?;
+    let target = parent.join(&name);
+    // Alvo existente só pode ser arquivo regular (captura repetida do
+    // mesmo conteúdo); symlink/FIFO/dispositivo é recusado, nunca
+    // seguido pelo rename.
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(artifact_path_unsafe("alvo não é arquivo regular"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(super::io_error(e)),
+    }
+    let temp = parent.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(super::io_error)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(super::io_error);
+    drop(file);
+    let result = result.and_then(|()| {
+        deadline.check()?;
+        // TOCTOU: se o destino virou symlink/fora da raiz, não renomeia.
+        let rechecked = ensure_artifact_parent(root, relative)?;
+        if rechecked != parent {
+            return Err(artifact_path_unsafe("destino mudou durante a gravação"));
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(artifact_path_unsafe("alvo não é arquivo regular"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(super::io_error(e)),
+        }
+        fs::rename(&temp, &target).map_err(super::io_error)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Black-frame do frame produzido: luminância média abaixo do limiar
+/// do gate visual, com warning estruturado (o PNG é gravado mesmo
+/// assim). Separado para o limiar ser testável com frame sintético —
+/// a paleta atual do raster (fundo azul-marinho) nunca cai abaixo dele.
+fn black_frame_diagnostic(frame: &engine_render::Rgba8Frame, scene_path: &str) -> Option<Value> {
+    if frame.mean_luma() >= BLACK_FRAME_MIN_MEAN_LUMA {
+        return None;
+    }
+    Some(diagnostic(
+        "RENDER_BLACK_FRAME",
+        "warning",
+        Some(scene_path),
+        None,
+        format!(
+            "Frame color com luminância média abaixo de {BLACK_FRAME_MIN_MEAN_LUMA} (black-frame)."
+        ),
+        "Verifique câmera/corpos da cena; o PNG foi gravado mesmo assim.",
+        None,
+    ))
+}
+
+/// Teto de bytes do PNG antes da escrita (defesa final: o teto de
+/// pixels já limita o encoder stored a ~33,6 MiB).
+fn check_png_size(len: usize) -> Result<(), ToolError> {
+    if len > MAX_PNG_BYTES {
+        return Err(ToolError::new(
+            "RENDER_CAPTURE_TOO_LARGE",
+            format!("PNG de {len} bytes excede o teto de {MAX_PNG_BYTES}."),
+            Some("Reduza a resolução pedida."),
+        )
+        .pointer("/resolution"));
+    }
+    Ok(())
+}
+
+pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
+    let started = Clock::now();
+    // Deadline efetivo da captura: min(timeout_ms, 30 s, restante).
+    let capped = deadline.capped(DEFAULT_TIMEOUT);
+    let deadline = &capped;
+    deadline.check()?;
+    let (width, height) = parse_resolution(request)?;
+    let project_path = request
+        .get("project_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("IR_INVALID_PROJECT_PATH", "project_path ausente.", None))?;
+    let scene_id = request
+        .get("scene_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| super::scene_not_found(""))?;
+    let camera_entity = request
+        .get("camera_entity")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ToolError::new("RENDER_CAMERA_NOT_FOUND", "camera_entity ausente.", None)
+                .pointer("/camera_entity")
+        })?;
+
+    // Projeto inválido é erro de ferramenta, pelo mesmo caminho das
+    // outras leituras: carrega/valida e devolve o primeiro diagnóstico
+    // de erro antes de qualquer captura/escrita.
+    let loaded = load_project(project_path, deadline)?;
+    deadline.check()?;
+    if let Some(d) = loaded
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == engine_ir::Severity::Error)
+    {
+        let mut error = ToolError::new(&d.code, &d.message, d.suggestion.as_deref());
+        error.file = d.file.clone().map(String::into_boxed_str);
+        error.line = d.line;
+        error.json_pointer = d.json_pointer.clone().map(String::into_boxed_str);
+        return Err(error);
+    }
+    let scene_path = loaded
+        .project
+        .manifest
+        .get("scenes")
+        .and_then(Value::as_array)
+        .and_then(|scenes| {
+            scenes
+                .iter()
+                .find(|scene| scene.get("id").and_then(Value::as_str) == Some(scene_id))
+        })
+        .and_then(|scene| scene.get("path").and_then(Value::as_str))
+        .map(str::to_owned)
+        .ok_or_else(|| super::scene_not_found(scene_id))?;
+    let document = loaded.project.documents.get(&scene_path).ok_or_else(|| {
+        ToolError::new(
+            "SCENE_NOT_FOUND",
+            format!("Documento de cena ausente: {scene_path}."),
+            Some("Inclua o documento declarado no manifesto ou corrija o caminho."),
+        )
+        .file(scene_path.clone())
+    })?;
+    let entities = document
+        .get("entities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ToolError::new("SCENE_DOCUMENT_INVALID", "Cena sem entities.", None)
+                .file(scene_path.clone())
+                .pointer("/entities")
+        })?;
+    if entities.len() > MAX_RENDER_ENTITIES {
+        return Err(ToolError::new(
+            "RENDER_SCENE_TOO_LARGE",
+            format!(
+                "{} entidades excedem o teto de {MAX_RENDER_ENTITIES} da captura.",
+                entities.len()
+            ),
+            Some("Divida a cena em cenas menores."),
+        )
+        .pointer("/scene_id"));
+    }
+
+    // Câmera: a entidade precisa existir na cena; o centro da vista é a
+    // posição declarada dela. Sem componente camera é warning, não
+    // silêncio — a vista continua ancorada na entidade nomeada.
+    let mut diagnostics: Vec<Value> = Vec::new();
+    let (camera_index, camera) = entities
+        .iter()
+        .enumerate()
+        .find(|(_, entity)| entity.get("id").and_then(Value::as_str) == Some(camera_entity))
+        .ok_or_else(|| {
+            ToolError::new(
+                "RENDER_CAMERA_NOT_FOUND",
+                format!("camera_entity '{camera_entity}' não existe na cena '{scene_id}'."),
+                Some("Use o id de uma entidade da cena, idealmente com componente camera."),
+            )
+            .file(scene_path.clone())
+            .pointer("/camera_entity")
+        })?;
+    let camera_position = transform_vec3(
+        camera,
+        "position",
+        [0.0, 0.0, 0.0],
+        &scene_path,
+        &format!("/entities/{camera_index}/transform/position"),
+    )?;
+    let has_camera_component = camera
+        .get("components")
+        .and_then(Value::as_array)
+        .is_some_and(|components| {
+            components
+                .iter()
+                .any(|c| c.get("type").and_then(Value::as_str) == Some("camera"))
+        });
+    if !has_camera_component {
+        diagnostics.push(diagnostic(
+            "RENDER_CAMERA_COMPONENT_MISSING",
+            "warning",
+            Some(&scene_path),
+            Some("/camera_entity"),
+            format!(
+                "Entidade '{camera_entity}' não tem componente camera; a vista usa só a posição declarada dela."
+            ),
+            "Adicione um componente camera à entidade nomeada.",
+            Some(json!({ "camera_entity": camera_entity })),
+        ));
+    }
+
+    // Passes e frame: o que não tem produtor é diagnóstico estável.
+    let passes: Vec<&str> = request
+        .get("passes")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut wants_color = false;
+    for pass in &passes {
+        if *pass == "color" {
+            wants_color = true;
+        } else if UNSUPPORTED_PASSES.contains(pass) {
+            diagnostics.push(diagnostic(
+                "RENDER_PASS_NOT_SUPPORTED",
+                "error",
+                Some(&scene_path),
+                Some("/passes"),
+                format!(
+                    "Pass '{pass}' não tem produtor CPU nesta fatia; nenhuma imagem foi gerada para ele."
+                ),
+                "Peça apenas 'color' até os passes de debug entrarem em fatia própria.",
+                Some(json!({ "pass": pass })),
+            ));
+        } else {
+            // Fora do enum do schema: o despacho já recusou; direto aqui
+            // também não vira imagem nem descarte silencioso.
+            diagnostics.push(diagnostic(
+                "RENDER_PASS_NOT_SUPPORTED",
+                "error",
+                Some(&scene_path),
+                Some("/passes"),
+                format!("Pass '{pass}' desconhecido; nenhuma imagem foi gerada para ele."),
+                "Use passes do contrato v1.",
+                Some(json!({ "pass": pass })),
+            ));
+        }
+    }
+    let frame = request.get("frame").and_then(Value::as_u64).unwrap_or(0);
+    if frame > 0 {
+        diagnostics.push(diagnostic(
+            "RENDER_FRAME_NOT_SUPPORTED",
+            "error",
+            Some(&scene_path),
+            Some("/frame"),
+            format!(
+                "frame {frame} exige simulação; a captura CPU é da cena como declarada (frame 0). Nada foi capturado."
+            ),
+            "Peça frame 0 ou omita frame; avance a simulação com physics_step.",
+            Some(json!({ "frame": frame })),
+        ));
+    }
+
+    let mut images: Vec<Value> = Vec::new();
+    let mut black_frame = true;
+    if wants_color && frame == 0 {
+        // Corpos: rigid_body+shape, mesma conversão AABB do C1.
+        let mut collected: Vec<CollectedBody> = Vec::new();
+        for (entity_index, entity) in entities.iter().enumerate() {
+            deadline.check()?;
+            let id = entity.get("id").and_then(Value::as_str).unwrap_or_default();
+            let components = entity
+                .get("components")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            let has_rigid_body = components
+                .iter()
+                .any(|c| c.get("type").and_then(Value::as_str) == Some("rigid_body"));
+            if !has_rigid_body
+                && components
+                    .iter()
+                    .any(|c| c.get("type").and_then(Value::as_str) == Some("mesh_renderer"))
+            {
+                diagnostics.push(diagnostic(
+                    "RENDER_ENTITY_NOT_DRAWN",
+                    "warning",
+                    Some(&scene_path),
+                    Some(&format!("/entities/{entity_index}")),
+                    format!(
+                        "Entidade '{id}' tem mesh_renderer sem rigid_body/shape; sem extensão conhecida, não é desenhada no raster CPU."
+                    ),
+                    "Adicione rigid_body com shape para a entidade aparecer na captura.",
+                    Some(json!({ "entity_id": id })),
+                ));
+            }
+            for (component_index, component) in components.iter().enumerate() {
+                if component.get("type").and_then(Value::as_str) != Some("rigid_body") {
+                    continue;
+                }
+                let component_pointer =
+                    format!("/entities/{entity_index}/components/{component_index}");
+                let Some(shape) = component.get("shape").filter(|v| !v.is_null()) else {
+                    return Err(ToolError::new(
+                        "RENDER_INVALID_ENTITY",
+                        format!("Entidade '{id}' tem rigid_body sem shape."),
+                        Some("Declare shape box/sphere/capsule no rigid_body."),
+                    )
+                    .file(scene_path.clone())
+                    .pointer(component_pointer));
+                };
+                let (half, _, _) = shape_half_extents(shape, id).map_err(|error| {
+                    ToolError::new(
+                        "RENDER_INVALID_ENTITY",
+                        error.message.to_string(),
+                        Some("Informe dimensões positivas e finitas para o shape."),
+                    )
+                    .file(scene_path.clone())
+                    .pointer(format!("{component_pointer}/shape"))
+                })?;
+                let Some(half) = half else {
+                    diagnostics.push(diagnostic(
+                        "RENDER_SHAPE_UNSUPPORTED",
+                        "warning",
+                        Some(&scene_path),
+                        Some(&format!("{component_pointer}/shape")),
+                        format!(
+                            "Entidade '{id}' tem shape mesh sem extensão AABB; não é desenhada no raster CPU."
+                        ),
+                        "Use shape box/sphere/capsule para a entidade aparecer na captura.",
+                        Some(json!({ "entity_id": id })),
+                    ));
+                    continue;
+                };
+                let position = transform_vec3(
+                    entity,
+                    "position",
+                    [0.0, 0.0, 0.0],
+                    &scene_path,
+                    &format!("/entities/{entity_index}/transform/position"),
+                )?;
+                let scale = transform_vec3(
+                    entity,
+                    "scale",
+                    [1.0, 1.0, 1.0],
+                    &scene_path,
+                    &format!("/entities/{entity_index}/transform/scale"),
+                )?;
+                let half_extents = [
+                    half.x * scale[0].abs(),
+                    half.y * scale[1].abs(),
+                    half.z * scale[2].abs(),
+                ];
+                if !half_extents.iter().all(|v| v.is_finite()) {
+                    return Err(ToolError::new(
+                        "RENDER_INVALID_ENTITY",
+                        format!("Entidade '{id}' com extensão não-finita após scale."),
+                        Some("Reduza shape/scale para valores finitos."),
+                    )
+                    .file(scene_path.clone())
+                    .pointer(format!("/entities/{entity_index}/transform/scale")));
+                }
+                let (rank, kind) = match component.get("body_type").and_then(Value::as_str) {
+                    Some("static") => (0, SnapshotBodyKind::Static),
+                    // Cinemático se move sem ser simulado: cor de dinâmico,
+                    // pintado entre estático e dinâmico.
+                    Some("kinematic") => (1, SnapshotBodyKind::Dynamic),
+                    _ => (2, SnapshotBodyKind::Dynamic),
+                };
+                collected.push(CollectedBody {
+                    rank,
+                    id: id.to_owned(),
+                    body: SnapshotBody {
+                        position,
+                        half_extents,
+                        kind,
+                    },
+                });
+            }
+        }
+        collected.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.cmp(&b.id)));
+        let work = u64::from(width) * u64::from(height) * (collected.len() as u64).max(1);
+        if work > MAX_RASTER_WORK {
+            return Err(ToolError::new(
+                "RENDER_SCENE_TOO_LARGE",
+                format!(
+                    "Trabalho de raster de {work} pixel-corpos excede o teto de {MAX_RASTER_WORK}."
+                ),
+                Some("Reduza a resolução ou o número de corpos da cena."),
+            )
+            .pointer("/resolution"));
+        }
+        let bodies: Vec<SnapshotBody> = collected.into_iter().map(|c| c.body).collect();
+        deadline.check()?;
+        let frame_image = rasterize_ortho(
+            &bodies,
+            OrthoView {
+                width,
+                height,
+                pixels_per_meter: f64::from(height) / VIEW_HEIGHT_METERS,
+                center: [camera_position[0], camera_position[1]],
+            },
+        )
+        .map_err(|error| {
+            ToolError::new(
+                "RENDER_RASTER_FAILED",
+                error.to_string(),
+                Some("Reporte como bug do servidor MCP se a cena é válida."),
+            )
+        })?;
+        deadline.check()?;
+        if let Some(warning) = black_frame_diagnostic(&frame_image, &scene_path) {
+            black_frame = true;
+            diagnostics.push(warning);
+        } else {
+            black_frame = false;
+        }
+        let png = encode_png(&frame_image).map_err(|error| {
+            ToolError::new(
+                "RENDER_ENCODE_FAILED",
+                error.to_string(),
+                Some("Reporte como bug do servidor MCP se a cena é válida."),
+            )
+        })?;
+        check_png_size(png.len())?;
+        deadline.check()?;
+        let sha256 = sha256_prefixed(&png);
+        let short = sha256
+            .strip_prefix("sha256:")
+            .map(|hex| &hex[..16])
+            .unwrap_or_default();
+        let relative = format!("artifacts/render/{scene_id}-color-{short}.png");
+        write_artifact(&loaded.root, &relative, &png, deadline)?;
+        deadline.check()?;
+        images.push(json!({
+            "pass": "color",
+            "path": relative,
+            "sha256": sha256,
+            "width": width,
+            "height": height,
+        }));
+    }
+
+    Ok(json!({
+        "images": images,
+        "render_ms": started.elapsed().as_secs_f64() * 1000.0,
+        "black_frame": black_frame,
+        "diagnostics": diagnostics,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static NONCE: AtomicUsize = AtomicUsize::new(0);
+
+    const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\n";
+    const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.5,8.0]},"components":[{"type":"camera","projection":"perspective","fov_deg":60.0,"near":0.1,"far":100.0,"main":true}]},{"id":"ground","transform":{"position":[0.0,-0.5,0.0]},"components":[{"type":"rigid_body","body_type":"static","shape":{"kind":"box","size":[10.0,1.0,1.0]}}]},{"id":"hero","transform":{"position":[0.0,0.5,0.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+
+    struct Fixture {
+        dir: String,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = format!(".mcp-render-test-{}-{nonce}", std::process::id());
+            let root = PathBuf::from(&dir);
+            assert!(fs::create_dir_all(root.join("scenes")).is_ok());
+            assert!(fs::write(root.join("project.toml"), MANIFEST).is_ok());
+            assert!(fs::write(root.join("scenes/main.scene.json"), SCENE).is_ok());
+            Self { dir, root }
+        }
+
+        fn request(&self, extra: Value) -> Value {
+            let mut request = json!({
+                "contract_version": 1,
+                "project_path": self.dir,
+                "scene_id": "main_hall",
+                "camera_entity": "main_camera",
+                "resolution": { "width": 128, "height": 96 },
+                "passes": ["color"],
+                "seed": 42,
+            });
+            if let (Some(base), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+            request
+        }
+
+        fn capture(&self, extra: Value) -> Result<Value, ToolError> {
+            render_capture(&self.request(extra), &Deadline::from_request(&json!({})))
+        }
+    }
+
+    fn codes(response: &Value) -> Vec<&str> {
+        response["diagnostics"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|d| d["code"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn capture_is_deterministic_and_artifact_matches_hash() {
+        let fixture = Fixture::new();
+        let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+        let second = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(first["black_frame"], false, "{first}");
+        assert_eq!(first["diagnostics"], json!([]));
+        assert!(first["render_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
+        let image = &first["images"][0];
+        assert_eq!(image["pass"], "color");
+        assert_eq!(image["width"], 128);
+        assert_eq!(image["height"], 96);
+        // Determinismo: mesma cena+resolução ⇒ mesmo caminho e hash.
+        assert_eq!(image["path"], second["images"][0]["path"]);
+        assert_eq!(image["sha256"], second["images"][0]["sha256"]);
+        let path = image["path"].as_str().unwrap_or_default();
+        assert!(
+            path.starts_with("artifacts/render/main_hall-color-") && path.ends_with(".png"),
+            "{path}"
+        );
+        let bytes = fs::read(fixture.root.join(path)).unwrap_or_default();
+        assert_eq!(
+            sha256_prefixed(&bytes),
+            image["sha256"].as_str().unwrap_or_default()
+        );
+        let decoded = engine_render::decode_png(&bytes);
+        assert!(decoded.is_ok());
+        if let Ok(frame) = decoded {
+            assert_eq!((frame.width, frame.height), (128, 96));
+            assert!(frame.mean_luma() >= BLACK_FRAME_MIN_MEAN_LUMA);
+        }
+        // Resolução diferente ⇒ PNG e caminho diferentes.
+        let other = fixture
+            .capture(json!({ "resolution": { "width": 64, "height": 64 } }))
+            .unwrap_or(Value::Null);
+        assert_ne!(other["images"][0]["sha256"], image["sha256"]);
+        assert_ne!(other["images"][0]["path"], image["path"]);
+    }
+
+    #[test]
+    fn unsupported_passes_and_frame_are_diagnostics_not_fake_images() {
+        let fixture = Fixture::new();
+        // Só passes de debug: nenhuma imagem, um diagnóstico por pass.
+        let value = fixture
+            .capture(json!({ "passes": ["normal", "depth"] }))
+            .unwrap_or(Value::Null);
+        assert_eq!(value["images"], json!([]));
+        assert_eq!(value["black_frame"], true);
+        assert_eq!(
+            codes(&value),
+            ["RENDER_PASS_NOT_SUPPORTED", "RENDER_PASS_NOT_SUPPORTED"]
+        );
+        assert_eq!(value["diagnostics"][0]["details"]["pass"], "normal");
+        assert!(
+            !fixture.root.join("artifacts").exists(),
+            "sem captura, sem artefato"
+        );
+
+        // color + debug: captura o color e diagnostica o resto.
+        let value = fixture
+            .capture(json!({ "passes": ["color", "albedo", "motion"] }))
+            .unwrap_or(Value::Null);
+        assert_eq!(value["images"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["black_frame"], false);
+        assert_eq!(
+            codes(&value),
+            ["RENDER_PASS_NOT_SUPPORTED", "RENDER_PASS_NOT_SUPPORTED"]
+        );
+
+        // frame > 0 não é fingido com a cena declarada.
+        let value = fixture
+            .capture(json!({ "frame": 12 }))
+            .unwrap_or(Value::Null);
+        assert_eq!(value["images"], json!([]));
+        assert_eq!(value["black_frame"], true);
+        assert_eq!(codes(&value), ["RENDER_FRAME_NOT_SUPPORTED"]);
+    }
+
+    #[test]
+    fn missing_camera_and_scene_are_stable_tool_errors() {
+        let fixture = Fixture::new();
+        let error = fixture.capture(json!({ "camera_entity": "nope" })).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_CAMERA_NOT_FOUND")
+        );
+        assert_eq!(
+            error.as_ref().and_then(|e| e.json_pointer.as_deref()),
+            Some("/camera_entity")
+        );
+        let error = fixture.capture(json!({ "scene_id": "nope" })).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("SCENE_NOT_FOUND".to_owned())
+        );
+        assert!(!fixture.root.join("artifacts").exists());
+    }
+
+    #[test]
+    fn resolution_caps_fail_before_loading() {
+        let fixture = Fixture::new();
+        for resolution in [
+            json!({ "width": 4097, "height": 10 }),
+            json!({ "width": 4096, "height": 4096 }),
+            json!({ "width": 10, "height": 3000 }),
+        ] {
+            // 10x3000 cabe nos tetos: não entra no laço de erro abaixo.
+            if resolution["width"] == 10 {
+                continue;
+            }
+            let error = fixture.capture(json!({ "resolution": resolution })).err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code.as_ref()),
+                Some("RENDER_RESOLUTION_TOO_LARGE"),
+                "{resolution}"
+            );
+            assert_eq!(
+                error.as_ref().and_then(|e| e.json_pointer.as_deref()),
+                Some("/resolution")
+            );
+        }
+        let error = fixture
+            .capture(json!({ "resolution": { "width": 0, "height": 10 } }))
+            .err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_INVALID_RESOLUTION".to_owned())
+        );
+        // No teto exato de pixels a resolução é aceita pelo parse.
+        assert!(matches!(
+            parse_resolution(&json!({ "resolution": { "width": 4096, "height": 2048 } })),
+            Ok((4096, 2048))
+        ));
+    }
+
+    #[test]
+    fn artifact_traversal_and_symlink_are_refused() {
+        let fixture = Fixture::new();
+        let deadline = Deadline::from_request(&json!({}));
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        for relative in [
+            "../escape.png",
+            "artifacts/../../escape.png",
+            "/tmp/escape.png",
+        ] {
+            let error = write_artifact(&root, relative, b"png", &deadline).err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code.as_ref()),
+                Some("RENDER_ARTIFACT_PATH_UNSAFE"),
+                "{relative}"
+            );
+        }
+        // artifacts/render como symlink para fora: captura recusa e o
+        // diretório externo continua vazio.
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir()
+                .join(format!("engine-mcp-render-outside-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&outside);
+            assert!(fs::create_dir_all(&outside).is_ok());
+            assert!(fs::create_dir_all(fixture.root.join("artifacts")).is_ok());
+            assert!(
+                std::os::unix::fs::symlink(&outside, fixture.root.join("artifacts/render")).is_ok()
+            );
+            let error = fixture.capture(json!({})).err();
+            assert_eq!(
+                error.map(|e| e.code.to_string()),
+                Some("RENDER_ARTIFACT_PATH_UNSAFE".to_owned())
+            );
+            assert_eq!(
+                fs::read_dir(&outside)
+                    .map(|entries| entries.count())
+                    .unwrap_or(usize::MAX),
+                0,
+                "nada pode ser gravado fora do projeto"
+            );
+            let _ = fs::remove_dir_all(&outside);
+        }
+    }
+
+    #[test]
+    fn undrawn_entities_warn_and_capture_still_succeeds() {
+        let fixture = Fixture::new();
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[]},{"id":"statue","transform":{"position":[1.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/statue.gltf"},"material":"materials/statue.material.json"}]},{"id":"ghost","transform":{"position":[-1.0,0.0,0.0]},"components":[{"type":"rigid_body","body_type":"kinematic","shape":{"kind":"mesh","mesh":{"path":"assets/ghost.gltf"}}}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,1.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert!(fs::create_dir_all(fixture.root.join("materials")).is_ok());
+        assert!(fs::write(
+            fixture.root.join("materials/statue.material.json"),
+            r#"{"schema_version":1,"material":{"id":"statue","name":"Statue"},"shading_model":"pbr_metallic_roughness","base_color":[0.5,0.5,0.5,1.0],"metallic":0.0,"roughness":0.5}"#
+        )
+        .is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["images"].as_array().map(Vec::len), Some(1), "{value}");
+        assert_eq!(
+            codes(&value),
+            [
+                "RENDER_CAMERA_COMPONENT_MISSING",
+                "RENDER_ENTITY_NOT_DRAWN",
+                "RENDER_SHAPE_UNSUPPORTED"
+            ]
+        );
+        assert!(value["diagnostics"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|d| d["severity"] == "warning")));
+    }
+
+    #[test]
+    fn raster_work_cap_and_expired_deadline_fail_closed() {
+        let fixture = Fixture::new();
+        // 300 corpos em 1280x720 = 276M pixel-corpos > teto de 268M.
+        let mut entities = String::from(
+            r#"{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":10.0,"near":0.1,"far":100.0}]}"#,
+        );
+        for index in 0..300 {
+            entities.push_str(&format!(
+                r#",{{"id":"body_{index}","transform":{{"position":[0.0,0.0,0.0]}},"components":[{{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{{"kind":"sphere","radius":0.5}}}}]}}"#
+            ));
+        }
+        let scene = format!(
+            r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{entities}]}}"#
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let error = fixture
+            .capture(json!({ "resolution": { "width": 1280, "height": 720 } }))
+            .err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_SCENE_TOO_LARGE".to_owned())
+        );
+
+        let error = render_capture(&fixture.request(json!({})), &Deadline::expired()).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+    }
+
+    #[test]
+    fn invalid_project_is_tool_error_before_writing() {
+        let fixture = Fixture::new();
+        assert!(fs::write(fixture.root.join("project.toml"), "schema_version = 1\n").is_ok());
+        let error = fixture.capture(json!({})).err();
+        assert!(
+            error.is_some(),
+            "projeto inválido deveria ser erro de ferramenta"
+        );
+        assert!(!fixture.root.join("artifacts").exists());
+    }
+
+    #[test]
+    fn missing_fields_unknown_pass_and_invalid_transform_are_structured() {
+        let fixture = Fixture::new();
+        let deadline = Deadline::from_request(&json!({}));
+        // Campos obrigatórios ausentes (o despacho/schema recusa antes;
+        // direto aqui também é erro estruturado, nunca panic).
+        for (request, code) in [
+            (
+                json!({ "resolution": { "width": 8, "height": 8 } }),
+                "IR_INVALID_PROJECT_PATH",
+            ),
+            (
+                json!({ "resolution": { "width": 8, "height": 8 }, "project_path": fixture.dir }),
+                "SCENE_NOT_FOUND",
+            ),
+            (
+                json!({
+                    "resolution": { "width": 8, "height": 8 },
+                    "project_path": fixture.dir,
+                    "scene_id": "main_hall"
+                }),
+                "RENDER_CAMERA_NOT_FOUND",
+            ),
+            (json!({}), "RENDER_INVALID_RESOLUTION"),
+        ] {
+            let error = render_capture(&request, &deadline).err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code.as_ref()),
+                Some(code),
+                "{request}"
+            );
+        }
+        // Pass fora do enum: diagnóstico, nenhuma imagem.
+        let value = fixture
+            .capture(json!({ "passes": ["bogus"] }))
+            .unwrap_or(Value::Null);
+        assert_eq!(value["images"], json!([]));
+        assert_eq!(codes(&value), ["RENDER_PASS_NOT_SUPPORTED"]);
+        assert_eq!(value["diagnostics"][0]["details"]["pass"], "bogus");
+        // Transform malformado: erro estável com arquivo/ponteiro.
+        for position in [json!([1.0, 2.0]), json!(["x", 0.0, 0.0]), json!(7)] {
+            let entity = json!({ "transform": { "position": position } });
+            let error = transform_vec3(
+                &entity,
+                "position",
+                [0.0, 0.0, 0.0],
+                "scenes/main.scene.json",
+                "/entities/0/transform/position",
+            )
+            .err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code.as_ref()),
+                Some("RENDER_INVALID_TRANSFORM")
+            );
+            assert_eq!(
+                error.as_ref().and_then(|e| e.file.as_deref()),
+                Some("scenes/main.scene.json")
+            );
+        }
+        // Sem transform declarado valem os defaults do IR v1.
+        assert!(matches!(
+            transform_vec3(&json!({}), "scale", [1.0, 1.0, 1.0], "s", "/p"),
+            Ok([1.0, 1.0, 1.0])
+        ));
+    }
+
+    #[test]
+    fn entity_cap_and_non_finite_extent_fail_closed() {
+        let fixture = Fixture::new();
+        // 10.001 entidades excedem o teto da captura.
+        let mut entities = String::from(
+            r#"{"id":"main_camera","components":[{"type":"camera","projection":"orthographic","near":0.1,"far":100.0}]}"#,
+        );
+        for index in 0..MAX_RENDER_ENTITIES {
+            entities.push_str(&format!(r#",{{"id":"entity_{index}","components":[]}}"#));
+        }
+        let scene = format!(
+            r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{entities}]}}"#
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_SCENE_TOO_LARGE".to_owned())
+        );
+
+        // scale extrema × shape transborda para infinito: erro, não frame.
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","components":[{"type":"camera","projection":"orthographic","near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[1e308,1.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"box","size":[10.0,1.0,1.0]}}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_INVALID_ENTITY".to_owned())
+        );
+    }
+
+    #[test]
+    fn artifact_destination_variants_are_refused() {
+        let fixture = Fixture::new();
+        let deadline = Deadline::from_request(&json!({}));
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        // Componente pai é arquivo, não diretório.
+        assert!(fs::write(fixture.root.join("artifacts"), "não é diretório").is_ok());
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_ARTIFACT_PATH_UNSAFE".to_owned())
+        );
+        assert!(fs::remove_file(fixture.root.join("artifacts")).is_ok());
+
+        // Alvo existente como diretório é recusado sem rename.
+        assert!(fs::create_dir_all(fixture.root.join("artifacts/render/target.png")).is_ok());
+        let error = write_artifact(&root, "artifacts/render/target.png", b"png", &deadline).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_ARTIFACT_PATH_UNSAFE".to_owned())
+        );
+
+        // Deadline vencido antes do rename: temporário limpo, sem alvo.
+        let error = write_artifact(
+            &root,
+            "artifacts/render/late.png",
+            b"png",
+            &Deadline::expired(),
+        )
+        .err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+        assert!(!fixture.root.join("artifacts/render/late.png").exists());
+        let leftovers = fs::read_dir(fixture.root.join("artifacts/render"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+                    .count()
+            })
+            .unwrap_or(usize::MAX);
+        assert_eq!(leftovers, 0, "temporário não pode sobrar");
+
+        // Alvo virado symlink após a primeira captura: recusa e não
+        // escreve no arquivo externo apontado.
+        #[cfg(unix)]
+        {
+            let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+            let path = value["images"][0]["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let outside = std::env::temp_dir()
+                .join(format!("engine-mcp-render-target-{}", std::process::id()));
+            assert!(fs::write(&outside, "intacto").is_ok());
+            assert!(fs::remove_file(fixture.root.join(&path)).is_ok());
+            assert!(std::os::unix::fs::symlink(&outside, fixture.root.join(&path)).is_ok());
+            let error = fixture.capture(json!({})).err();
+            assert_eq!(
+                error.map(|e| e.code.to_string()),
+                Some("RENDER_ARTIFACT_PATH_UNSAFE".to_owned())
+            );
+            assert_eq!(
+                fs::read_to_string(&outside).unwrap_or_default(),
+                "intacto",
+                "arquivo externo não pode ser sobrescrito"
+            );
+            let _ = fs::remove_file(&outside);
+        }
+    }
+
+    #[test]
+    fn black_frame_and_png_size_thresholds() {
+        let black = engine_render::Rgba8Frame {
+            width: 2,
+            height: 2,
+            pixels: [0, 0, 0, 255].repeat(4),
+        };
+        let warning = black_frame_diagnostic(&black, "scenes/main.scene.json");
+        assert_eq!(
+            warning.as_ref().and_then(|d| d["code"].as_str()),
+            Some("RENDER_BLACK_FRAME")
+        );
+        assert_eq!(
+            warning.as_ref().and_then(|d| d["severity"].as_str()),
+            Some("warning")
+        );
+        let lit = engine_render::Rgba8Frame {
+            width: 1,
+            height: 1,
+            pixels: vec![16, 24, 40, 255],
+        };
+        assert!(black_frame_diagnostic(&lit, "scenes/main.scene.json").is_none());
+
+        assert!(check_png_size(MAX_PNG_BYTES).is_ok());
+        let error = check_png_size(MAX_PNG_BYTES + 1).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_CAPTURE_TOO_LARGE".to_owned())
+        );
+    }
+
+    #[test]
+    fn effective_deadline_is_capped_at_thirty_seconds() {
+        let huge = Deadline::from_request(&json!({ "timeout_ms": 3_600_000 }));
+        let capped = huge.capped(DEFAULT_TIMEOUT);
+        assert!(capped.remaining() <= DEFAULT_TIMEOUT);
+        assert!(capped.remaining() > std::time::Duration::from_secs(29));
+        let small = Deadline::from_request(&json!({ "timeout_ms": 250 }));
+        assert!(small.capped(DEFAULT_TIMEOUT).remaining() <= std::time::Duration::from_millis(250));
+    }
+}
