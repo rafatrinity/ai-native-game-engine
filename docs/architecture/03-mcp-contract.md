@@ -369,9 +369,13 @@ são estas:
   `game.pak` ao lado (`game.pak` na raiz ou `dist/game.pak`, por
   exemplo) é recusado com `EXPORT_OUTPUT_PATH_UNSAFE` antes de
   qualquer escrita, nas duas implementações (`export_build` e
-  `engine-export::export_project`). A resposta traz `artifact`
-  (path/sha256/size do executável), `build_ms` e diagnósticos, incluindo
-  `EXPORT_PAK_WRITTEN` com sha256/tamanho/arquivos do pacote.
+  `engine-export::export_project`). O mesmo erro recusa executável
+  ou `game.pak` com o mesmo caminho normalizado de um arquivo
+  empacotado do projeto (manifesto, cena ou asset referenciado) nas
+  duas implementações, preservando os originais. A resposta traz
+  `artifact` (path/sha256/size do executável), `build_ms` e
+  diagnósticos, incluindo `EXPORT_PAK_WRITTEN` com
+  sha256/tamanho/arquivos do pacote.
 - **Player:** localizado por `ENGINE_PLAYER_BIN` ou como
   `engine-player` irmão do executável do servidor; ausente/vazio é
   `EXPORT_PLAYER_NOT_FOUND` acionável. O player roda fora do

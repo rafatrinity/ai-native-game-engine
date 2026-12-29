@@ -9,12 +9,12 @@
 //! estruturadas antes de qualquer escrita; as escritas são
 //! temporário+`rename` no diretório de saída.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use engine_ir::pak::{referenced_assets, sha256_prefixed, write_pak, PakError};
+use engine_ir::pak::{is_valid_pak_path, referenced_assets, sha256_prefixed, write_pak, PakError};
 use engine_ir::{
     parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments, Severity,
 };
@@ -79,11 +79,16 @@ pub enum ExportError {
         /// O que excedeu.
         what: String,
     },
-    /// Executável de saída com o mesmo caminho normalizado do
-    /// `game.pak` gravado ao lado dele (REV-001).
+    /// Saída (executável ou `game.pak` ao lado) com o mesmo caminho
+    /// normalizado de outro arquivo que ela sobrescreveria: o próprio
+    /// `game.pak` (REV-001) ou um arquivo empacotado do projeto —
+    /// manifesto, cena ou asset referenciado (REV-002).
     OutputPathUnsafe {
         /// Caminho de saída recusado.
         path: PathBuf,
+        /// Arquivo com o qual a saída colide (`game.pak` ou o path
+        /// relativo do arquivo empacotado).
+        collides_with: String,
     },
 }
 
@@ -123,8 +128,11 @@ impl ExportError {
             }
             Self::Pak(error) => error.message(),
             Self::ProjectTooLarge { what } => format!("Scan do projeto excedeu o teto de {what}."),
-            Self::OutputPathUnsafe { path } => format!(
-                "Caminho de saída '{}' colide com o {GAME_PAK_NAME} gravado ao lado do executável; use um nome de executável diferente de {GAME_PAK_NAME}.",
+            Self::OutputPathUnsafe {
+                path,
+                collides_with,
+            } => format!(
+                "Caminho de saída '{}' colide com '{collides_with}'; use um caminho de saída fora dos arquivos empacotados do projeto e um nome de executável diferente de {GAME_PAK_NAME}.",
                 path.display()
             ),
         }
@@ -315,6 +323,75 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Formas comparáveis de um caminho de saída/empacotado para a
+/// colisão REV-002: absoluto normalizado lexicalmente (relativo
+/// resolvido contra o diretório atual), o mesmo com o ancestral
+/// existente mais longo canonicalizado (alias por symlink no pai ou
+/// no próprio arquivo pousa no mesmo destino) e — só para saída
+/// relativa — a forma relativa normalizada, que também é comparada
+/// aos paths relativos empacotados: `project.toml` como saída é
+/// recusado mesmo sem saber se o diretório atual é a raiz do
+/// projeto, porque nomear o executável como um arquivo do projeto é
+/// sempre engano ou destruição.
+fn comparable_forms(path: &Path) -> BTreeSet<PathBuf> {
+    let mut forms = BTreeSet::new();
+    if path.is_relative() {
+        forms.insert(normalize_lexically(path));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let normalized = normalize_lexically(&absolute);
+    forms.insert(normalized.clone());
+    let mut ancestor = normalized.as_path();
+    loop {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            if let Ok(rest) = normalized.strip_prefix(ancestor) {
+                forms.insert(normalize_lexically(&canonical.join(rest)));
+            }
+            break;
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => break,
+        }
+    }
+    forms
+}
+
+/// REV-002: nem o executável nem o `game.pak` ao lado podem ter o
+/// mesmo caminho normalizado de um arquivo empacotado (manifesto,
+/// cenas/materiais/física, assets referenciados) — sem isso a
+/// escrita sobrescreveria o arquivo do projeto retornando sucesso,
+/// como o MCP já recusava e o standalone não. Roda antes de
+/// empacotar/validar e de qualquer escrita, preservando os
+/// originais.
+fn reject_packed_collision(
+    root: &Path,
+    output_exe: &Path,
+    pak_path: &Path,
+    packed: &BTreeSet<String>,
+) -> Result<(), ExportError> {
+    for candidate in [output_exe, pak_path] {
+        let candidate_forms = comparable_forms(candidate);
+        for packed_path in packed {
+            let mut packed_forms = comparable_forms(&root.join(packed_path));
+            packed_forms.insert(PathBuf::from(packed_path));
+            if candidate_forms.intersection(&packed_forms).next().is_some() {
+                return Err(ExportError::OutputPathUnsafe {
+                    path: candidate.to_path_buf(),
+                    collides_with: packed_path.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exporta o projeto de `project_dir` para `output_exe` (executável do
 /// jogo, cópia de `player_bin`) com `game.pak` ao lado.
 ///
@@ -324,7 +401,10 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 /// normalizado do `game.pak` ao lado (raiz ou subdir) é
 /// `EXPORT_OUTPUT_PATH_UNSAFE` antes de qualquer leitura/escrita —
 /// sem isso a cópia do player sobrescreveria o pacote retornando
-/// sucesso (REV-001).
+/// sucesso (REV-001). Executável ou `game.pak` colidindo com arquivo
+/// empacotado do projeto é o mesmo erro, recusado assim que o
+/// conjunto empacotado é conhecido e antes de qualquer escrita
+/// (REV-002).
 pub fn export_project(
     project_dir: &Path,
     player_bin: &Path,
@@ -334,6 +414,7 @@ pub fn export_project(
     if normalize_lexically(output_exe) == normalize_lexically(&pak_path) {
         return Err(ExportError::OutputPathUnsafe {
             path: output_exe.to_path_buf(),
+            collides_with: GAME_PAK_NAME.to_owned(),
         });
     }
     let root = project_dir.canonicalize().map_err(io)?;
@@ -363,6 +444,21 @@ pub fn export_project(
         manifest,
         documents,
     };
+    // REV-002: saída sobre arquivo empacotado é recusada com o
+    // conjunto completo conhecido (documentos varridos + assets
+    // referenciados com path válido; referência com path inválido
+    // falha no empacotamento, também antes de escrever).
+    let mut packed_paths: BTreeSet<String> = raw
+        .keys()
+        .filter(|path| is_packed_document(path))
+        .cloned()
+        .collect();
+    packed_paths.extend(
+        referenced_assets(&project)
+            .into_iter()
+            .filter(|path| is_valid_pak_path(path)),
+    );
+    reject_packed_collision(&root, output_exe, &pak_path, &packed_paths)?;
     // Asset referenciado ausente falha com código próprio antes da
     // validação genérica (que também o apontaria, sem o path do script).
     let (pak_bytes, packed_files) =
@@ -521,6 +617,114 @@ mod tests {
         assert!(!fixture.root.join("game.pak").exists(), "nada escrito");
         assert!(!fixture.root.join("dist/game.pak").exists());
         assert!(!fixture.root.join("dist").exists());
+    }
+
+    #[test]
+    fn output_colliding_with_packed_files_is_rejected_before_writing() {
+        // REV-002: o standalone não tinha a proteção que o MCP já
+        // tinha — `output_exe` sobre manifesto/cena/asset empacotado
+        // sobrescrevia o arquivo do projeto retornando sucesso, e o
+        // `game.pak` ao lado podia sobrescrever um asset referenciado
+        // com esse nome. Ambos são recusados antes de qualquer
+        // escrita, preservando os originais.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let originals = [
+            ("project.toml", MANIFEST.as_bytes().to_vec()),
+            ("scenes/main.scene.json", SCENE.as_bytes().to_vec()),
+            ("logic/hero.wasm", vec![0, 97, 115, 109]),
+            ("materials/hero.material.json", MATERIAL.as_bytes().to_vec()),
+        ];
+        let outputs = [
+            (fixture.root.join("project.toml"), "project.toml"),
+            (fixture.root.join("dist/../project.toml"), "project.toml"),
+            (PathBuf::from("project.toml"), "project.toml"),
+            (
+                fixture.root.join("scenes/main.scene.json"),
+                "scenes/main.scene.json",
+            ),
+            (
+                PathBuf::from("./scenes/main.scene.json"),
+                "scenes/main.scene.json",
+            ),
+            (fixture.root.join("logic/hero.wasm"), "logic/hero.wasm"),
+            (
+                fixture.root.join("materials/hero.material.json"),
+                "materials/hero.material.json",
+            ),
+        ];
+        for (output, packed) in &outputs {
+            let error = export_project(&fixture.root, &player, output).err();
+            assert_eq!(
+                error.as_ref().map(ExportError::code),
+                Some("EXPORT_OUTPUT_PATH_UNSAFE"),
+                "{}",
+                output.display()
+            );
+            assert!(
+                error
+                    .map(|e| e.message())
+                    .is_some_and(|m| m.contains(packed)),
+                "mensagem nomeia o arquivo empacotado {packed}: {}",
+                output.display()
+            );
+            for (path, bytes) in &originals {
+                assert_eq!(
+                    fs::read(fixture.root.join(path)).unwrap_or_default(),
+                    *bytes,
+                    "original preservado: {path}"
+                );
+            }
+            assert!(!fixture.root.join("game.pak").exists(), "nada escrito");
+            assert!(!fixture.root.join("scenes/game.pak").exists());
+            assert!(!fixture.root.join("logic/game.pak").exists());
+            assert!(!fixture.root.join("materials/game.pak").exists());
+            assert!(!fixture.root.join("dist").exists());
+        }
+        // Alias por symlink no diretório pai também é colisão: a
+        // escrita pousaria sobre a cena real.
+        #[cfg(unix)]
+        {
+            let link = fixture.root.join("link-scenes");
+            assert!(std::os::unix::fs::symlink(fixture.root.join("scenes"), &link).is_ok());
+            let error = export_project(&fixture.root, &player, &link.join("main.scene.json")).err();
+            assert_eq!(
+                error.as_ref().map(ExportError::code),
+                Some("EXPORT_OUTPUT_PATH_UNSAFE")
+            );
+            assert_eq!(
+                fs::read(fixture.root.join("scenes/main.scene.json")).unwrap_or_default(),
+                SCENE.as_bytes()
+            );
+            assert!(!fixture.root.join("scenes/game.pak").exists());
+        }
+        // O `game.pak` ao lado colidindo com asset referenciado de
+        // mesmo nome: o executável em si é inocente, o pacote não.
+        let fixture = Fixture::new(true);
+        let scene = SCENE.replace("logic/hero.wasm", "logic/game.pak");
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), &scene).is_ok());
+        assert!(fs::write(fixture.root.join("logic/game.pak"), [0, 97, 115, 109]).is_ok());
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let output = fixture.root.join("logic/demo");
+        let error = export_project(&fixture.root, &player, &output).err();
+        assert_eq!(
+            error.as_ref().map(ExportError::code),
+            Some("EXPORT_OUTPUT_PATH_UNSAFE")
+        );
+        assert!(
+            error
+                .map(|e| e.message())
+                .is_some_and(|m| m.contains("logic/game.pak")),
+            "mensagem nomeia o asset colidido"
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("logic/game.pak")).unwrap_or_default(),
+            [0, 97, 115, 109],
+            "asset original preservado"
+        );
+        assert!(!output.exists(), "executável não escrito");
     }
 
     #[test]
