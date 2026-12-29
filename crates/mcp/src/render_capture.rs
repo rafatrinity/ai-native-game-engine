@@ -41,9 +41,10 @@
 //! do raster e do encode via checkpoints de `engine-render` (blocos de
 //! linhas/corpos e de bytes; o núcleo não lê relógio, quem decide é o
 //! checkpoint ligado ao deadline). A escrita grava em blocos com
-//! checkpoint entre eles; só o `sync_all` final e o `rename` são
-//! unidades não-interrompíveis (documentado), com checkpoint
-//! imediatamente antes do `rename` — deadline vencido não renomeia.
+//! checkpoint entre eles e imediatamente antes do `sync_all` e do
+//! `rename` — deadline vencido durante a escrita não sincroniza nem
+//! renomeia, e o temporário é removido. Só `sync_all` e `rename` são
+//! unidades não-interrompíveis (documentado).
 //!
 //! Modelo de ameaça: servidor local single-writer, sem lock entre
 //! processos; mutação concorrente do workspace durante a chamada (trocar
@@ -307,9 +308,11 @@ fn write_artifact(
         .create_new(true)
         .open(&temp)
         .map_err(super::io_error)?;
-    // Escrita em blocos com checkpoint de deadline entre eles; o
-    // sync_all final é a unidade não-interrompível (documentada no
-    // módulo), seguida de checkpoint antes do rename abaixo.
+    // Escrita em blocos com checkpoint de deadline entre eles;
+    // checkpoint imediatamente antes do sync_all (deadline vencido
+    // durante a escrita não sincroniza nem renomeia: o temporário é
+    // removido abaixo) e antes do rename. Só sync_all e rename são
+    // unidades não-interrompíveis (documentado no módulo).
     let mut result: Result<(), ToolError> = Ok(());
     for block in bytes.chunks(256 * 1024) {
         if let Err(error) = deadline.check() {
@@ -321,7 +324,9 @@ fn write_artifact(
             break;
         }
     }
-    let result = result.and_then(|()| file.sync_all().map_err(super::io_error));
+    let result = result
+        .and_then(|()| deadline.check())
+        .and_then(|()| file.sync_all().map_err(super::io_error));
     drop(file);
     let result = result.and_then(|()| {
         deadline.check()?;
@@ -1094,6 +1099,38 @@ mod tests {
             Some("INTERNAL_TIMEOUT".to_owned())
         );
         assert_eq!(fs::read_dir(&artifacts).map_or(0, Iterator::count), before);
+    }
+
+    #[test]
+    fn deadline_expiring_during_artifact_write_publishes_nothing() {
+        // Dois blocos de escrita consomem as duas checagens do
+        // orçamento; a seguinte é o checkpoint imediatamente antes do
+        // sync_all — vencido ali, nada é sincronizado/renomeado e o
+        // temporário é removido (sem publicação parcial).
+        let fixture = Fixture::new();
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        let bytes = vec![0_u8; 256 * 1024 + 1];
+        let (deadline, successes) = Deadline::counting(Some(2));
+        let error = write_artifact(&root, "artifacts/render/late.png", &bytes, &deadline).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+        assert_eq!(
+            successes.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "expiração deve cair no checkpoint pré-sync_all"
+        );
+        assert!(!fixture.root.join("artifacts/render/late.png").exists());
+        let leftovers = fs::read_dir(fixture.root.join("artifacts/render"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+                    .count()
+            })
+            .unwrap_or(usize::MAX);
+        assert_eq!(leftovers, 0, "temporário não pode sobrar");
     }
 
     #[test]
