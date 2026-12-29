@@ -2,8 +2,10 @@
 //! longos no meio, sem mudar a saída determinística quando não cancela.
 
 use engine_render::{
-    encode_png, encode_png_cancellable, rasterize_ortho, rasterize_ortho_cancellable, OrthoView,
-    PngError, RasterError, Rgba8Frame, SnapshotBody, SnapshotBodyKind,
+    decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, evaluate_windowed,
+    evaluate_windowed_cancellable, rasterize_ortho, rasterize_ortho_cancellable, ssim_windowed,
+    ssim_windowed_cancellable, GateThresholds, OrthoView, PngError, RasterError, Rgba8Frame,
+    SnapshotBody, SnapshotBodyKind,
 };
 
 fn body() -> SnapshotBody {
@@ -119,4 +121,103 @@ fn cancellation_at_every_stage_and_error_messages() {
         PngError::Cancelled.to_string(),
         "png: cancelado por checkpoint"
     );
+}
+
+#[test]
+fn decode_checkpoint_expiring_midway_interrupts_and_preserves_frame() {
+    // Fatia 3 da #91: decode longo (512x512) cancela no meio via
+    // checkpoint — consultas > 1 e Cancelled sem frame parcial — e,
+    // sem cancelamento, devolve o mesmo frame do decode histórico,
+    // inclusive o mesmo erro para PNG inválido.
+    let frame = Rgba8Frame {
+        width: 512,
+        height: 512,
+        pixels: vec![170u8; 512 * 512 * 4],
+    };
+    let png = encode_png(&frame).unwrap_or_default();
+    assert!(!png.is_empty());
+    let mut calls = 0usize;
+    let result = decode_png_cancellable(&png, &mut || {
+        calls += 1;
+        calls <= 4
+    });
+    assert_eq!(result.err(), Some(PngError::Cancelled));
+    assert!(calls > 1, "checkpoint consultado durante o decode: {calls}");
+    assert_eq!(decode_png(&png), decode_png_cancellable(&png, &mut || true));
+    assert_eq!(decode_png(&png).ok(), Some(frame));
+    assert_eq!(
+        decode_png(b"not a png"),
+        decode_png_cancellable(b"not a png", &mut || true)
+    );
+
+    // Varre o ponto de expiração: todo estágio cancela sem frame
+    // parcial e expiração tardia completa com o mesmo frame.
+    let (mut saw_cancelled, mut saw_ok) = (false, false);
+    for budget in 0..400usize {
+        let mut calls = 0usize;
+        match decode_png_cancellable(&png, &mut || {
+            calls += 1;
+            calls <= budget
+        }) {
+            Err(PngError::Cancelled) => saw_cancelled = true,
+            Ok(_) => {
+                saw_ok = true;
+                break;
+            }
+            Err(other) => assert_eq!(other, PngError::Cancelled, "erro inesperado"),
+        }
+    }
+    assert!(saw_cancelled && saw_ok);
+}
+
+#[test]
+fn ssim_and_gate_checkpoints_cancel_without_verdict() {
+    // Fatia 3 da #91: SSIM/gate canceláveis interrompem por linha de
+    // blocos com métrica `cancelled` — nunca aprovação nem reprovação
+    // fingida — e sem cancelamento o relatório/evidência são os
+    // mesmos das APIs históricas.
+    let frame = Rgba8Frame {
+        width: 256,
+        height: 256,
+        pixels: vec![128u8; 256 * 256 * 4],
+    };
+    let thresholds = GateThresholds {
+        min_mean_luma: 0.01,
+        min_ssim: 0.98,
+        min_worst_block_ssim: 0.98,
+    };
+    let mut calls = 0usize;
+    let result = ssim_windowed_cancellable(&frame, &frame, &mut || {
+        calls += 1;
+        calls <= 2
+    });
+    assert!(matches!(result, Err(f) if f.metric == "cancelled"));
+    assert!(calls > 1, "checkpoint consultado durante o SSIM: {calls}");
+    assert_eq!(
+        ssim_windowed(&frame, &frame),
+        ssim_windowed_cancellable(&frame, &frame, &mut || true)
+    );
+
+    // Gate: expiração em qualquer ponto é `cancelled`; tardia aprova
+    // com a mesma evidência do gate histórico.
+    let (mut saw_cancelled, mut saw_ok) = (false, false);
+    for budget in 0..200usize {
+        let mut calls = 0usize;
+        match evaluate_windowed_cancellable(&frame, &frame, thresholds, &mut || {
+            calls += 1;
+            calls <= budget
+        }) {
+            Err(f) if f.metric == "cancelled" => saw_cancelled = true,
+            Ok(evidence) => {
+                saw_ok = true;
+                let plain = evaluate_windowed(&frame, &frame, thresholds);
+                assert!(matches!(plain, Ok(p) if p.ssim == evidence.ssim
+                    && p.worst_block_ssim == evidence.worst_block_ssim
+                    && p.mean_luma == evidence.mean_luma));
+                break;
+            }
+            Err(other) => assert_eq!(other.metric, "cancelled", "erro inesperado"),
+        }
+    }
+    assert!(saw_cancelled && saw_ok);
 }

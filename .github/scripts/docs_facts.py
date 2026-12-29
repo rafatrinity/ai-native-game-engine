@@ -793,8 +793,20 @@ def derive_facts(root: Path) -> dict:
     dispatch = re.search(r"pub fn dispatch_tool\(.*?\n\}", mcp_src, re.S)
     if not dispatch:
         raise FactError("dispatch_tool não encontrado em crates/mcp/src/lib.rs")
-    arm = re.search(r'((?:"[a-z_]+"\s*\|\s*)+"[a-z_]+")\s*=>', dispatch.group(0))
-    not_implemented = re.findall(r'"([a-z_]+)"', arm.group(1)) if arm else []
+    # Braço do dispatch cujo corpo devolve *_NOT_IMPLEMENTED: um ou
+    # mais nomes em alternância (desde a fatia 3 da #91 resta uma só
+    # ferramenta declarada sem implementação). O corpo é o trecho até
+    # o próximo braço; nenhum braço assim continua ilegível
+    # (fail-closed), nunca "zero não implementadas" presumido.
+    arms = list(
+        re.finditer(r'((?:"[a-z_]+")(?:\s*\|\s*"[a-z_]+")*)\s*=>', dispatch.group(0))
+    )
+    not_implemented = []
+    for index, arm in enumerate(arms):
+        end = arms[index + 1].start() if index + 1 < len(arms) else len(dispatch.group(0))
+        if "_NOT_IMPLEMENTED" in dispatch.group(0)[arm.end() : end]:
+            not_implemented = re.findall(r'"([a-z_]+)"', arm.group(1))
+            break
     if not not_implemented:
         raise FactError("ferramentas declaradas sem implementação ilegíveis no dispatch")
 
@@ -907,7 +919,9 @@ def check_docs(root: Path, overrides: dict[str, str] | None = None) -> list[str]
         )
         expect_set(
             doc,
-            r"\d+ declaradas sem implementação\s*\(([^)]*)\)",
+            # Singular ou plural: resta uma ferramenta sem
+            # implementação desde a fatia 3 da #91 ("1 declarada").
+            r"\d+ declaradas? sem implementação\s*\(([^)]*)\)",
             set(facts["not_implemented"]),
             "ferramentas declaradas sem implementação",
         )

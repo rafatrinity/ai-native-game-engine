@@ -95,6 +95,25 @@ fn crc32_parts(first: &[u8], second: &[u8]) -> u32 {
     !crc32_update(crc32_update(0xFFFF_FFFF, first), second)
 }
 
+/// Como [`crc32_parts`], mas o CRC da segunda fatia (dados do chunk,
+/// potencialmente dezenas de MiB) roda em blocos com checkpoint entre
+/// eles: chunk grande não vira unidade não-interrompível no decode.
+/// Valor idêntico ao de [`crc32_parts`] sem cancelamento.
+fn crc32_parts_cancellable(
+    first: &[u8],
+    second: &[u8],
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<u32, PngError> {
+    let mut crc = crc32_update(0xFFFF_FFFF, first);
+    for block in second.chunks(64 * 1024) {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
+        crc = crc32_update(crc, block);
+    }
+    Ok(!crc)
+}
+
 /// Tamanho máximo legítimo do stream IDAT para `raw_len` bytes de
 /// scanlines: os próprios bytes crus mais o overhead zlib stored —
 /// 2 de cabeçalho, 4 de Adler32 e 5 por bloco de até 65.535 bytes.
@@ -128,12 +147,7 @@ fn reserve_within(buffer: &mut Vec<u8>, additional: usize, limit: usize) -> Resu
     Ok(())
 }
 
-/// Adler32 do stream zlib.
-fn adler32(bytes: &[u8]) -> u32 {
-    let (a, b) = adler32_update((1, 0), bytes);
-    (b << 16) | a
-}
-
+/// Adler32 incremental do stream zlib, em blocos.
 fn adler32_update((mut a, mut b): (u32, u32), bytes: &[u8]) -> (u32, u32) {
     for &byte in bytes {
         a = (a + u32::from(byte)) % 65_521;
@@ -265,6 +279,25 @@ pub fn encode_png_cancellable(
 /// # Errors
 /// [`PngError`] nomeando a divergência; nenhum frame parcial.
 pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
+    decode_png_cancellable(bytes, &mut || true)
+}
+
+/// Como [`decode_png`], mas consultando `checkpoint` cooperativamente
+/// em blocos (CRC de cada chunk, blocos stored do inflate, Adler32 e
+/// compactação das scanlines): retornar `false` interrompe com
+/// [`PngError::Cancelled`], sem frame parcial. É como o chamador impõe
+/// deadline sem o núcleo ler relógio (fatia 3 da #91, espelhando
+/// [`encode_png_cancellable`]). Sem cancelamento, o resultado — frame
+/// ou erro, inclusive a precedência entre erros — é idêntico ao de
+/// [`decode_png`].
+///
+/// # Errors
+/// [`PngError`] nomeando a divergência; [`PngError::Cancelled`] se o
+/// checkpoint interromper.
+pub fn decode_png_cancellable(
+    bytes: &[u8],
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<Rgba8Frame, PngError> {
     if bytes.len() < SIGNATURE.len() || bytes[..8] != SIGNATURE {
         return Err(PngError::BadSignature);
     }
@@ -280,6 +313,9 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
     let mut idat_over_budget = false;
     let mut saw_iend = false;
     while pos < bytes.len() {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
         if bytes.len() - pos < 12 {
             return Err(PngError::BadChunk);
         }
@@ -302,7 +338,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
             bytes[data_end + 2],
             bytes[data_end + 3],
         ]);
-        if crc32_parts(kind, data) != stored_crc {
+        if crc32_parts_cancellable(kind, data, checkpoint)? != stored_crc {
             return Err(PngError::BadChunk);
         }
         match kind {
@@ -378,13 +414,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
     if idat.is_empty() {
         return Err(PngError::BadChunk);
     }
-    let mut pixels = inflate_stored(&idat, raw_len)?;
+    let mut pixels = inflate_stored_cancellable(&idat, raw_len, checkpoint)?;
     if pixels.len() != raw_len {
         return Err(PngError::BadZlibStream);
     }
     // Compacta as scanlines no próprio buffer inflado (remove o byte de
     // filtro de cada linha), sem segunda alocação do tamanho do frame.
     for row in 0..height as usize {
+        if row % 16 == 0 && !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
         let source = row * scanline_bytes;
         if pixels[source] != 0 {
             return Err(PngError::UnsupportedFilter);
@@ -404,7 +443,11 @@ pub fn decode_png(bytes: &[u8]) -> Result<Rgba8Frame, PngError> {
 /// Orçamento duplo derivado de `raw_len`: o stream não passa de
 /// `max_idat_len(raw_len)` e a saída nunca passa de `raw_len` — bloco
 /// que estouraria a saída reprova antes de copiar/alocar os bytes.
-fn inflate_stored(stream: &[u8], raw_len: usize) -> Result<Vec<u8>, PngError> {
+fn inflate_stored_cancellable(
+    stream: &[u8],
+    raw_len: usize,
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<Vec<u8>, PngError> {
     let budget = max_idat_len(raw_len).ok_or(PngError::BadZlibStream)?;
     if stream.len() < 2 + 5 + 4
         || stream.len() > budget
@@ -420,6 +463,9 @@ fn inflate_stored(stream: &[u8], raw_len: usize) -> Result<Vec<u8>, PngError> {
     let mut pos = 2usize;
     let mut raw = Vec::new();
     loop {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
         if stream.len() - pos < 5 {
             return Err(PngError::BadZlibStream);
         }
@@ -455,7 +501,16 @@ fn inflate_stored(stream: &[u8], raw_len: usize) -> Result<Vec<u8>, PngError> {
         stream[pos + 2],
         stream[pos + 3],
     ]);
-    if adler32(&raw) != stored_adler {
+    // Adler32 em blocos com checkpoint: frame grande não vira unidade
+    // não-interrompível no fim do inflate.
+    let mut adler = (1u32, 0u32);
+    for block in raw.chunks(64 * 1024) {
+        if !checkpoint() {
+            return Err(PngError::Cancelled);
+        }
+        adler = adler32_update(adler, block);
+    }
+    if ((adler.1 << 16) | adler.0) != stored_adler {
         return Err(PngError::BadZlibStream);
     }
     Ok(raw)

@@ -25,6 +25,7 @@ use engine_physics::{
 };
 use serde_json::{json, Value};
 
+mod regression_diff;
 mod render_capture;
 mod scene_patch;
 mod shader_check;
@@ -58,6 +59,10 @@ const RENDER_REQUEST: &str =
     include_str!("../../../schemas/mcp/v1/render-capture.request.schema.json");
 const RENDER_RESPONSE: &str =
     include_str!("../../../schemas/mcp/v1/render-capture.response.schema.json");
+const REGRESSION_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/regression-diff.request.schema.json");
+const REGRESSION_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/regression-diff.response.schema.json");
 const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
 const IR_SCENE: &str = include_str!("../../../schemas/ir/v1/scene.schema.json");
 
@@ -272,6 +277,8 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         SHADER_RESPONSE,
         RENDER_REQUEST,
         RENDER_RESPONSE,
+        REGRESSION_REQUEST,
+        REGRESSION_RESPONSE,
         IR_COMMON,
         IR_SCENE,
     ] {
@@ -345,7 +352,8 @@ pub fn list_tools() -> Value {
         {"name":"entity_list","description":"Lista resumidamente as entidades de uma cena validada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(ENTITY_LIST_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)},
         {"name":"shader_check","description":"Compila um shader Slang do projeto (entry main, stage fragment) para SPIR-V e devolve bindings/hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SHADER_REQUEST).unwrap_or(Value::Null)},
-        {"name":"render_capture","description":"Captura o pass color da cena no raster CPU determinístico e grava o PNG em artifacts/render/ do projeto; passes de debug são diagnóstico estruturado.","inputSchema":serde_json::from_str::<Value>(RENDER_REQUEST).unwrap_or(Value::Null)}
+        {"name":"render_capture","description":"Captura o pass color da cena no raster CPU determinístico e grava o PNG em artifacts/render/ do projeto; passes de debug são diagnóstico estruturado.","inputSchema":serde_json::from_str::<Value>(RENDER_REQUEST).unwrap_or(Value::Null)},
+        {"name":"regression_diff","description":"Compara PNGs baseline x candidato (diretórios do projeto; candidato default artifacts/render) pelo gate visual C1 (SSIM janela/canal e pior bloco), sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(REGRESSION_REQUEST).unwrap_or(Value::Null)}
     ]})
 }
 
@@ -359,11 +367,9 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         "scene_patch" => (PATCH_REQUEST, PATCH_RESPONSE),
         "shader_check" => (SHADER_REQUEST, SHADER_RESPONSE),
         "render_capture" => (RENDER_REQUEST, RENDER_RESPONSE),
-        "regression_diff" | "export_build" => {
-            let code = match name {
-                "regression_diff" => "REGRESSION_NOT_IMPLEMENTED",
-                _ => "EXPORT_NOT_IMPLEMENTED",
-            };
+        "regression_diff" => (REGRESSION_REQUEST, REGRESSION_RESPONSE),
+        "export_build" => {
+            let code = "EXPORT_NOT_IMPLEMENTED";
             return Err(error_value(ToolError::new(
                 code,
                 format!("Ferramenta {name} ainda nao implementada nesta fatia."),
@@ -398,6 +404,7 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         "scene_patch" => scene_patch::scene_patch(&request, &deadline),
         "shader_check" => shader_check::shader_check(&request, &deadline),
         "render_capture" => render_capture::render_capture(&request, &deadline),
+        "regression_diff" => regression_diff::regression_diff(&request, &deadline),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
             "Ferramenta desconhecida.",
@@ -2614,16 +2621,18 @@ mod tests {
                 "entity_list",
                 "scene_patch",
                 "shader_check",
-                "render_capture"
+                "render_capture",
+                "regression_diff"
             ]
         );
-        for name in ["regression_diff", "export_build"] {
-            let error = dispatch_tool(name, json!({})).err().unwrap_or(Value::Null);
-            assert!(error["code"]
-                .as_str()
-                .is_some_and(|c| c.ends_with("_NOT_IMPLEMENTED")));
-            assert_eq!(error["retryable"], false);
-        }
+        // Só export_build segue declarada sem implementação.
+        let error = dispatch_tool("export_build", json!({}))
+            .err()
+            .unwrap_or(Value::Null);
+        assert!(error["code"]
+            .as_str()
+            .is_some_and(|c| c.ends_with("_NOT_IMPLEMENTED")));
+        assert_eq!(error["retryable"], false);
     }
 
     struct TestProjectCleanup(std::path::PathBuf);
@@ -2948,22 +2957,19 @@ mod tests {
         assert_eq!(values[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(
             values[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(7)
+            Some(8)
         );
         assert_eq!(values[2]["result"]["isError"], true);
     }
     #[test]
     fn unimplemented_tools_use_their_namespace() {
-        for (name, code) in [
-            ("regression_diff", "REGRESSION_NOT_IMPLEMENTED"),
-            ("export_build", "EXPORT_NOT_IMPLEMENTED"),
-        ] {
-            let err = dispatch_tool(name, json!({"contract_version": 1}))
-                .err()
-                .unwrap_or(Value::Null);
-            assert_eq!(err["code"], code, "{name}");
-            assert_eq!(err["retryable"], false, "{name}");
-        }
+        // Só export_build segue declarada sem implementação (#91
+        // fatia 3 implementou regression_diff).
+        let err = dispatch_tool("export_build", json!({"contract_version": 1}))
+            .err()
+            .unwrap_or(Value::Null);
+        assert_eq!(err["code"], "EXPORT_NOT_IMPLEMENTED");
+        assert_eq!(err["retryable"], false);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # AI-Native Cloud Game Engine
 
-> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 10 crates (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`), fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 7 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`, `render_capture`) e 2 declaradas sem implementação (`regression_diff`, `export_build`).
+> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 10 crates (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`), fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 8 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`, `render_capture`, `regression_diff`) e 1 declarada sem implementação (`export_build`).
 
 Motor de jogos próprio projetado para alta fidelidade gráfica. **Estado atual:** física determinística, shaders Slang via IR único, gate visual em CPU e operação por **agentes de IA via MCP local**. **Alvo futuro:** ray tracing (Vulkan RT), assets PBR/glTF, operação na nuvem dirigida por interface web leve (inclusive no celular) e exportação de **jogos nativos standalone** sem dependência de streaming no produto final.
 
@@ -17,7 +17,7 @@ Motor de jogos próprio projetado para alta fidelidade gráfica. **Estado atual:
 - `docs/architecture/00-overview.md` — Arquitetura alvo e fronteiras de subsistemas.
 - `docs/architecture/01-ir-and-schemas.md` — IR v1 versionado e schemas.
 - `docs/architecture/02-future-scale-and-readiness.md` — Projeção de maturidade e prevenção de retrabalho.
-- `docs/architecture/03-mcp-contract.md` — Contrato MCP v1: 9 ferramentas, 7 implementadas.
+- `docs/architecture/03-mcp-contract.md` — Contrato MCP v1: 9 ferramentas, 8 implementadas.
 - `docs/architecture/04-determinism-policy.md` — Política de determinismo.
 - `docs/architecture/05-artifact-contract.md` — Contrato de artefatos.
 - `docs/architecture/06-shaders-pipeline.md` — Pipeline de shaders Slang.
