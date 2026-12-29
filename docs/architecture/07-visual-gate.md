@@ -140,3 +140,27 @@ cadeia Slang → SPIR-V → Vulkan → frame → gate.
 - **Limites**: até 4096 px/eixo, 4096×4096 pixels, 1.000.000 de corpos;
   entrada inválida reprova com erro estruturado antes de tocar no
   driver, com as mesmas regras de vista/corpo do raster CPU.
+
+## Render graph Color+Depth (fatia 2 da #11)
+
+`render_graph_vulkan(bodies, PerspectiveView, vs, fs)` executa o graph
+declarado `default_render_graph()` (ou o de
+`render_graph_vulkan_with_passes`): pass `color_depth`
+(`GraphOperation::ColorDepth`) escreve Color+Depth com depth test
+(`Less`, Depth32Float), pass `readback` (`GraphOperation::Readback`) lê
+Color+Depth e copia os dois para staging. O executor consome a ordem
+topológica de `validate_render_graph` e despacha pela operação declarada
+de cada pass — declarar `readback` antes de `color_depth` executa igual
+(provado byte a byte no lavapipe); não há pipeline hardcoded divergente
+das declarações, e declaração incompatível com a operação reprova no
+planner. Política desta fatia: **single-writer por recurso** (múltiplos
+escritores de Color/Depth = `InvalidGraph`; composição sequencial é
+fatia futura), além de ciclo, leitura sem escritor e nome duplicado.
+Caixas 3D sob perspectiva (projeção na CPU, divide incluído; corpo
+cruzando o plano near — canto atrás, demais à frente — é erro
+estruturado `InvalidBody`, sem clipping de triângulo nesta fatia),
+sombreamento fixo por face. Oclusão é do depth buffer: ordem de entrada
+não muda o frame (provado byte a byte no teste lavapipe, com frame de
+depth em cinza, perto claro; mesma caixa a duas distâncias produz cinza
+intermediário distinto e coerente com a fórmula perspectiva).
+RT/PBR/glTF continuam alvo futuro.
