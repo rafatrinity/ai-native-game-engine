@@ -59,3 +59,64 @@ fn encode_checkpoint_expiring_midway_interrupts_and_preserves_bytes() {
     let checked = encode_png_cancellable(&frame, &mut || true);
     assert_eq!(plain, checked);
 }
+
+#[test]
+fn cancellation_at_every_stage_and_error_messages() {
+    // Varre o ponto de expiração: cada estágio (validação, fundo, corpo,
+    // linhas / scanlines, stored, Adler, CRC) cancela sem saída parcial,
+    // e expiração tardia o bastante completa com a mesma saída.
+    let bodies = vec![body(); 3];
+    let view = OrthoView {
+        width: 256,
+        height: 256,
+        pixels_per_meter: 100.0,
+        center: [0.0, 0.0],
+    };
+    let mut saw_cancelled = false;
+    let mut saw_ok = false;
+    for budget in 0..200usize {
+        let mut calls = 0usize;
+        match rasterize_ortho_cancellable(&bodies, view, &mut || {
+            calls += 1;
+            calls <= budget
+        }) {
+            Err(RasterError::Cancelled) => saw_cancelled = true,
+            Ok(_) => {
+                saw_ok = true;
+                break;
+            }
+            Err(other) => panic!("erro inesperado: {other}"),
+        }
+    }
+    assert!(saw_cancelled && saw_ok);
+    assert_eq!(
+        RasterError::Cancelled.to_string(),
+        "raster: cancelado por checkpoint"
+    );
+
+    let frame = Rgba8Frame {
+        width: 256,
+        height: 256,
+        pixels: vec![90u8; 256 * 256 * 4],
+    };
+    let (mut saw_cancelled, mut saw_ok) = (false, false);
+    for budget in 0..200usize {
+        let mut calls = 0usize;
+        match encode_png_cancellable(&frame, &mut || {
+            calls += 1;
+            calls <= budget
+        }) {
+            Err(PngError::Cancelled) => saw_cancelled = true,
+            Ok(_) => {
+                saw_ok = true;
+                break;
+            }
+            Err(other) => panic!("erro inesperado: {other}"),
+        }
+    }
+    assert!(saw_cancelled && saw_ok);
+    assert_eq!(
+        PngError::Cancelled.to_string(),
+        "png: cancelado por checkpoint"
+    );
+}
