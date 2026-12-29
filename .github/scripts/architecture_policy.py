@@ -3,11 +3,18 @@
 
 Fonte única da política: `architecture/crate-boundaries.json`, lido por este
 script (CI/local) e pelo teste Rust `crates/core/tests/architecture.rs`.
-Semântica espelhada nos dois caminhos:
-- arestas internas contam dependências de produção e build (dev fica fora);
-- apelido `package = "engine-*"` e herança `workspace = true` são resolvidos;
-- isolamento do núcleo vale para qualquer dependência, inclusive dev, com
-  comparação por segmento separado por `-`/`_`.
+Semântica espelhada nos dois caminhos (fixtures compartilhados em
+fixtures/manifests/ provam a paridade caso a caso):
+- arestas internas contam dependências de produção e build (dev fica fora)
+  e são julgadas pelo pacote real: apelido inocente com
+  `package = "engine-*"` é aresta; apelido `engine-*` com pacote real
+  inocente não é;
+- herança `workspace = true` é resolvida contra `[workspace.dependencies]`
+  (apelido sem entrada correspondente reprova);
+- isolamento do núcleo vale para qualquer dependência, inclusive dev, e
+  julga os DOIS nomes — a chave (apelido) e o pacote real: `tokio =
+  { package = "serde" }` e `net = { package = "tokio" }` reprovam igual,
+  com comparação por segmento separado por `-`/`_`.
 Entrada malformada reprova (fail-closed), nunca passa em silêncio.
 """
 import argparse
@@ -106,34 +113,60 @@ def read_toml(path: Path) -> dict:
         raise PolicyError(f"manifest ilegível {path}: {e}") from e
 
 
+PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+
+
+def _dep_attrs(key: str, value) -> dict:
+    if isinstance(value, str):
+        return {"version": value}
+    if isinstance(value, dict):
+        return dict(value)
+    raise PolicyError(f"dependência `{key}` malformada: esperado string ou tabela")
+
+
 def dependencies(manifest: dict, workspace_deps: dict) -> list:
-    """[(pacote_real, dev)] de todas as seções, incl. target.*."""
+    """[(chave, pacote_real, dev)] de todas as seções, incl. target.*.
+
+    A chave é preservada ao lado do pacote real porque o isolamento
+    julga os dois nomes; descartar a chave aqui foi o furo que deixava
+    `tokio = { package = "serde" }` passar no núcleo.
+    """
     found = []
 
-    def collect(section: dict, dev: bool):
+    def collect(section, dev: bool, where: str):
+        if section is None:
+            return
+        if not isinstance(section, dict):
+            raise PolicyError(f"seção `{where}` malformada: esperado tabela")
         for key, value in section.items():
-            attrs = value if isinstance(value, dict) else {}
+            if not PACKAGE_NAME.match(key):
+                raise PolicyError(f"nome de dependência inválido: `{key}`")
+            attrs = _dep_attrs(key, value)
+            if "workspace" in attrs and not isinstance(attrs["workspace"], bool):
+                raise PolicyError(f"`{key}.workspace` deve ser booleano")
             if attrs.get("workspace") is True:
-                base = workspace_deps.get(key)
-                if base is None:
+                if key not in workspace_deps:
                     raise PolicyError(f"`{key}.workspace = true` sem entrada em [workspace.dependencies]")
-                merged = dict(base) if isinstance(base, dict) else {}
+                merged = _dep_attrs(key, workspace_deps[key])
                 merged.update({k: v for k, v in attrs.items() if k != "workspace"})
                 attrs = merged
-            found.append((attrs.get("package", key), dev))
+            package = attrs.get("package", key)
+            if not isinstance(package, str) or not PACKAGE_NAME.match(package):
+                raise PolicyError(f"`{key}.package` inválido: {package!r}")
+            found.append((key, package, dev))
 
     for name in DEP_SECTIONS:
-        section = manifest.get(name)
-        if isinstance(section, dict):
-            collect(section, name == "dev-dependencies")
+        collect(manifest.get(name), name == "dev-dependencies", name)
     target = manifest.get("target")
-    if isinstance(target, dict):
-        for cfg in target.values():
-            if isinstance(cfg, dict):
-                for name in DEP_SECTIONS:
-                    section = cfg.get(name)
-                    if isinstance(section, dict):
-                        collect(section, name == "dev-dependencies")
+    if target is not None:
+        if not isinstance(target, dict):
+            raise PolicyError("seção `target` malformada: esperado tabela")
+        for cfg_name, cfg in target.items():
+            if not isinstance(cfg, dict):
+                raise PolicyError(f"seção `target.{cfg_name}` malformada: esperado tabela")
+            for name in DEP_SECTIONS:
+                collect(cfg.get(name), name == "dev-dependencies",
+                        f"target.{cfg_name}.{name}")
     return found
 
 
@@ -144,19 +177,26 @@ def is_banned(name: str, banned: list) -> bool:
 def check(root: Path) -> list:
     policy = load_policy(root)
     root_manifest = read_toml(root / "Cargo.toml")
-    workspace_deps = root_manifest.get("workspace", {}).get("dependencies", {})
+    workspace = root_manifest.get("workspace", {})
+    if not isinstance(workspace, dict):
+        raise PolicyError("[workspace] malformado")
+    workspace_deps = workspace.get("dependencies", {})
     if not isinstance(workspace_deps, dict):
         raise PolicyError("[workspace.dependencies] malformado")
     violations = []
     for crate in policy["crates"]:
         manifest = read_toml(root / "crates" / crate / "Cargo.toml")
-        for package, dev in dependencies(manifest, workspace_deps):
+        for key, package, dev in dependencies(manifest, workspace_deps):
             if not dev and package.startswith("engine-"):
                 target = package[len("engine-"):]
                 if target in policy["forbidden_edges"][crate]:
                     violations.append(f"[FRONTEIRA] `engine-{crate}` nao pode depender de `engine-{target}`.")
-            if crate in policy["core_crates"] and is_banned(package, policy["isolation_banned"]):
-                violations.append(f"[ISOLAMENTO] `engine-{crate}` depende de `{package}`, proibido no núcleo.")
+            if crate in policy["core_crates"] and (
+                    is_banned(key, policy["isolation_banned"])
+                    or is_banned(package, policy["isolation_banned"])):
+                violations.append(
+                    f"[ISOLAMENTO] `engine-{crate}` depende de `{key}` "
+                    f"(pacote `{package}`), proibido no núcleo.")
     return violations
 
 

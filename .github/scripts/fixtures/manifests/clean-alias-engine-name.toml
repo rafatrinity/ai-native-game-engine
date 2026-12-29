@@ -1,0 +1,2 @@
+[dependencies]
+engine-runtime = { package = "serde", version = "1" }

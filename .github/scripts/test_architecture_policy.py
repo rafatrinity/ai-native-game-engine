@@ -74,6 +74,48 @@ class ArchitecturePolicyTest(unittest.TestCase):
             with self.assertRaises(ap.PolicyError):
                 ap.check(root)
 
+    def test_shared_manifest_fixtures(self):
+        # Paridade Python×Rust sobre manifests: os mesmos fixtures são
+        # exercitados pelo teste Rust crates/core/tests/architecture.rs
+        # (crate `core`, proibido de depender de engine-runtime e de
+        # nomes com segmento `tokio`). O prefixo do nome diz o veredito:
+        # isolation-*/workspace-isolation-* reprovam por isolamento,
+        # edge-*/workspace-edge-* por fronteira, clean-*/workspace-clean-*
+        # passam, error-* reprova como malformado (fail-closed).
+        fixtures = Path(__file__).parent / "fixtures" / "manifests"
+        cases = sorted(p.name for p in fixtures.iterdir())
+        self.assertGreater(len(cases), 10)
+        for name in cases:
+            with self.subTest(fixture=name), tempfile.TemporaryDirectory() as tmp:
+                path = fixtures / name
+                if path.is_dir():
+                    crate_toml = (path / "crate.toml").read_text()
+                    root_toml = (path / "root.toml").read_text()
+                else:
+                    crate_toml = path.read_text()
+                    root_toml = None
+                root = make_root(tmp, {"core": crate_toml})
+                if root_toml is not None:
+                    (root / "Cargo.toml").write_text(root_toml)
+                stem = name.removesuffix(".toml")
+                if stem.startswith("error-"):
+                    with self.assertRaises(ap.PolicyError):
+                        ap.check(root)
+                    continue
+                violations = ap.check(root)
+                if stem.startswith(("isolation-", "workspace-isolation-")):
+                    self.assertTrue(
+                        any("ISOLAMENTO" in v for v in violations),
+                        f"{name}: esperado ISOLAMENTO, achado {violations}")
+                elif stem.startswith(("edge-", "workspace-edge-")):
+                    self.assertTrue(
+                        any("FRONTEIRA" in v for v in violations),
+                        f"{name}: esperado FRONTEIRA, achado {violations}")
+                elif stem.startswith(("clean-", "workspace-clean")):
+                    self.assertEqual(violations, [], f"{name} deveria passar")
+                else:
+                    self.fail(f"fixture sem prefixo de veredito: {name}")
+
     def test_shared_policy_fixtures(self):
         # Paridade Python×Rust: os mesmos fixtures são exercitados pelo
         # teste Rust crates/core/tests/architecture.rs. Só valid.json

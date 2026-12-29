@@ -1,0 +1,2 @@
+[workspace.dependencies]
+rt = { package = "engine-runtime", path = "crates/runtime" }

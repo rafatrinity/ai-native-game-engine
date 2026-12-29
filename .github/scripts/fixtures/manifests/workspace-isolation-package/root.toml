@@ -1,0 +1,2 @@
+[workspace.dependencies]
+net = { package = "tokio", version = "1" }

@@ -372,32 +372,131 @@ fn split_top(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
+/// Desfaz aspas TOML: string básica resolve escapes (inclusive
+/// `\uXXXX`, para `tok\u0069o` não esconder `tokio` deste caminho
+/// enquanto o `tomllib` do Python resolve), literal é verbatim e o
+/// resto (número, booleano, array) volta como está. Escape inválido
+/// mantém a barra, e a validação de nome de pacote o reprova depois.
 fn unquote(text: &str) -> String {
-    text.trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .to_owned()
+    let text = text.trim();
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        return text[1..text.len() - 1].to_owned();
+    }
+    if text.len() < 2 || !text.starts_with('"') || !text.ends_with('"') {
+        return text.to_owned();
+    }
+    let inner = &text[1..text.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('b') => out.push('\u{8}'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('f') => out.push('\u{c}'),
+            Some('r') => out.push('\r'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(kind @ ('u' | 'U')) => {
+                let digits = if kind == 'u' { 4 } else { 8 };
+                let hex: String = chars.by_ref().take(digits).collect();
+                match u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .filter(|_| hex.len() == digits)
+                    .and_then(char::from_u32)
+                {
+                    Some(decoded) => out.push(decoded),
+                    None => {
+                        out.push('\\');
+                        out.push(kind);
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn key_path(text: &str) -> Vec<String> {
     split_top(text, '.').into_iter().map(unquote).collect()
 }
 
+/// Valor sentinela da entrada que marca a existência de uma tabela
+/// (cabeçalho ou inline), mesmo vazia: sem ela, `[dependencies.tokio]`
+/// sem atributos sumiria deste caminho e passaria no isolamento,
+/// enquanto o `tomllib` do Python enxerga a dependência.
+const TABLE_MARKER: &str = "\u{0}table";
+
+/// Tabelas já definidas, para reprovar redefinição como o `tomllib`:
+/// cabeçalho/inline repetido, ou estender por chave pontilhada uma
+/// tabela já definida (e vice-versa), é TOML inválido — e era um jeito
+/// de a segunda declaração sobrescrever a primeira neste parser.
+#[derive(Default)]
+struct DefinedTables {
+    defined: BTreeSet<Vec<String>>,
+    dotted: BTreeSet<Vec<String>>,
+}
+
+impl DefinedTables {
+    fn define(&mut self, path: &[String]) -> Result<(), String> {
+        if self.defined.contains(path) || self.dotted.contains(path) {
+            return Err(format!("tabela redefinida: `{}`", path.join(".")));
+        }
+        self.defined.insert(path.to_vec());
+        Ok(())
+    }
+
+    fn dotted_intermediate(&mut self, path: &[String]) -> Result<(), String> {
+        if self.defined.contains(path) {
+            return Err(format!(
+                "chave pontilhada estende tabela definida: `{}`",
+                path.join(".")
+            ));
+        }
+        self.dotted.insert(path.to_vec());
+        Ok(())
+    }
+}
+
 /// Registra `chave = valor`, expandindo tabelas inline em caminhos completos.
-fn insert(prefix: &[String], assignment: &str, out: &mut Vec<Entry>) -> Result<(), String> {
+fn insert(
+    prefix: &[String],
+    assignment: &str,
+    out: &mut Vec<Entry>,
+    tables: &mut DefinedTables,
+) -> Result<(), String> {
     let mut parts = split_top(assignment, '=').into_iter();
     let key = parts.next().unwrap_or_default();
     let value = parts.collect::<Vec<_>>().join("=");
     if key.is_empty() || value.is_empty() {
         return Err(format!("linha não reconhecida: `{assignment}`"));
     }
+    let key_parts = key_path(key);
+    for cut in 1..key_parts.len() {
+        let mut intermediate = prefix.to_vec();
+        intermediate.extend_from_slice(&key_parts[..cut]);
+        tables.dotted_intermediate(&intermediate)?;
+    }
     let mut path = prefix.to_vec();
-    path.extend(key_path(key));
+    path.extend(key_parts);
 
     match value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
         Some(inner) => {
+            tables.define(&path)?;
+            out.push((path.clone(), TABLE_MARKER.to_owned()));
             for item in split_top(inner, ',') {
                 if !item.is_empty() {
-                    insert(&path, item, out)?;
+                    insert(&path, item, out, tables)?;
                 }
             }
         }
@@ -412,6 +511,7 @@ fn parse(text: &str) -> Result<Vec<Entry>, String> {
     }
     let mut entries = Vec::new();
     let mut table = Vec::new();
+    let mut tables = DefinedTables::default();
     let mut pending = String::new();
     for line in text.lines() {
         pending.push_str(strip_comment(line));
@@ -427,27 +527,38 @@ fn parse(text: &str) -> Result<Vec<Entry>, String> {
                 .and_then(|rest| rest.strip_suffix(']'))
                 .filter(|inner| !inner.contains(['[', ']']));
             match inner {
-                Some(inner) => table = key_path(inner),
+                Some(inner) => {
+                    table = key_path(inner);
+                    tables.define(&table)?;
+                    entries.push((table.clone(), TABLE_MARKER.to_owned()));
+                }
                 None => {
                     return Err(format!("cabeçalho de tabela malformado: `{logical}`"));
                 }
             }
         } else if !logical.is_empty() {
-            insert(&table, logical, &mut entries)?;
+            insert(&table, logical, &mut entries, &mut tables)?;
         }
     }
-    if pending.trim().is_empty() {
-        Ok(entries)
-    } else {
-        Err("colchete ou chave sem fechamento".to_owned())
+    if !pending.trim().is_empty() {
+        return Err("colchete ou chave sem fechamento".to_owned());
     }
+    // Atribuição duplicada do mesmo caminho é TOML inválido; sem esta
+    // checagem a última sobrescreveria a primeira em silêncio.
+    let mut seen = BTreeSet::new();
+    for (path, value) in &entries {
+        if value != TABLE_MARKER && !seen.insert(path) {
+            return Err(format!("chave duplicada: `{}`", path.join(".")));
+        }
+    }
+    Ok(entries)
 }
 
-/// Dependências declaradas em `[workspace.dependencies]` no `Cargo.toml`
-/// raiz, por chave, para resolver `workspace = true` nos crates.
-fn workspace_dependencies() -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+/// Dependências declaradas em `[workspace.dependencies]`, por chave,
+/// para resolver `workspace = true` nos crates.
+fn workspace_dependencies_from(entries: &[Entry]) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut found: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (path, value) in read_manifest("Cargo.toml")? {
+    for (path, value) in entries {
         if path.first().map(String::as_str) != Some("workspace")
             || path.get(1).map(String::as_str) != Some("dependencies")
         {
@@ -456,13 +567,29 @@ fn workspace_dependencies() -> Result<BTreeMap<String, BTreeMap<String, String>>
         let Some(key) = path.get(2) else {
             continue;
         };
-        let attr = path.get(3).map_or("version", String::as_str);
-        found
-            .entry(key.clone())
-            .or_default()
-            .insert(attr.to_owned(), value);
+        let attrs = found.entry(key.clone()).or_default();
+        if value != TABLE_MARKER {
+            let attr = path.get(3).map_or("version", String::as_str);
+            attrs.insert(attr.to_owned(), value.clone());
+        }
     }
-    Ok(found)
+    found
+}
+
+fn workspace_dependencies() -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    Ok(workspace_dependencies_from(&read_manifest("Cargo.toml")?))
+}
+
+/// Nome de chave/pacote válido, espelho de `PACKAGE_NAME` no Python:
+/// reprova vazio, espaço e escape não resolvido em vez de deixar o
+/// nome escapar da comparação de isolamento.
+fn valid_package_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Dependências de `[dependencies]`, `[dev-dependencies]`,
@@ -474,7 +601,13 @@ fn workspace_dependencies() -> Result<BTreeMap<String, BTreeMap<String, String>>
 /// resolvido contra `[workspace.dependencies]` da raiz; apelido sem
 /// entrada correspondente é erro explícito, nunca silêncio.
 fn dependencies(entries: &[Entry]) -> Result<Vec<Dependency>, String> {
-    let workspace = workspace_dependencies()?;
+    dependencies_with_workspace(entries, &workspace_dependencies()?)
+}
+
+fn dependencies_with_workspace(
+    entries: &[Entry],
+    workspace: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<Vec<Dependency>, String> {
     let mut found: BTreeMap<(Vec<String>, String), BTreeMap<String, String>> = BTreeMap::new();
     for (path, value) in entries {
         let start = if path.first().is_some_and(|s| s == "target") {
@@ -493,31 +626,56 @@ fn dependencies(entries: &[Entry]) -> Result<Vec<Dependency>, String> {
         // ocorrências em seções distintas não colidem.
         let section: Vec<String> = path[..=start].to_vec();
         let attrs = found.entry((section, key.clone())).or_default();
+        if value == TABLE_MARKER {
+            // Tabela vazia ainda é dependência declarada.
+            continue;
+        }
         // `nome = "1.0"` é a forma curta de `version = "1.0"`.
         let attr = path.get(start + 2).map_or("version", String::as_str);
-        attrs.insert(attr.to_owned(), value.clone());
+        if attrs.insert(attr.to_owned(), value.clone()).is_some() {
+            return Err(format!("atributo duplicado em `{key}.{attr}`"));
+        }
     }
     let mut result = Vec::new();
     for ((section, key), mut attrs) in found {
+        if !valid_package_name(&key) {
+            return Err(format!("nome de dependência inválido: `{key}`"));
+        }
         let dev = section.last().map(String::as_str) == Some("dev-dependencies");
         let mut inherited = false;
-        if attrs.get("workspace").map(String::as_str) == Some("true") {
-            let base = workspace.get(&key).ok_or_else(|| {
-                format!("`{key}.workspace = true` sem entrada em [workspace.dependencies]")
-            })?;
-            // Atributos locais (ex.: features) vencem; o resto é herdado.
-            for (attr, value) in base {
-                attrs.entry(attr.clone()).or_insert_with(|| value.clone());
+        match attrs.get("workspace").map(String::as_str) {
+            Some("true") => {
+                let base = workspace.get(&key).ok_or_else(|| {
+                    format!("`{key}.workspace = true` sem entrada em [workspace.dependencies]")
+                })?;
+                // Atributos locais (ex.: features) vencem; o resto é herdado.
+                for (attr, value) in base {
+                    attrs.entry(attr.clone()).or_insert_with(|| value.clone());
+                }
+                attrs.remove("workspace");
+                inherited = true;
             }
-            attrs.remove("workspace");
-            inherited = true;
+            Some("false") | None => {}
+            Some(other) => {
+                return Err(format!(
+                    "`{key}.workspace` deve ser booleano, achado `{other}`"
+                ));
+            }
         }
-        result.push(Dependency {
+        let dep = Dependency {
             key,
             attrs,
             dev,
             inherited,
-        });
+        };
+        if !valid_package_name(dep.package()) {
+            return Err(format!(
+                "`{}.package` inválido: `{}`",
+                dep.key,
+                dep.package()
+            ));
+        }
+        result.push(dep);
     }
     Ok(result)
 }
@@ -528,6 +686,16 @@ fn is_banned(name: &str, banned: &[String]) -> bool {
     name.to_ascii_lowercase()
         .split(['-', '_'])
         .any(|segment| banned.iter().any(|b| b == segment))
+}
+
+/// Isolamento do núcleo julga os DOIS nomes da dependência — a chave
+/// (apelido) e o pacote real —, mesma semântica do verificador Python:
+/// `tokio = { package = "serde" }` reprova pelo apelido e
+/// `net = { package = "tokio" }` pelo pacote. (Aresta interna, ao
+/// contrário, é julgada só pelo pacote real: apelido `engine-*` com
+/// pacote inocente não é dependência do crate apelidado.)
+fn isolation_banned(dep: &Dependency, banned: &[String]) -> bool {
+    is_banned(&dep.key, banned) || is_banned(dep.package(), banned)
 }
 
 /// Arestas internas que entram no build (dev-dependencies ficam de fora).
@@ -641,9 +809,7 @@ fn core_crates_stay_isolated_from_network_and_cloud() -> Result<(), String> {
     let mut violations = Vec::new();
     for name in &policy.core_crates {
         for dep in dependencies(&crate_manifest(name)?)? {
-            if is_banned(&dep.key, &policy.isolation_banned)
-                || is_banned(dep.package(), &policy.isolation_banned)
-            {
+            if isolation_banned(&dep, &policy.isolation_banned) {
                 violations.push(format!(
                     "engine-{name} -> {} (pacote {})",
                     dep.key,
@@ -916,6 +1082,75 @@ fn shared_policy_fixtures_match_the_python_verifier() -> Result<(), String> {
             );
         } else {
             assert!(result.is_err(), "{name} deveria reprovar, passou");
+        }
+    }
+    Ok(())
+}
+
+/// Paridade Python×Rust sobre manifests: os mesmos fixtures são
+/// exercitados pelo unittest do verificador Python, como se fossem o
+/// manifest do crate `core` (proibido de depender de engine-runtime e
+/// de nomes com segmento proibido). O prefixo do nome diz o veredito:
+/// `isolation-*`/`workspace-isolation-*` reprovam por isolamento,
+/// `edge-*`/`workspace-edge-*` por fronteira, `clean-*`/
+/// `workspace-clean*` passam e `error-*` reprova como malformado.
+#[test]
+fn shared_manifest_fixtures_match_the_python_verifier() -> Result<(), String> {
+    let policy = load_policy()?;
+    let dir = workspace_root().join(".github/scripts/fixtures/manifests");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map_err(|e| format!("fixtures ilegíveis em {}: {e}", dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        names.len() > 10,
+        "fixtures compartilhados incompletos: {names:?}"
+    );
+    for name in &names {
+        let path = dir.join(name);
+        let (crate_text, workspace) = if path.is_dir() {
+            let root_text = fs::read_to_string(path.join("root.toml"))
+                .map_err(|e| format!("fixture {name}/root.toml ilegível: {e}"))?;
+            let crate_text = fs::read_to_string(path.join("crate.toml"))
+                .map_err(|e| format!("fixture {name}/crate.toml ilegível: {e}"))?;
+            (crate_text, workspace_dependencies_from(&parse(&root_text)?))
+        } else {
+            let crate_text =
+                fs::read_to_string(&path).map_err(|e| format!("fixture {name} ilegível: {e}"))?;
+            (crate_text, BTreeMap::new())
+        };
+        let stem = name.strip_suffix(".toml").unwrap_or(name);
+        let outcome = parse(&crate_text)
+            .and_then(|entries| dependencies_with_workspace(&entries, &workspace));
+        if stem.starts_with("error-") {
+            assert!(outcome.is_err(), "{name} deveria reprovar, passou");
+            continue;
+        }
+        let deps = outcome.map_err(|e| format!("{name}: {e}"))?;
+        let isolation = deps
+            .iter()
+            .any(|dep| isolation_banned(dep, &policy.isolation_banned));
+        let targets: BTreeSet<String> = deps
+            .iter()
+            .filter(|dep| !dep.dev)
+            .filter_map(|dep| dep.internal_target().map(str::to_owned))
+            .collect();
+        let graph: BTreeMap<String, BTreeSet<String>> =
+            [("core".to_owned(), targets)].into_iter().collect();
+        let edge = !edge_violations(&graph, &policy).is_empty();
+        if stem.starts_with("isolation-") || stem.starts_with("workspace-isolation-") {
+            assert!(isolation, "{name}: esperado isolamento, deps sem proibido");
+        } else if stem.starts_with("edge-") || stem.starts_with("workspace-edge-") {
+            assert!(edge, "{name}: esperado fronteira proibida");
+        } else if stem.starts_with("clean-") || stem.starts_with("workspace-clean") {
+            assert!(
+                !isolation && !edge,
+                "{name} deveria passar (isolation={isolation}, edge={edge})"
+            );
+        } else {
+            return Err(format!("fixture sem prefixo de veredito: {name}"));
         }
     }
     Ok(())

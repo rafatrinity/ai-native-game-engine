@@ -1,0 +1,2 @@
+[workspace.dependencies]
+tokio = { package = "serde", version = "1" }

@@ -1,0 +1,2 @@
+[target.'cfg(target_os = "linux")'.dependencies]
+net = { package = "tokio", version = "1" }
