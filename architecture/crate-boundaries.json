@@ -1,0 +1,17 @@
+{
+  "crates": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
+  "forbidden_edges": {
+    "ir": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script"],
+    "core": ["physics", "scene", "render", "runtime", "mcp", "export", "script"],
+    "physics": ["scene", "render", "runtime", "mcp", "export", "script"],
+    "scene": ["physics", "render", "runtime", "mcp", "export", "script"],
+    "render": ["physics", "runtime", "mcp", "export", "script"],
+    "runtime": ["mcp", "export"],
+    "mcp": ["export"],
+    "export": ["mcp"],
+    "script": ["physics", "scene", "render", "runtime", "mcp", "export"],
+    "shaders": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script"]
+  },
+  "core_crates": ["ir", "core", "physics", "scene"],
+  "isolation_banned": ["tokio", "reqwest", "hyper", "tonic", "prost", "webrtc", "nvenc", "aws", "gcp", "azure", "axum", "actix"]
+}

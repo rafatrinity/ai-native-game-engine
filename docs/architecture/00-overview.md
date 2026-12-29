@@ -103,6 +103,12 @@ os schemas congelados do IR v1, regras semânticas multi-cena e migrações
 forward-only). As demais crates existem como fronteiras declaradas no
 workspace (stubs), a serem implementadas milestone a milestone.
 
+A política de fronteiras entre crates (arestas proibidas e isolamento do
+núcleo) tem fonte única em `architecture/crate-boundaries.json`, lida pelo
+teste de arquitetura Rust e pelo verificador Python do CI
+(`.github/scripts/architecture_policy.py`); editar um caminho sem o outro
+é impossível sem editar o mesmo arquivo (issue #72).
+
 ### Módulos planejados (ainda fora do workspace)
 
 ```mermaid

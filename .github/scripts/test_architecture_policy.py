@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Testes do verificador de fronteiras: python3 -m unittest discover -s .github/scripts"""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import architecture_policy as ap
+
+POLICY = {
+    "crates": ["ir", "core", "mcp", "runtime"],
+    "forbidden_edges": {
+        "ir": ["core", "mcp", "runtime"],
+        "core": ["mcp", "runtime"],
+        "mcp": [],
+        "runtime": ["mcp"],
+    },
+    "core_crates": ["ir", "core"],
+    "isolation_banned": ["tokio", "aws"],
+}
+
+
+def make_root(tmp: str, manifests: dict) -> Path:
+    root = Path(tmp)
+    (root / "architecture").mkdir()
+    (root / "architecture" / "crate-boundaries.json").write_text(json.dumps(POLICY))
+    (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+    for crate in POLICY["crates"]:
+        d = root / "crates" / crate
+        d.mkdir(parents=True)
+        (d / "Cargo.toml").write_text(manifests.get(crate, f'[package]\nname = "engine-{crate}"\n'))
+    return root
+
+
+class ArchitecturePolicyTest(unittest.TestCase):
+    def test_clean_workspace_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {"mcp": '[dependencies]\nengine-runtime = { path = "../runtime" }\n'})
+            self.assertEqual(ap.check(root), [])
+
+    def test_forbidden_edge_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {"ir": '[dependencies]\nengine-core = { path = "../core" }\n'})
+            violations = ap.check(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("FRONTEIRA", violations[0])
+
+    def test_alias_package_cannot_hide_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {"core": '[dependencies]\nrt = { package = "engine-runtime", path = "../runtime" }\n'})
+            self.assertEqual(len(ap.check(root)), 1)
+
+    def test_dev_dependency_edge_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {"runtime": '[dev-dependencies]\nengine-mcp = { path = "../mcp" }\n'})
+            self.assertEqual(ap.check(root), [])
+
+    def test_build_dependency_edge_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {"runtime": '[build-dependencies]\nengine-mcp = { path = "../mcp" }\n'})
+            self.assertEqual(len(ap.check(root)), 1)
+
+    def test_core_isolation_by_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {"core": '[dependencies]\naws-sdk-s3 = "1"\nhypervisor-tools = "1"\n'})
+            violations = ap.check(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("ISOLAMENTO", violations[0])
+
+    def test_malformed_policy_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {})
+            (root / "architecture" / "crate-boundaries.json").write_text("{quebrado")
+            with self.assertRaises(ap.PolicyError):
+                ap.check(root)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -103,21 +103,6 @@ jobs:
                               "(ou adicione label `docs-only` / `refactor-no-behavior`)."
                           )
 
-          # 3. Isolamento do nucleo da engine (Cargo.toml)
-          core_crates = {"ir", "core", "physics", "scene"}
-          forbidden_deps = re.compile(
-              r"\b(tokio|reqwest|hyper|tonic|prost|webrtc|nvenc|aws[-_]|gcp[-_]|azure[-_]|axum|actix)\b",
-              re.I,
-          )
-          for crate in sorted(core_crates):
-              toml_path = f"crates/{crate}/Cargo.toml"
-              if os.path.isfile(toml_path):
-                  content = open(toml_path, encoding="utf-8").read()
-                  for m in forbidden_deps.finditer(content):
-                      errors.append(
-                          f"[ISOLAMENTO] `{toml_path}` contém dependência proibida no núcleo: `{m.group(0)}`."
-                      )
-
           # 4. Bypasses proibidos nas linhas adicionadas (+)
           bypass_re = re.compile(
               r"(#\[allow\(|#\[ignore\]|\bnoqa\b|\bnolint\b|pragma\s+disable|\btodo!\(|\bunimplemented!\(|\bTODO\s*:)",
@@ -171,25 +156,6 @@ jobs:
               errors.append("[ESCOPO] PR sem bloco yaml de escopo estruturado (layer + in_scope sao obrigatorios).")
 
 
-          # 6. Direcao das dependencias entre crates (fronteiras de dominio)
-          forbidden_edges = {
-              "ir": {"core", "physics", "scene", "render", "runtime", "mcp", "export"},
-              "core": {"physics", "scene", "render", "runtime", "mcp", "export"},
-              "physics": {"scene", "render", "runtime", "mcp", "export"},
-              "scene": {"physics", "render", "runtime", "mcp", "export"},
-              "render": {"physics", "runtime", "mcp", "export"},
-              "runtime": {"mcp", "export"},
-              "mcp": {"export"},
-              "export": {"mcp"},
-          }
-          for crate, forbidden in forbidden_edges.items():
-              toml_path = f"crates/{crate}/Cargo.toml"
-              if os.path.isfile(toml_path):
-                  content = open(toml_path, encoding="utf-8").read()
-                  for dep in re.findall(r"engine-(\w+)\s*=\s*\{[^}]*path\s*=", content):
-                      if dep in forbidden:
-                          errors.append(f"[FRONTEIRA] `engine-{crate}` nao pode depender de `engine-{dep}`.")
-
           if errors:
               print("Violações mecânicas detectadas:")
               for err in errors:
@@ -198,6 +164,11 @@ jobs:
 
           print("Todos os gates mecânicos passaram.")
           EOF
+
+      - name: Crate boundaries (single-source policy, issue 72)
+        run: |
+          python3 .github/scripts/architecture_policy.py
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
   rust-checks:
     runs-on: ubuntu-latest

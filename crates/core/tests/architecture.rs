@@ -7,53 +7,176 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-const CRATES: [&str; 10] = [
-    "ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders",
-];
+/// Política de fronteiras: fonte única em
+/// `architecture/crate-boundaries.json`, lida também pelo verificador
+/// Python do CI (`.github/scripts/architecture_policy.py`). Divergência
+/// entre os dois caminhos é impossível sem editar o mesmo arquivo.
+struct Policy {
+    crates: Vec<String>,
+    forbidden_edges: BTreeMap<String, BTreeSet<String>>,
+    core_crates: Vec<String>,
+    isolation_banned: Vec<String>,
+}
 
-const FORBIDDEN_EDGES: [(&str, &[&str]); 10] = [
-    (
-        "ir",
-        &[
-            "core", "physics", "scene", "render", "runtime", "mcp", "export", "script",
-        ],
-    ),
-    (
-        "core",
-        &[
-            "physics", "scene", "render", "runtime", "mcp", "export", "script",
-        ],
-    ),
-    (
-        "physics",
-        &["scene", "render", "runtime", "mcp", "export", "script"],
-    ),
-    (
-        "scene",
-        &["physics", "render", "runtime", "mcp", "export", "script"],
-    ),
-    ("render", &["physics", "runtime", "mcp", "export", "script"]),
-    ("runtime", &["mcp", "export"]),
-    ("mcp", &["export"]),
-    ("export", &["mcp"]),
-    (
-        "script",
-        &["physics", "scene", "render", "runtime", "mcp", "export"],
-    ),
-    (
-        "shaders",
-        &[
-            "core", "physics", "scene", "render", "runtime", "mcp", "export", "script",
-        ],
-    ),
-];
+enum Json {
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
 
-const CORE_CRATES: [&str; 4] = ["ir", "core", "physics", "scene"];
+fn parse_json(text: &str) -> Result<Json, String> {
+    fn ws(chars: &[char], i: &mut usize) {
+        while chars.get(*i).is_some_and(|c| c.is_whitespace()) {
+            *i += 1;
+        }
+    }
+    fn value(chars: &[char], i: &mut usize) -> Result<Json, String> {
+        ws(chars, i);
+        match chars.get(*i) {
+            Some('"') => {
+                *i += 1;
+                let mut out = String::new();
+                loop {
+                    match chars.get(*i) {
+                        Some('"') => {
+                            *i += 1;
+                            return Ok(Json::Str(out));
+                        }
+                        Some('\\') => {
+                            *i += 1;
+                            match chars.get(*i) {
+                                Some(c @ ('"' | '\\' | '/')) => out.push(*c),
+                                Some('n') => out.push('\n'),
+                                Some('t') => out.push('\t'),
+                                Some('r') => out.push('\r'),
+                                other => return Err(format!("escape JSON inválido: {other:?}")),
+                            }
+                            *i += 1;
+                        }
+                        Some(c) => {
+                            out.push(*c);
+                            *i += 1;
+                        }
+                        None => return Err("string JSON sem fechamento".to_owned()),
+                    }
+                }
+            }
+            Some('[') => {
+                *i += 1;
+                let mut items = Vec::new();
+                ws(chars, i);
+                if chars.get(*i) == Some(&']') {
+                    *i += 1;
+                    return Ok(Json::Arr(items));
+                }
+                loop {
+                    items.push(value(chars, i)?);
+                    ws(chars, i);
+                    match chars.get(*i) {
+                        Some(',') => *i += 1,
+                        Some(']') => {
+                            *i += 1;
+                            return Ok(Json::Arr(items));
+                        }
+                        other => return Err(format!("array JSON malformado: {other:?}")),
+                    }
+                }
+            }
+            Some('{') => {
+                *i += 1;
+                let mut entries = Vec::new();
+                ws(chars, i);
+                if chars.get(*i) == Some(&'}') {
+                    *i += 1;
+                    return Ok(Json::Obj(entries));
+                }
+                loop {
+                    let key = match value(chars, i)? {
+                        Json::Str(k) => k,
+                        _ => return Err("chave de objeto JSON não é string".to_owned()),
+                    };
+                    ws(chars, i);
+                    if chars.get(*i) != Some(&':') {
+                        return Err("objeto JSON sem `:`".to_owned());
+                    }
+                    *i += 1;
+                    entries.push((key, value(chars, i)?));
+                    ws(chars, i);
+                    match chars.get(*i) {
+                        Some(',') => *i += 1,
+                        Some('}') => {
+                            *i += 1;
+                            return Ok(Json::Obj(entries));
+                        }
+                        other => return Err(format!("objeto JSON malformado: {other:?}")),
+                    }
+                }
+            }
+            other => Err(format!(
+                "valor JSON fora do subconjunto da política: {other:?}"
+            )),
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let parsed = value(&chars, &mut i)?;
+    ws(&chars, &mut i);
+    if i != chars.len() {
+        return Err("lixo após o JSON da política".to_owned());
+    }
+    Ok(parsed)
+}
 
-const ISOLATION_BANNED: [&str; 12] = [
-    "tokio", "reqwest", "hyper", "tonic", "prost", "webrtc", "nvenc", "aws", "gcp", "azure",
-    "axum", "actix",
-];
+fn json_strings(value: &Json) -> Result<Vec<String>, String> {
+    match value {
+        Json::Arr(items) => items
+            .iter()
+            .map(|item| match item {
+                Json::Str(s) => Ok(s.clone()),
+                _ => Err("política: esperado array de strings".to_owned()),
+            })
+            .collect(),
+        _ => Err("política: esperado array de strings".to_owned()),
+    }
+}
+
+fn load_policy() -> Result<Policy, String> {
+    let path = workspace_root().join("architecture/crate-boundaries.json");
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
+    let Json::Obj(fields) = parse_json(&text)? else {
+        return Err("política: raiz deve ser objeto".to_owned());
+    };
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+            .ok_or_else(|| format!("política sem `{name}`"))
+    };
+    let crates = json_strings(get("crates")?)?;
+    let Json::Obj(edges) = get("forbidden_edges")? else {
+        return Err("política: `forbidden_edges` deve ser objeto".to_owned());
+    };
+    let mut forbidden_edges = BTreeMap::new();
+    for (crate_name, targets) in edges {
+        forbidden_edges.insert(
+            crate_name.clone(),
+            json_strings(targets)?.into_iter().collect(),
+        );
+    }
+    if forbidden_edges.len() != crates.len()
+        || crates.iter().any(|c| !forbidden_edges.contains_key(c))
+    {
+        return Err("política: `forbidden_edges` deve ter uma entrada por crate".to_owned());
+    }
+    Ok(Policy {
+        crates,
+        forbidden_edges,
+        core_crates: json_strings(get("core_crates")?)?,
+        isolation_banned: json_strings(get("isolation_banned")?)?,
+    })
+}
 
 /// Caminho completo de uma chave (tabela + chave) e seu valor bruto.
 type Entry = (Vec<String>, String);
@@ -305,22 +428,22 @@ fn dependencies(entries: &[Entry]) -> Result<Vec<Dependency>, String> {
 
 /// Compara por segmentos separados por `-` ou `_`: `hyper-util` e `aws-sdk-s3`
 /// são proibidos, `hypervisor-tools` não.
-fn is_banned(name: &str) -> bool {
+fn is_banned(name: &str, banned: &[String]) -> bool {
     name.to_ascii_lowercase()
         .split(['-', '_'])
-        .any(|segment| ISOLATION_BANNED.contains(&segment))
+        .any(|segment| banned.iter().any(|b| b == segment))
 }
 
 /// Arestas internas que entram no build (dev-dependencies ficam de fora).
-fn internal_graph() -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+fn internal_graph(policy: &Policy) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut graph = BTreeMap::new();
-    for name in CRATES {
+    for name in &policy.crates {
         let targets = dependencies(&crate_manifest(name)?)?
             .iter()
             .filter(|dep| !dep.dev)
             .filter_map(|dep| dep.internal_target().map(str::to_owned))
             .collect();
-        graph.insert(name.to_owned(), targets);
+        graph.insert(name.clone(), targets);
     }
     Ok(graph)
 }
@@ -357,10 +480,23 @@ fn find_cycle(graph: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>>
         .find_map(|node| visit_node(node, graph, &mut Vec::new(), &mut done))
 }
 
+fn edge_violations(graph: &BTreeMap<String, BTreeSet<String>>, policy: &Policy) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (from, banned) in &policy.forbidden_edges {
+        for to in graph.get(from).into_iter().flatten() {
+            if banned.contains(to) {
+                violations.push(format!("engine-{from} -> engine-{to}"));
+            }
+        }
+    }
+    violations
+}
+
 #[test]
 fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
+    let policy = load_policy()?;
     let root = workspace_root();
-    for name in CRATES {
+    for name in &policy.crates {
         assert!(
             root.join("crates").join(name).join("Cargo.toml").is_file(),
             "crate `{name}`: crates/{name}/Cargo.toml não existe"
@@ -381,7 +517,11 @@ fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
         .collect();
     members.sort();
 
-    let mut expected: Vec<String> = CRATES.iter().map(|n| format!("crates/{n}")).collect();
+    let mut expected: Vec<String> = policy
+        .crates
+        .iter()
+        .map(|n| format!("crates/{n}"))
+        .collect();
     expected.sort();
     assert_eq!(
         members, expected,
@@ -392,25 +532,22 @@ fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
 
 #[test]
 fn internal_dependencies_respect_the_allowed_direction() -> Result<(), String> {
-    let graph = internal_graph()?;
-    let mut violations = Vec::new();
-    for (from, banned) in FORBIDDEN_EDGES {
-        for to in graph.get(from).into_iter().flatten() {
-            if banned.contains(&to.as_str()) {
-                violations.push(format!("engine-{from} -> engine-{to}"));
-            }
-        }
-    }
+    let policy = load_policy()?;
+    let graph = internal_graph(&policy)?;
+    let violations = edge_violations(&graph, &policy);
     assert!(violations.is_empty(), "arestas proibidas: {violations:?}");
     Ok(())
 }
 
 #[test]
 fn core_crates_stay_isolated_from_network_and_cloud() -> Result<(), String> {
+    let policy = load_policy()?;
     let mut violations = Vec::new();
-    for name in CORE_CRATES {
+    for name in &policy.core_crates {
         for dep in dependencies(&crate_manifest(name)?)? {
-            if is_banned(&dep.key) || is_banned(dep.package()) {
+            if is_banned(&dep.key, &policy.isolation_banned)
+                || is_banned(dep.package(), &policy.isolation_banned)
+            {
                 violations.push(format!(
                     "engine-{name} -> {} (pacote {})",
                     dep.key,
@@ -429,11 +566,12 @@ fn core_crates_stay_isolated_from_network_and_cloud() -> Result<(), String> {
 /// ADR 0009: o runtime WASM (e seu timer de parede) fica só em `engine-script`.
 #[test]
 fn wasmtime_is_restricted_to_the_script_crate() -> Result<(), String> {
+    let policy = load_policy()?;
     let mut users = BTreeSet::new();
-    for name in CRATES {
+    for name in &policy.crates {
         for dep in dependencies(&crate_manifest(name)?)? {
             if dep.package().starts_with("wasmtime") {
-                users.insert(name);
+                users.insert(name.as_str());
             }
         }
     }
@@ -451,7 +589,8 @@ fn every_crate_inherits_workspace_metadata_and_lints() -> Result<(), String> {
     if !publish_false {
         violations.push("raiz: falta `publish = false` em [workspace.package]".to_owned());
     }
-    for name in CRATES {
+    let policy = load_policy()?;
+    for name in &policy.crates {
         let entries = crate_manifest(name)?;
         let required = [
             "package.version.workspace",
@@ -484,8 +623,9 @@ fn every_crate_inherits_workspace_metadata_and_lints() -> Result<(), String> {
 
 #[test]
 fn internal_dependencies_point_to_existing_crates_by_path() -> Result<(), String> {
+    let policy = load_policy()?;
     let mut violations = Vec::new();
-    for name in CRATES {
+    for name in &policy.crates {
         for dep in dependencies(&crate_manifest(name)?)? {
             let path = dep.attrs.get("path");
             let Some(target) = dep.internal_target() else {
@@ -497,7 +637,7 @@ fn internal_dependencies_point_to_existing_crates_by_path() -> Result<(), String
                 }
                 continue;
             };
-            if !CRATES.contains(&target) {
+            if !policy.crates.iter().any(|c| c == target) {
                 violations.push(format!("engine-{name}: engine-{target} não existe"));
             }
             let expected = if dep.inherited {
@@ -526,7 +666,7 @@ fn internal_dependencies_point_to_existing_crates_by_path() -> Result<(), String
 
 #[test]
 fn internal_dependency_graph_is_acyclic() -> Result<(), String> {
-    let cycle = find_cycle(&internal_graph()?);
+    let cycle = find_cycle(&internal_graph(&load_policy()?)?);
     assert!(cycle.is_none(), "ciclo entre crates engine-*: {cycle:?}");
     Ok(())
 }
@@ -588,7 +728,12 @@ version = "0.1"
     )?;
     let found: Vec<(String, bool)> = dependencies(&entries)?
         .iter()
-        .map(|dep| (dep.package().to_owned(), is_banned(dep.package())))
+        .map(|dep| {
+            (
+                dep.package().to_owned(),
+                is_banned(dep.package(), &["tokio".to_owned(), "hyper".to_owned()]),
+            )
+        })
         .collect();
     let expected = [
         ("tokio", true),
@@ -641,4 +786,21 @@ fn malformed_table_header_is_rejected() {
     assert!(parse("[dependencies] lixo = 1\n").is_err());
     assert!(parse("[[dependencies]]\n").is_err());
     assert!(parse("[dependencies\n").is_err());
+}
+
+/// Prova negativa da fonte única: a mesma política que o CI lê reprova uma
+/// aresta sintética proibida neste caminho (Rust), como o verificador
+/// Python reprova no dele (test_architecture_policy.py).
+#[test]
+fn policy_rejects_a_synthetic_forbidden_edge() -> Result<(), String> {
+    let policy = load_policy()?;
+    let graph: BTreeMap<String, BTreeSet<String>> =
+        [("ir".to_owned(), BTreeSet::from(["core".to_owned()]))]
+            .into_iter()
+            .collect();
+    assert_eq!(
+        edge_violations(&graph, &policy),
+        ["engine-ir -> engine-core"]
+    );
+    Ok(())
 }
