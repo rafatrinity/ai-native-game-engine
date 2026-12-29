@@ -60,7 +60,25 @@ fn vulkan_lavapipe_matches_cpu_raster() -> Result<(), Box<dyn std::error::Error>
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
-    println!("adapter fallback: {}", describe_fallback_adapter()?);
+    // Identidade do adapter efetivo: describe e render passam pelo mesmo
+    // request_fallback_adapter, que valida o get_info() do adapter
+    // selecionado (Vulkan + CPU + lavapipe/llvmpipe) antes de renderizar;
+    // divergência seria VulkanError::UnexpectedAdapter, não frame.
+    let adapter = describe_fallback_adapter()?;
+    println!("adapter fallback: {adapter}");
+    let adapter_lower = adapter.to_lowercase();
+    assert!(
+        adapter_lower.contains("lavapipe") || adapter_lower.contains("llvmpipe"),
+        "adapter efetivo não é lavapipe/llvmpipe: {adapter}"
+    );
+    assert!(
+        adapter.contains("Cpu"),
+        "adapter efetivo não é CPU/software: {adapter}"
+    );
+    assert!(
+        adapter.contains("Vulkan"),
+        "adapter efetivo não é Vulkan: {adapter}"
+    );
 
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-lavapipe-{}",

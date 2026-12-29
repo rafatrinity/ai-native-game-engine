@@ -110,7 +110,13 @@ cadeia Slang → SPIR-V → Vulkan → frame → gate.
 - **Adapter fallback forçado** (`force_fallback_adapter`): o produtor é o
   driver de software (lavapipe/Mesa), não a GPU da máquina. Sem adapter
   fallback, erro estruturado `VulkanError::NoFallbackAdapter` — nunca
-  fallback silencioso para GPU física.
+  fallback silencioso para GPU física. Forçar fallback não basta como
+  prova: o `adapter.get_info()` do adapter efetivamente selecionado é
+  validado antes de `request_device`/renderização (backend Vulkan,
+  `device_type` CPU, nome/driver contendo `lavapipe` ou `llvmpipe` — o
+  Mesa reporta o device como `llvmpipe (LLVM ...)`); divergência é
+  `VulkanError::UnexpectedAdapter` nomeando o adapter recebido, sem
+  frame. O teste lavapipe assevera essa identidade.
 - **Shaders**: fontes de referência em `REFERENCE_VERTEX_SLANG`/
   `REFERENCE_FRAGMENT_SLANG` (posição NDC + cor por vértice), compiladas
   pelo pipeline Slang pinado de `engine-shaders`, entry `main`, stages

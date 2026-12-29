@@ -17,7 +17,11 @@
 //! prometida, e é por isso que a comparação com o raster CPU é por SSIM
 //! (gate visual), não por hash. Sem adapter fallback, o erro é
 //! estruturado ([`VulkanError::NoFallbackAdapter`]), nunca fallback
-//! silencioso para GPU física.
+//! silencioso para GPU física. `force_fallback_adapter` sozinho não é
+//! prova de identidade: o `adapter.get_info()` do adapter efetivamente
+//! selecionado é validado antes de `request_device` (backend Vulkan,
+//! `device_type` CPU e nome/driver contendo `lavapipe` ou `llvmpipe`);
+//! divergência é [`VulkanError::UnexpectedAdapter`], sem renderizar.
 //!
 //! Shaders: SPIR-V binário produzido fora daqui pelo pipeline Slang pinado
 //! (`engine-shaders`), entry point `main` nos dois estágios, compilados
@@ -118,6 +122,10 @@ pub enum VulkanError {
     ShaderCompile(String),
     /// Nenhum adapter Vulkan fallback (software/lavapipe) disponível.
     NoFallbackAdapter(String),
+    /// Adapter selecionado, mas `get_info()` diverge da identidade
+    /// esperada (Vulkan + CPU + lavapipe/llvmpipe): o detalhe nomeia o
+    /// adapter efetivo. Nada é renderizado nesse adapter.
+    UnexpectedAdapter(String),
     /// `request_device` recusado pelo adapter.
     DeviceRequest(String),
     /// Erro de validação/OOM/internal capturado por error scope ou pelo
@@ -146,6 +154,12 @@ impl std::fmt::Display for VulkanError {
             Self::ShaderCompile(detail) => write!(f, "vulkan: compilação Slang: {detail}"),
             Self::NoFallbackAdapter(detail) => {
                 write!(f, "vulkan: sem adapter fallback (lavapipe): {detail}")
+            }
+            Self::UnexpectedAdapter(detail) => {
+                write!(
+                    f,
+                    "vulkan: adapter inesperado (esperado lavapipe/llvmpipe): {detail}"
+                )
             }
             Self::DeviceRequest(detail) => write!(f, "vulkan: request_device: {detail}"),
             Self::Validation(detail) => write!(f, "vulkan: validação wgpu: {detail}"),
@@ -287,8 +301,39 @@ fn spirv_words(bytes: &[u8], stage: &'static str) -> Result<Vec<u32>, VulkanErro
     Ok(words)
 }
 
-/// Instância Vulkan + adapter fallback (software). A instância volta junto
-/// para viver tanto quanto o adapter/device derivados dela.
+/// Descrição legível de um [`wgpu::AdapterInfo`] (nome, tipo, backend,
+/// driver) — a mesma forma na evidência e no erro de identidade.
+fn describe_adapter_info(info: &wgpu::AdapterInfo) -> String {
+    format!(
+        "{} (tipo {:?}, backend {:?}, driver {} {})",
+        info.name, info.device_type, info.backend, info.driver, info.driver_info
+    )
+}
+
+/// Valida a identidade do adapter efetivo a partir do seu `get_info()`:
+/// backend Vulkan, `device_type` CPU (software) e nome/driver/driver_info
+/// contendo `lavapipe` ou `llvmpipe` (o Mesa reporta o device como
+/// `llvmpipe (LLVM ...)`; o driver Vulkan é o lavapipe). Qualquer
+/// divergência é [`VulkanError::UnexpectedAdapter`] nomeando o adapter
+/// recebido — `force_fallback_adapter` pede software, mas quem prova é
+/// esta conferência, feita antes de `request_device`/renderização.
+fn validate_adapter_info(info: &wgpu::AdapterInfo) -> Result<(), VulkanError> {
+    let identity = format!("{} {} {}", info.name, info.driver, info.driver_info).to_lowercase();
+    let is_lavapipe = identity.contains("lavapipe") || identity.contains("llvmpipe");
+    if info.backend == wgpu::Backend::Vulkan
+        && info.device_type == wgpu::DeviceType::Cpu
+        && is_lavapipe
+    {
+        Ok(())
+    } else {
+        Err(VulkanError::UnexpectedAdapter(describe_adapter_info(info)))
+    }
+}
+
+/// Instância Vulkan + adapter fallback (software) com identidade
+/// validada por [`validate_adapter_info`] sobre o `get_info()` do adapter
+/// selecionado. A instância volta junto para viver tanto quanto o
+/// adapter/device derivados dela.
 fn request_fallback_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), VulkanError> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::VULKAN;
@@ -301,6 +346,7 @@ fn request_fallback_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), VulkanE
     };
     let adapter = pollster::block_on(instance.request_adapter(&options))
         .map_err(|e| VulkanError::NoFallbackAdapter(e.to_string()))?;
+    validate_adapter_info(&adapter.get_info())?;
     Ok((instance, adapter))
 }
 
@@ -309,14 +355,12 @@ fn request_fallback_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), VulkanE
 /// produziu um frame, sem renderizar nada.
 ///
 /// # Errors
-/// [`VulkanError::NoFallbackAdapter`] se não houver adapter de software.
+/// [`VulkanError::NoFallbackAdapter`] se não houver adapter de software;
+/// [`VulkanError::UnexpectedAdapter`] se o adapter selecionado não for
+/// lavapipe/llvmpipe (mesma validação do caminho de renderização).
 pub fn describe_fallback_adapter() -> Result<String, VulkanError> {
     let (_instance, adapter) = request_fallback_adapter()?;
-    let info = adapter.get_info();
-    Ok(format!(
-        "{} (tipo {:?}, backend {:?}, driver {} {})",
-        info.name, info.device_type, info.backend, info.driver, info.driver_info
-    ))
+    Ok(describe_adapter_info(&adapter.get_info()))
 }
 
 /// Teto de espera do readback: lavapipe renderiza a cena do gate em
@@ -354,8 +398,10 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
 ///
 /// # Errors
 /// [`VulkanError`] estruturado em entrada inválida (antes de tocar no
-/// driver), SPIR-V inválido, adapter fallback ausente, device recusado,
-/// validação wgpu ou readback falho; nenhum frame parcial é devolvido.
+/// driver), SPIR-V inválido, adapter fallback ausente, adapter com
+/// identidade divergente de lavapipe/llvmpipe (validado via `get_info()`
+/// do adapter efetivo, antes de renderizar), device recusado, validação
+/// wgpu ou readback falho; nenhum frame parcial é devolvido.
 pub fn render_bodies_vulkan(
     bodies: &[SnapshotBody],
     view: &OrthoView,
@@ -622,8 +668,8 @@ fn render_with_device(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_vertices, padded_bytes_per_row, render_bodies_vulkan, spirv_words, validate_input,
-        VulkanError, MAX_VULKAN_DIMENSION,
+        build_vertices, padded_bytes_per_row, render_bodies_vulkan, spirv_words,
+        validate_adapter_info, validate_input, VulkanError, MAX_VULKAN_DIMENSION,
     };
     use crate::raster::{OrthoView, SnapshotBody, SnapshotBodyKind, DYNAMIC_RGBA, STATIC_RGBA};
 
@@ -738,6 +784,91 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn adapter_info(
+        name: &str,
+        device_type: wgpu::DeviceType,
+        backend: wgpu::Backend,
+        driver: &str,
+        driver_info: &str,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_owned(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: driver.to_owned(),
+            driver_info: driver_info.to_owned(),
+            backend,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn adapter_identity_requires_vulkan_cpu_lavapipe() {
+        // Forma real do Mesa/lavapipe: device llvmpipe, tipo CPU, Vulkan.
+        let lavapipe = adapter_info(
+            "llvmpipe (LLVM 20.1.2, 256 bits)",
+            wgpu::DeviceType::Cpu,
+            wgpu::Backend::Vulkan,
+            "llvmpipe",
+            "Mesa 25.2.8",
+        );
+        assert_eq!(validate_adapter_info(&lavapipe), Ok(()));
+        // Nome lavapipe explícito também passa (driver pode reportar assim).
+        let named = adapter_info(
+            "lavapipe",
+            wgpu::DeviceType::Cpu,
+            wgpu::Backend::Vulkan,
+            "Mesa",
+            "",
+        );
+        assert_eq!(validate_adapter_info(&named), Ok(()));
+
+        // GPU física, outro backend e software sem identidade lavapipe
+        // divergem: erro estruturado nomeando o adapter efetivo.
+        for info in [
+            adapter_info(
+                "NVIDIA GeForce RTX 4070",
+                wgpu::DeviceType::DiscreteGpu,
+                wgpu::Backend::Vulkan,
+                "NVIDIA",
+                "",
+            ),
+            adapter_info(
+                "llvmpipe",
+                wgpu::DeviceType::Cpu,
+                wgpu::Backend::Gl,
+                "llvmpipe",
+                "Mesa",
+            ),
+            adapter_info(
+                "SwiftShader Device",
+                wgpu::DeviceType::Cpu,
+                wgpu::Backend::Vulkan,
+                "SwiftShader",
+                "",
+            ),
+            adapter_info(
+                "llvmpipe",
+                wgpu::DeviceType::IntegratedGpu,
+                wgpu::Backend::Vulkan,
+                "llvmpipe",
+                "Mesa",
+            ),
+        ] {
+            let result = validate_adapter_info(&info);
+            assert!(
+                matches!(&result, Err(VulkanError::UnexpectedAdapter(detail)) if detail.contains(&info.name)),
+                "esperado UnexpectedAdapter nomeando {}, veio {result:?}",
+                info.name
+            );
+        }
     }
 
     #[test]
