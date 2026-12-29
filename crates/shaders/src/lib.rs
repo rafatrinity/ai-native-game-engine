@@ -40,6 +40,14 @@
 //! - Reflexão: um único descriptor set. `binding.space` ausente ou `0` é
 //!   aceito; `space != 0` retorna `SHADER_MULTIPLE_DESCRIPTOR_SETS`
 //!   (decisão registrada em `docs/architecture/06-shaders-pipeline.md`).
+//! - Deadline global (#92): o teto de `compile_with_timeout`/
+//!   `compile_with_toolchain` é um orçamento único — a conferência de
+//!   identidade consome do mesmo relógio monotônico e a compilação recebe
+//!   só o restante recalculado, nunca um teto novo por etapa.
+//! - Saídas do compilador têm tetos explícitos ([`MAX_SPIRV_BYTES`] e
+//!   [`MAX_REFLECTION_BYTES`]), conferidos por tamanho antes da leitura
+//!   e por leitura limitada: SPIR-V/reflexão acima do teto é diagnóstico
+//!   estruturado, nunca alocação sem limite.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -59,6 +67,12 @@ pub const SLANG_TARBALL_SHA256: &str =
 pub const SLANG_TARBALL_URL: &str = "https://github.com/shader-slang/slang/releases/download/v2026.21/slang-2026.21-linux-x86_64.tar.gz";
 /// Teto de tempo de uma compilação (e da conferência de identidade).
 pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Teto de bytes do SPIR-V produzido: shader legítimo é KBs a poucos MB;
+/// acima disso é diagnóstico `SHADER_SPIRV_TOO_LARGE`, sem leitura integral.
+pub const MAX_SPIRV_BYTES: u64 = 16 * 1024 * 1024;
+/// Teto de bytes do JSON de reflexão: acima disso é diagnóstico
+/// `SHADER_REFLECTION_TOO_LARGE`, sem leitura integral nem parse.
+pub const MAX_REFLECTION_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Diagnóstico estruturado do pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,8 +104,14 @@ pub struct Binding {
     pub name: String,
     /// Slot de descriptor (sempre no descriptor set 0; ver módulo).
     pub slot: u64,
-    /// Tipo refletido (kind do Slang).
+    /// Tipo refletido (kind do Slang, ex.: `constantBuffer`, `resource`,
+    /// `samplerState`).
     pub kind: String,
+    /// Forma do recurso (`type.baseShape` da reflexão, ex.: `texture2D`,
+    /// `structuredBuffer`, `accelerationStructure`) quando o Slang a
+    /// emite — é o que distingue textura de storage buffer dentro do kind
+    /// genérico `resource`. `None` quando ausente na reflexão.
+    pub base_shape: Option<String>,
 }
 
 /// Resultado de uma compilação.
@@ -503,11 +523,64 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
     })
 }
 
-fn missing_diag(e: &std::io::Error) -> ShaderDiagnostic {
-    diag(
-        "SHADER_TOOLCHAIN_MISSING",
-        format!("slangc {SLANG_VERSION} não executável: {e}"),
-    )
+/// Orçamento de tempo único de uma chamada de compilação: deadline
+/// absoluto monotônico criado na entrada; cada etapa (conferência de
+/// identidade, compilação) recebe só o restante recalculado. Sem isso,
+/// verify + compile poderiam somar até 2× o teto pedido (#92).
+struct Budget {
+    end: std::time::Instant,
+    total: Duration,
+}
+
+impl Budget {
+    fn new(total: Duration) -> Self {
+        Self {
+            end: std::time::Instant::now() + total,
+            total,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.end
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    /// Restante para a próxima etapa, ou diagnóstico de timeout se o
+    /// orçamento já acabou — etapa nenhuma nasce com teto renovado.
+    fn remaining_or_timeout(&self, etapa: &str) -> Result<Duration, ShaderDiagnostic> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            Err(diag(
+                "SHADER_COMPILE_TIMEOUT",
+                format!(
+                    "orçamento global de {:?} esgotado antes de {etapa}",
+                    self.total
+                ),
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+/// Diagnóstico de falha ao executar o `slangc`, separando ausência de
+/// falta de permissão e de falha de execução genérica: quem opera
+/// corrige cada uma de um jeito (instalar, `chmod`, investigar o SO).
+fn spawn_diag(e: &std::io::Error) -> ShaderDiagnostic {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => diag(
+            "SHADER_TOOLCHAIN_MISSING",
+            format!("slangc {SLANG_VERSION} não encontrado: {e}"),
+        ),
+        std::io::ErrorKind::PermissionDenied => diag(
+            "SHADER_TOOLCHAIN_NOT_EXECUTABLE",
+            format!("slangc {SLANG_VERSION} existe mas sem permissão de execução: {e}"),
+        ),
+        _ => diag(
+            "SHADER_TOOLCHAIN_SPAWN_FAILED",
+            format!("falha ao executar slangc {SLANG_VERSION}: {e}"),
+        ),
+    }
 }
 
 /// Confere a identidade do executável em `path`, sem cache: lê o binário,
@@ -516,7 +589,9 @@ fn missing_diag(e: &std::io::Error) -> ShaderDiagnostic {
 /// [`SLANG_VERSION`] na saída.
 ///
 /// # Errors
-/// `SHADER_TOOLCHAIN_MISSING` sem executável, `SHADER_TOOLCHAIN_CHECKSUM`
+/// `SHADER_TOOLCHAIN_MISSING` ausente, `SHADER_TOOLCHAIN_NOT_EXECUTABLE`
+/// sem permissão, `SHADER_TOOLCHAIN_SPAWN_FAILED` em outra falha de
+/// execução, `SHADER_TOOLCHAIN_CHECKSUM`
 /// com hash divergente, `SHADER_TOOLCHAIN_VERSION` com versão errada,
 /// `SHADER_COMPILE_TIMEOUT` se `-version` estourar o teto, `SHADER_IO`.
 pub fn verify_toolchain_at(
@@ -525,12 +600,16 @@ pub fn verify_toolchain_at(
     timeout: Duration,
 ) -> Result<ToolchainIdentity, ShaderDiagnostic> {
     let resolved = resolve_path(path);
-    let bytes = std::fs::read(&resolved).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            missing_diag(&e)
-        } else {
-            diag("SHADER_IO", e.to_string())
-        }
+    let bytes = std::fs::read(&resolved).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => spawn_diag(&e),
+        std::io::ErrorKind::PermissionDenied => diag(
+            "SHADER_TOOLCHAIN_NOT_EXECUTABLE",
+            format!(
+                "slangc em {} sem permissão de leitura/execução: {e}",
+                resolved.display()
+            ),
+        ),
+        _ => diag("SHADER_IO", e.to_string()),
     })?;
     let sha256 = sha256_hex(&bytes);
     if let Some(expected) = expected_sha256 {
@@ -547,7 +626,7 @@ pub fn verify_toolchain_at(
     }
     let output = run_with_timeout(Command::new(&resolved).arg("-version"), timeout).map_err(
         |e| match e {
-            RunError::Spawn(e) => missing_diag(&e),
+            RunError::Spawn(e) => spawn_diag(&e),
             RunError::Timeout(detail) => diag(
                 "SHADER_COMPILE_TIMEOUT",
                 format!("slangc -version excedeu {timeout:?}; {detail}"),
@@ -607,6 +686,13 @@ fn checksum_diag(path: &Path, expected: &str, actual: &str) -> ShaderDiagnostic 
 /// `expected_sha256` quando presente. Conteúdo trocado no mesmo caminho
 /// força reverificação completa; hash esperado divergente do conteúdo
 /// atual retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário.
+///
+/// O mutex do cache nunca é segurado durante a verificação externa
+/// (leitura/execução do binário): a consulta acontece sob lock, o lock é
+/// liberado para verificar e readquirido só para inserir o resultado.
+/// Chamadas concorrentes com cache frio podem verificar em duplicidade —
+/// aceitável —, mas nenhuma espera sem deadline atrás da verificação de
+/// outra: cada uma obedece ao próprio `timeout`.
 fn verify_cached(
     path: &Path,
     expected_sha256: Option<&str>,
@@ -615,41 +701,48 @@ fn verify_cached(
     let resolved = resolve_path(path);
     let expected = normalize_expected(expected_sha256);
     let current_sha256 = std::fs::read(&resolved).ok().map(|b| sha256_hex(&b));
-    let mut cache = identity_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = cache.get(&resolved) {
-        let same_content = current_sha256.is_some() && entry.content_sha256 == current_sha256;
-        if same_content {
-            if entry.expected_sha256 == expected {
-                return entry.result.clone();
-            }
-            // Mesmo conteúdo, outro hash esperado: decide sem executar.
-            if let (Some(want), Some(actual)) = (&expected, &current_sha256) {
-                if want != actual {
-                    return Err(checksum_diag(&resolved, want, actual));
+    {
+        let cache = identity_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(&resolved) {
+            let same_content = current_sha256.is_some() && entry.content_sha256 == current_sha256;
+            if same_content {
+                if entry.expected_sha256 == expected {
+                    return entry.result.clone();
                 }
+                // Mesmo conteúdo, outro hash esperado: decide sem executar.
+                if let (Some(want), Some(actual)) = (&expected, &current_sha256) {
+                    if want != actual {
+                        return Err(checksum_diag(&resolved, want, actual));
+                    }
+                }
+                if let Ok(identity) = &entry.result {
+                    return Ok(identity.clone());
+                }
+                // Erro cacheado sob outro hash esperado pode não valer mais
+                // (ex.: checksum); reverifica abaixo.
             }
-            if let Ok(identity) = &entry.result {
-                return Ok(identity.clone());
-            }
-            // Erro cacheado sob outro hash esperado pode não valer mais
-            // (ex.: checksum); reverifica abaixo.
         }
     }
+    // Lock liberado: a verificação externa roda sem bloquear outras
+    // chamadas, que consultam o cache e verificam por conta própria.
     let result = verify_toolchain_at(&resolved, expected.as_deref(), timeout);
     let content_sha256 = match &result {
         Ok(identity) => Some(identity.sha256.clone()),
         Err(_) => current_sha256,
     };
-    cache.insert(
-        resolved,
-        CacheEntry {
-            content_sha256,
-            expected_sha256: expected,
-            result: result.clone(),
-        },
-    );
+    identity_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            resolved,
+            CacheEntry {
+                content_sha256,
+                expected_sha256: expected,
+                result: result.clone(),
+            },
+        );
     result
 }
 
@@ -659,11 +752,24 @@ fn verify_cached(
 /// # Errors
 /// Mesmos códigos de [`verify_toolchain_at`].
 pub fn verify_toolchain() -> Result<ToolchainIdentity, ShaderDiagnostic> {
+    verify_toolchain_with_timeout(COMPILE_TIMEOUT)
+}
+
+/// Como [`verify_toolchain`], com teto explícito para a conferência de
+/// identidade (o `-version`); quem chama com deadline menor que
+/// [`COMPILE_TIMEOUT`] não fica preso ao teto padrão só para conferir a
+/// toolchain (fatia 1 da #91).
+///
+/// # Errors
+/// Mesmos códigos de [`verify_toolchain_at`].
+pub fn verify_toolchain_with_timeout(
+    timeout: Duration,
+) -> Result<ToolchainIdentity, ShaderDiagnostic> {
     let expected = std::env::var("SLANGC_SHA256")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    verify_cached(&resolve_slangc(), expected.as_deref(), COMPILE_TIMEOUT)
+    verify_cached(&resolve_slangc(), expected.as_deref(), timeout)
 }
 
 /// Diretório único de uma compilação; removido ao sair de escopo.
@@ -879,13 +985,44 @@ fn validate_includes(source: &str, root: &Path) -> Result<(), ShaderDiagnostic> 
     )
 }
 
+/// Lê saída do compilador com teto explícito: tamanho conferido por
+/// metadados antes de ler e leitura limitada a `cap + 1` bytes (arquivo
+/// que crescer entre a conferência e a leitura continua limitado).
+/// Acima do teto é diagnóstico estruturado `code`, nunca truncamento
+/// silencioso nem alocação sem limite.
+fn read_output_capped(
+    path: &Path,
+    cap: u64,
+    code: &'static str,
+    label: &str,
+) -> Result<Vec<u8>, ShaderDiagnostic> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| diag("SHADER_IO", format!("{label}: {e}")))?
+        .len();
+    if size > cap {
+        return Err(diag(
+            code,
+            format!("{label} de {size} bytes excede o teto de {cap} bytes"),
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| diag("SHADER_IO", format!("{label}: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| diag("SHADER_IO", format!("{label}: {e}")))?;
+    if bytes.len() as u64 > cap {
+        return Err(diag(code, format!("{label} excede o teto de {cap} bytes")));
+    }
+    Ok(bytes)
+}
+
 fn compile_verified(
     source: &str,
     entry: &str,
     stage: &str,
     work_dir: &Path,
     slangc_path: &Path,
-    timeout: Duration,
+    budget: &Budget,
 ) -> Result<CompiledShader, ShaderDiagnostic> {
     std::fs::create_dir_all(work_dir)
         .map_err(|e| diag("SHADER_IO", format!("criar diretório de trabalho: {e}")))?;
@@ -895,6 +1032,9 @@ fn compile_verified(
     let spv = run_dir.0.join("shader.spv");
     let refl = run_dir.0.join("reflection.json");
     std::fs::write(&src, source).map_err(|e| diag("SHADER_IO", e.to_string()))?;
+    // Restante recalculado na hora de compilar: o que a conferência de
+    // identidade e a preparação consumiram sai do mesmo orçamento.
+    let timeout = budget.remaining_or_timeout("compilar")?;
     let output = run_with_timeout(
         Command::new(slangc_path)
             .arg(&src)
@@ -907,7 +1047,7 @@ fn compile_verified(
         timeout,
     )
     .map_err(|e| match e {
-        RunError::Spawn(e) => missing_diag(&e),
+        RunError::Spawn(e) => spawn_diag(&e),
         RunError::Timeout(detail) => diag(
             "SHADER_COMPILE_TIMEOUT",
             format!("compilação excedeu {timeout:?}; {detail}"),
@@ -919,9 +1059,19 @@ fn compile_verified(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ));
     }
-    let spirv = std::fs::read(&spv).map_err(|e| diag("SHADER_IO", e.to_string()))?;
-    let reflection =
-        std::fs::read_to_string(&refl).map_err(|e| diag("SHADER_IO", e.to_string()))?;
+    let spirv = read_output_capped(&spv, MAX_SPIRV_BYTES, "SHADER_SPIRV_TOO_LARGE", "SPIR-V")?;
+    let reflection_bytes = read_output_capped(
+        &refl,
+        MAX_REFLECTION_BYTES,
+        "SHADER_REFLECTION_TOO_LARGE",
+        "reflexão",
+    )?;
+    let reflection = String::from_utf8(reflection_bytes).map_err(|e| {
+        diag(
+            "SHADER_REFLECTION_INVALID",
+            format!("reflexão não-UTF-8: {e}"),
+        )
+    })?;
     let bindings = parse_reflection(&reflection)?;
     Ok(CompiledShader {
         spirv_hash: format!("sha256:{}", sha256_hex(&spirv)),
@@ -935,10 +1085,12 @@ fn compile_verified(
 /// [`COMPILE_TIMEOUT`].
 ///
 /// # Errors
-/// `SHADER_TOOLCHAIN_MISSING`/`SHADER_TOOLCHAIN_VERSION`/
+/// `SHADER_TOOLCHAIN_MISSING`/`SHADER_TOOLCHAIN_NOT_EXECUTABLE`/
+/// `SHADER_TOOLCHAIN_SPAWN_FAILED`/`SHADER_TOOLCHAIN_VERSION`/
 /// `SHADER_TOOLCHAIN_CHECKSUM` na identidade, `SHADER_INCLUDE_FORBIDDEN`,
 /// `SHADER_COMPILE_TIMEOUT`, `SHADER_COMPILE_FAILED` com a saída do
-/// compilador, `SHADER_MULTIPLE_DESCRIPTOR_SETS`,
+/// compilador, `SHADER_SPIRV_TOO_LARGE`/`SHADER_REFLECTION_TOO_LARGE`
+/// acima dos tetos de saída, `SHADER_MULTIPLE_DESCRIPTOR_SETS`,
 /// `SHADER_REFLECTION_INVALID` se o JSON não parsear, `SHADER_IO`.
 pub fn compile(
     source: &str,
@@ -946,20 +1098,36 @@ pub fn compile(
     stage: &str,
     work_dir: &Path,
 ) -> Result<CompiledShader, ShaderDiagnostic> {
-    let identity = verify_toolchain()?;
-    compile_verified(
-        source,
-        entry,
-        stage,
-        work_dir,
-        &identity.path,
-        COMPILE_TIMEOUT,
-    )
+    compile_with_timeout(source, entry, stage, work_dir, COMPILE_TIMEOUT)
+}
+
+/// Como [`compile`], mas com teto explícito como orçamento global único:
+/// conferência de identidade e compilação dividem o mesmo deadline
+/// absoluto, e a compilação recebe só o restante recalculado. É a API
+/// mínima que o `shader_check`
+/// do MCP (composition root, fatia 1 da #91) usa para repassar o deadline
+/// da chamada (`min(timeout_ms, 30 s)`) sem resolver `SLANGC`/PATH por
+/// fora nem afrouxar a identidade (`SLANGC_SHA256` continua valendo).
+///
+/// # Errors
+/// Mesmos códigos de [`compile`].
+pub fn compile_with_timeout(
+    source: &str,
+    entry: &str,
+    stage: &str,
+    work_dir: &Path,
+    timeout: Duration,
+) -> Result<CompiledShader, ShaderDiagnostic> {
+    let budget = Budget::new(timeout);
+    let identity =
+        verify_toolchain_with_timeout(budget.remaining_or_timeout("conferir a toolchain")?)?;
+    compile_verified(source, entry, stage, work_dir, &identity.path, &budget)
 }
 
 /// Como [`compile`], mas com executável e teto explícitos (sem ler o
 /// ambiente; identidade conferida com o mesmo cache por caminho, sem
-/// `SLANGC_SHA256`).
+/// `SLANGC_SHA256`). O teto é orçamento global único, como em
+/// [`compile_with_timeout`].
 ///
 /// # Errors
 /// Mesmos códigos de [`compile`].
@@ -971,8 +1139,13 @@ pub fn compile_with_toolchain(
     slangc_path: &Path,
     timeout: Duration,
 ) -> Result<CompiledShader, ShaderDiagnostic> {
-    let identity = verify_cached(slangc_path, None, timeout)?;
-    compile_verified(source, entry, stage, work_dir, &identity.path, timeout)
+    let budget = Budget::new(timeout);
+    let identity = verify_cached(
+        slangc_path,
+        None,
+        budget.remaining_or_timeout("conferir a toolchain")?,
+    )?;
+    compile_verified(source, entry, stage, work_dir, &identity.path, &budget)
 }
 
 /// Extrai bindings do JSON de reflexão do Slang.
@@ -1017,10 +1190,22 @@ pub fn parse_reflection(json: &str) -> Result<Vec<Binding>, ShaderDiagnostic> {
             .and_then(|k| k.as_str())
             .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "parâmetro sem type.kind"))?
             .to_owned();
+        // `baseShape` presente mas não-string é reflexão inesperada, não
+        // ausência: recusar em vez de fingir que a forma é desconhecida.
+        let base_shape = match param.pointer("/type/baseShape") {
+            None => None,
+            Some(shape) => Some(
+                shape
+                    .as_str()
+                    .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "type.baseShape não textual"))?
+                    .to_owned(),
+            ),
+        };
         bindings.push(Binding {
             name: name.to_owned(),
             slot,
             kind,
+            base_shape,
         });
     }
     bindings.sort_by_key(|b| b.slot);
@@ -1051,10 +1236,11 @@ pub fn validate_bindings(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_reflection, pick_kill, read_capped, resolve_path, run_with_timeout, unique_run_dir,
-        validate_bindings, validate_includes, verify_cached, verify_tarball_sha256, wait_bounded,
-        Binding, RunError, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES,
-        SLANG_TARBALL_SHA256, SLANG_VERSION,
+        compile_with_toolchain, parse_reflection, pick_kill, read_capped, read_output_capped,
+        resolve_path, run_with_timeout, spawn_diag, unique_run_dir, validate_bindings,
+        validate_includes, verify_cached, verify_tarball_sha256, wait_bounded, Binding, Budget,
+        RunError, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES,
+        MAX_REFLECTION_BYTES, MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256, SLANG_VERSION,
     };
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -1083,11 +1269,30 @@ mod tests {
     }
 
     #[test]
+    fn reflection_base_shape_parsed_and_non_textual_refused() {
+        // #91: kind `resource` só distingue textura de storage buffer pelo
+        // `baseShape`; ele precisa atravessar a reflexão intacto.
+        let json = r#"{"parameters":[
+            {"name":"tex","binding":{"index":1},"type":{"kind":"resource","baseShape":"texture2D"}},
+            {"name":"params","binding":{"index":0},"type":{"kind":"constantBuffer"}}]}"#;
+        let bindings = parse_reflection(json);
+        assert!(bindings.is_ok());
+        if let Ok(bindings) = bindings {
+            assert_eq!(bindings[0].base_shape, None);
+            assert_eq!(bindings[1].base_shape.as_deref(), Some("texture2D"));
+        }
+        let invalid = r#"{"parameters":[{"name":"tex","binding":{"index":0},"type":{"kind":"resource","baseShape":2}}]}"#;
+        let err = parse_reflection(invalid);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_REFLECTION_INVALID"));
+    }
+
+    #[test]
     fn binding_validation_names_mismatch() {
         let bindings = vec![Binding {
             name: "params".into(),
             slot: 0,
             kind: "constantBuffer".into(),
+            base_shape: None,
         }];
         let expected: BTreeSet<String> = ["params".into()].into_iter().collect();
         assert!(validate_bindings(&bindings, &expected).is_ok());
@@ -1633,6 +1838,265 @@ mod tests {
         // E com o hash certo sobre a identidade cacheada, serve do cache.
         let sha = ok.map(|i| i.sha256).unwrap_or_default();
         assert!(verify_cached(&fake, Some(&sha), Duration::from_secs(5)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_cache_cold_concurrent_short_budget_times_out_without_waiting() {
+        use std::os::unix::fs::PermissionsExt;
+        // Cache frio + verificação lenta em andamento: a segunda chamada,
+        // com orçamento curto, não pode esperar sem deadline atrás do
+        // mutex da primeira — verifica por conta própria e estoura o
+        // próprio teto.
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-cache-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-slow");
+        let marker = dir.join("started");
+        let body = format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 2\necho {SLANG_VERSION}\n",
+            marker.display()
+        );
+        assert!(std::fs::write(&fake, body).is_ok());
+        assert!(std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let slow_fake = fake.clone();
+        let slow =
+            std::thread::spawn(move || verify_cached(&slow_fake, None, Duration::from_secs(10)));
+        // Espera a verificação lenta estar de fato em andamento.
+        let wait_start = std::time::Instant::now();
+        while !marker.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "verificação lenta não iniciou");
+        let start = std::time::Instant::now();
+        let err = verify_cached(&fake, None, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_COMPILE_TIMEOUT"),
+            "orçamento curto deveria estourar o próprio teto: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "chamada curta esperou a verificação lenta: {elapsed:?}"
+        );
+        let slow_result = slow
+            .join()
+            .unwrap_or_else(|_| Err(crate::diag("SHADER_IO", "thread lenta panicked".to_owned())));
+        assert!(slow_result.is_ok(), "verificação lenta: {slow_result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budget_remaining_shrinks_and_expired_refuses_next_stage() {
+        let budget = Budget::new(Duration::from_millis(200));
+        let first = budget.remaining();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(budget.remaining() < first, "restante deveria encolher");
+        assert!(budget.remaining_or_timeout("compilar").is_ok());
+        let expired = Budget::new(Duration::ZERO);
+        let err = expired.remaining_or_timeout("compilar");
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_COMPILE_TIMEOUT"),
+            "orçamento esgotado não renova teto: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_deadline_verify_consumption_counts_against_compile() {
+        use std::os::unix::fs::PermissionsExt;
+        // Fake cuja conferência (-version) e cuja compilação dormem 0,4 s
+        // cada: com orçamento de 650 ms, cada etapa isolada caberia, mas a
+        // soma não — o deadline global tem de estourar na compilação.
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-global-deadline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-slow-both");
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-version\" ]; then sleep 0.4; echo {SLANG_VERSION}; exit 0; fi\n\
+             sleep 0.4\n\
+             out=\"\"; refl=\"\"; prev=\"\"\n\
+             for a in \"$@\"; do\n\
+             if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+             if [ \"$prev\" = \"-reflection-json\" ]; then refl=\"$a\"; fi\n\
+             prev=\"$a\"; done\n\
+             printf 'SPIRV-FAKE' > \"$out\"\n\
+             printf '%s' '{{\"parameters\":[]}}' > \"$refl\"\n"
+        );
+        assert!(std::fs::write(&fake, body).is_ok());
+        assert!(std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let source = "float4 main() : SV_Target { return 0; }\n";
+        let work = dir.join("work");
+        let err = compile_with_toolchain(
+            source,
+            "main",
+            "fragment",
+            &work,
+            &fake,
+            Duration::from_millis(650),
+        );
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_COMPILE_TIMEOUT"),
+            "verify (0,4 s) + compile (0,4 s) > orçamento (0,65 s) deveria estourar: {err:?}"
+        );
+        // Com orçamento folgado o mesmo fake compila: o estouro acima é do
+        // orçamento global, não do fake.
+        let ok = compile_with_toolchain(
+            source,
+            "main",
+            "fragment",
+            &work,
+            &fake,
+            Duration::from_secs(5),
+        );
+        assert!(ok.is_ok(), "orçamento folgado deveria compilar: {ok:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_caps_refuse_oversized_before_reading() {
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-output-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        // Fronteira exata do helper: cap passa, cap+1 (esparso) recusa.
+        let exact = dir.join("exact.bin");
+        assert!(std::fs::write(&exact, [7u8; 8]).is_ok());
+        assert_eq!(
+            read_output_capped(&exact, 8, "SHADER_SPIRV_TOO_LARGE", "SPIR-V").map(|b| b.len()),
+            Ok(8)
+        );
+        let over = dir.join("over.bin");
+        let file = std::fs::File::create(&over);
+        assert!(file.is_ok());
+        if let Ok(file) = file {
+            assert!(file.set_len(9).is_ok());
+        }
+        let err = read_output_capped(&over, 8, "SHADER_SPIRV_TOO_LARGE", "SPIR-V");
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_SPIRV_TOO_LARGE"
+                && e.message.contains("teto de 8")),
+            "acima do teto deveria recusar com diagnóstico: {err:?}"
+        );
+        // Tetos reais são explícitos e finitos.
+        assert_eq!(MAX_SPIRV_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_REFLECTION_BYTES, 4 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_spirv_and_reflection_are_structured_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        // Fake que "compila" gerando saída esparsa acima de cada teto.
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-oversized-output-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let install = |name: &str, grow: &str| {
+            let fake = dir.join(name);
+            let body = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"-version\" ]; then echo {SLANG_VERSION}; exit 0; fi\n\
+                 out=\"\"; refl=\"\"; prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                 if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+                 if [ \"$prev\" = \"-reflection-json\" ]; then refl=\"$a\"; fi\n\
+                 prev=\"$a\"; done\n\
+                 printf 'SPIRV-FAKE' > \"$out\"\n\
+                 printf '%s' '{{\"parameters\":[]}}' > \"$refl\"\n\
+                 {grow}\n"
+            );
+            assert!(std::fs::write(&fake, body).is_ok());
+            assert!(
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok()
+            );
+            fake
+        };
+        let source = "float4 main() : SV_Target { return 0; }\n";
+        let work = dir.join("work");
+        let big_spv = install(
+            "slangc-big-spv",
+            &format!("dd if=/dev/zero of=\"$out\" bs=1 seek={MAX_SPIRV_BYTES} count=1 2>/dev/null"),
+        );
+        let err = compile_with_toolchain(
+            source,
+            "main",
+            "fragment",
+            &work,
+            &big_spv,
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_SPIRV_TOO_LARGE"),
+            "SPIR-V acima do teto: {err:?}"
+        );
+        let big_refl = install(
+            "slangc-big-refl",
+            &format!(
+                "dd if=/dev/zero of=\"$refl\" bs=1 seek={MAX_REFLECTION_BYTES} count=1 2>/dev/null"
+            ),
+        );
+        let err = compile_with_toolchain(
+            source,
+            "main",
+            "fragment",
+            &work,
+            &big_refl,
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_REFLECTION_TOO_LARGE"),
+            "reflexão acima do teto: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_diag_separates_missing_permission_and_failure() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(spawn_diag(&missing).code, "SHADER_TOOLCHAIN_MISSING");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(spawn_diag(&denied).code, "SHADER_TOOLCHAIN_NOT_EXECUTABLE");
+        let other = std::io::Error::from(std::io::ErrorKind::InvalidData);
+        assert_eq!(spawn_diag(&other).code, "SHADER_TOOLCHAIN_SPAWN_FAILED");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_toolchain_is_not_reported_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-not-executable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-noexec");
+        assert!(std::fs::write(&fake, format!("#!/bin/sh\necho {SLANG_VERSION}\n")).is_ok());
+        assert!(std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644)).is_ok());
+        let err = compile_with_toolchain(
+            "float4 main() : SV_Target { return 0; }\n",
+            "main",
+            "fragment",
+            &dir.join("work"),
+            &fake,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_TOOLCHAIN_NOT_EXECUTABLE"),
+            "sem permissão de execução não é ausência: {err:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

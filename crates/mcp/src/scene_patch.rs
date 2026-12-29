@@ -1058,7 +1058,8 @@ mod tests {
                 "physics_step",
                 "scene_get",
                 "entity_list",
-                "scene_patch"
+                "scene_patch",
+                "shader_check"
             ]
         );
         assert!(tools["tools"][4]["inputSchema"].is_object());

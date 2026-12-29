@@ -11,6 +11,7 @@ engine-core = { path = "../core" }
 engine-ir = { path = "../ir" }
 engine-physics = { path = "../physics" }
 engine-scene = { path = "../scene" }
+engine-shaders = { path = "../shaders" }
 jsonschema = { version = "0.67.0", default-features = false }
 serde_json = "1.0.157"
 

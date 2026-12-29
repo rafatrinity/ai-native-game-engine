@@ -7,7 +7,7 @@
     "scene": ["physics", "render", "runtime", "mcp", "export", "script", "shaders"],
     "render": ["physics", "runtime", "mcp", "export", "script"],
     "runtime": ["mcp", "export", "shaders"],
-    "mcp": ["export", "shaders"],
+    "mcp": ["export"],
     "export": ["mcp", "shaders"],
     "script": ["physics", "scene", "render", "runtime", "mcp", "export", "shaders"],
     "shaders": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script"]

@@ -407,6 +407,7 @@ dependencies = [
  "engine-physics",
  "engine-runtime",
  "engine-scene",
+ "engine-shaders",
  "jsonschema",
  "serde_json",
 ]

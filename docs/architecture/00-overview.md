@@ -97,6 +97,7 @@ flowchart TB
     MCP --> IR
     MCP --> PHYSICS
     MCP --> SCENE
+    MCP --> SHADERS
     EXPORT --> IR
     EXPORT --> RUNTIME
 ```
@@ -105,9 +106,9 @@ Estado: as 10 crates têm implementação e testes. C0 fechado (#69): loop
 vertical só-MCP com leitura de cena, patch, simulação com paridade
 MCP×runtime e script WASM no runtime. C1 fechado (#70): colisão mínima
 dinâmico×estático, gate visual por janela/canal e golden PNG em CPU.
-Contrato MCP v1 com 9 ferramentas declaradas e 5 implementadas
+Contrato MCP v1 com 9 ferramentas declaradas e 6 implementadas
 (`project_validate`, `physics_step`, `scene_get`, `entity_list`,
-`scene_patch`) e 4 declaradas sem implementação (`shader_check`, `render_capture`, `regression_diff`, `export_build`); ADRs 0001–0011.
+`scene_patch`, `shader_check`) e 3 declaradas sem implementação (`render_capture`, `regression_diff`, `export_build`); ADRs 0001–0011.
 
 A política de fronteiras entre crates (arestas proibidas e isolamento do
 núcleo) tem fonte única em `architecture/crate-boundaries.json`, lida pelo
@@ -115,15 +116,18 @@ teste de arquitetura Rust e pelo verificador Python do CI
 (`.github/scripts/architecture_policy.py`); editar um caminho sem o outro
 é impossível sem editar o mesmo arquivo (issue #72).
 
-Exceção explícita dessa política (issue #88): `shaders` é alvo proibido
-para `ir`, `core`, `physics`, `scene`, `runtime`, `mcp`, `export` e
-`script` — nenhum deles pode depender de `engine-shaders`. A única
-exceção é `render`, que **pode** depender de `engine-shaders` no futuro,
-quando o renderer GPU consumir o SPIR-V produzido pelo pipeline Slang;
-hoje essa dependência ainda não existe (o gate visual é CPU). A exceção
-vive aqui, e não como comentário no JSON (que não aceita comentários nem
-tem campo de notas/exceções no schema validado): na política, ela é a
-ausência deliberada de `shaders` nos `forbidden_edges` de `render`.
+Exceções explícitas dessa política: `shaders` é alvo proibido para
+`ir`, `core`, `physics`, `scene`, `runtime`, `export` e `script` —
+nenhum deles pode depender de `engine-shaders` (issue #88). Duas
+exceções: `render`, que **pode** depender de `engine-shaders` no futuro,
+quando o renderer GPU consumir o SPIR-V produzido pelo pipeline Slang
+(hoje essa dependência ainda não existe; o gate visual é CPU), e `mcp`,
+composition root das ferramentas, que depende de `engine-shaders` desde
+a fatia 1 da #91 para o `shader_check` compilar Slang pelo pipeline
+pinado. As exceções vivem aqui, e não como comentário no JSON (que não
+aceita comentários nem tem campo de notas/exceções no schema validado):
+na política, elas são a ausência deliberada de `shaders` nos
+`forbidden_edges` de `render` e de `mcp`.
 
 ### Módulos planejados (ainda fora do workspace)
 
@@ -147,7 +151,7 @@ flowchart LR
 - `crates/render` (`engine-render`): gate visual CPU (SSIM por janela/canal, baseline v2), rasterização ortográfica determinística e PNG próprio para golden frame (#70). Vulkan RT/PBR são alvo futuro, ainda sem renderer GPU.
 - `crates/shaders` (`engine-shaders`): pipeline Slang com toolchain pinada e checksum verificado, compilação com timeout/include restrito e reflexão de bindings; Slang real exercitado no CI (#71).
 - `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP; script WASM opcional via `engine-script`, impulsos aplicados ao mundo candidato antes da integração, tick transacional (falha de hook/script/física descarta o candidato e restaura a instância do script por reinstanciação + replay dos ticks confirmados, com histórico limitado por teto de contextos/posições; rollback sem restauração integral garantida — falha de replay ou histórico truncado — marca o script inválido com erro explícito até attach/reload válido, nunca continuação silenciosa).
-- `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 5 ferramentas implementadas de 9 declaradas no contrato v1, sem depender de `engine-runtime` em produção.
+- `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 6 ferramentas implementadas de 9 declaradas no contrato v1, composition root que depende de `engine-shaders` para o `shader_check` (#91), sem depender de `engine-runtime` em produção.
 - `crates/export` (`engine-export`): pipeline IR → binário nativo standalone; validador local do template de crate gerado por IA (`validate_generated_crate`, ADR 0011) — sem `build.rs`/proc-macro, dependências só vendorizadas, sem `[patch]`/`links`, fail-closed. É pré-requisito do M5: nenhum build de código gerado roda em worker cloud sem esse template validado, isolamento forte (gVisor/microVM, sem rede/segredos, limites duros, FS descartável) e o gate de autenticidade/proveniência (identidade do produtor, integridade, vínculo fonte→artefato, assinatura verificada antes de aceitar; hash sozinho identifica, não autentica).
 - `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009) com binding `engine_v1` (tick/posições/impulsos) integrado ao `engine-runtime` (fatia 2 da #69). Ver [README](../../crates/script/README.md).
 - Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).

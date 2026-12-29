@@ -12,7 +12,8 @@ POLICY = {
     "forbidden_edges": {
         "ir": ["core", "mcp", "runtime", "shaders"],
         "core": ["mcp", "runtime", "shaders"],
-        "mcp": ["shaders"],
+        # #91: mcp é composition root e pode depender de shaders.
+        "mcp": [],
         "runtime": ["mcp", "shaders"],
         "shaders": ["core", "mcp", "runtime"],
     },
@@ -117,6 +118,32 @@ class ArchitecturePolicyTest(unittest.TestCase):
                     self.assertEqual(violations, [], f"{name} deveria passar")
                 else:
                     self.fail(f"fixture sem prefixo de veredito: {name}")
+
+    def test_mcp_may_depend_on_shaders_but_core_may_not(self):
+        # Decisão da #91 (fatia 1): a aresta mcp -> shaders é permitida;
+        # core -> shaders continua reprovando (fixture edge-shaders.toml
+        # cobre o mesmo no caminho compartilhado).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {
+                "mcp": '[dependencies]\nengine-shaders = { path = "../shaders" }\n'})
+            self.assertEqual(ap.check(root), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {
+                "core": '[dependencies]\nengine-shaders = { path = "../shaders" }\n'})
+            violations = ap.check(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("FRONTEIRA", violations[0])
+
+    def test_real_policy_shaders_edges(self):
+        # Catraca na política real: shaders proibido para núcleo, runtime,
+        # export e script; permitido só para mcp (composition root, #91) e
+        # render (exceção futura documentada na #88).
+        root = Path(__file__).resolve().parents[2]
+        policy = ap.load_policy(root)
+        for crate in ("ir", "core", "physics", "scene", "runtime", "export", "script"):
+            self.assertIn("shaders", policy["forbidden_edges"][crate], crate)
+        for crate in ("mcp", "render"):
+            self.assertNotIn("shaders", policy["forbidden_edges"][crate], crate)
 
     def test_shared_policy_fixtures(self):
         # Paridade Python×Rust: os mesmos fixtures são exercitados pelo

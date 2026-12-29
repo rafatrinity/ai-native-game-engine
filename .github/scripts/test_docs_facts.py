@@ -42,7 +42,7 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_wrong_implemented_tool_count_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "5 implementadas", "7 implementadas")
+            ROOT, mutated("README.md", "6 implementadas", "7 implementadas")
         )
         self.assertTrue(
             any("ferramentas MCP implementadas declara 7" in e for e in errors), errors
@@ -53,11 +53,11 @@ class DocsFactsTest(unittest.TestCase):
             ROOT,
             mutated(
                 "docs/architecture/03-mcp-contract.md",
-                "`scene_patch`.\n\nDeclaradas no contrato",
                 "`scene_patch`, `shader_check`.\n\nDeclaradas no contrato",
+                "`scene_patch`, `shader_check`, `render_capture`.\n\nDeclaradas no contrato",
             ),
         )
-        self.assertTrue(any("shader_check" in e for e in errors), errors)
+        self.assertTrue(any("render_capture" in e for e in errors), errors)
 
     def test_existing_crate_listed_as_planned_fails(self) -> None:
         errors = docs_facts.check_docs(
@@ -89,9 +89,9 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_same_count_wrong_tool_identity_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "`scene_patch`)", "`shader_check`)")
+            ROOT, mutated("README.md", "`shader_check`)", "`render_capture`)")
         )
-        self.assertTrue(any("identidade" in e and "shader_check" in e for e in errors), errors)
+        self.assertTrue(any("identidade" in e and "render_capture" in e for e in errors), errors)
 
     def test_same_count_wrong_crate_identity_fails(self) -> None:
         errors = docs_facts.check_docs(

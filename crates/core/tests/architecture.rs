@@ -1159,6 +1159,35 @@ fn shared_manifest_fixtures_match_the_python_verifier() -> Result<(), String> {
 }
 
 #[test]
+fn real_policy_shaders_edges_match_decision_91() -> Result<(), String> {
+    // #91 (fatia 1): `engine-mcp` é composition root e pode depender de
+    // `engine-shaders`; núcleo, runtime, export e script continuam
+    // proibidos, e `render` mantém a exceção futura da #88.
+    let policy = load_policy()?;
+    for crate_name in [
+        "ir", "core", "physics", "scene", "runtime", "export", "script",
+    ] {
+        assert!(
+            policy
+                .forbidden_edges
+                .get(crate_name)
+                .is_some_and(|targets| targets.contains("shaders")),
+            "{crate_name} deveria proibir shaders"
+        );
+    }
+    for crate_name in ["mcp", "render"] {
+        assert!(
+            policy
+                .forbidden_edges
+                .get(crate_name)
+                .is_some_and(|targets| !targets.contains("shaders")),
+            "{crate_name} não deveria proibir shaders"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn policy_rejects_a_synthetic_forbidden_edge() -> Result<(), String> {
     let policy = load_policy()?;
     let graph: BTreeMap<String, BTreeSet<String>> =
