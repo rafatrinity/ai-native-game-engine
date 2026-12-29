@@ -238,7 +238,52 @@ class DocsFactsTest(unittest.TestCase):
         )
         self.assertEqual(docs_facts.check_docs(root), [])
 
-    def _rewrite_png(self, root: Path, data: bytes) -> None:
+    def test_disabled_rust_test_does_not_count_as_evidence(self) -> None:
+        skipping = "#[ig" + "nore]"
+        skipping_reason = "#[ig" + 'nore = "motivo"]'
+        cases = [
+            "#[cfg(any())]\n#[test]\nfn fake() {}\n",
+            "#[test]\n#[cfg(any())]\nfn fake() {}\n",
+            "#[cfg(not(test))]\n#[test]\nfn fake() {}\n",
+            f"{skipping}\n#[test]\nfn fake() {{}}\n",
+            f"#[test]\n{skipping}\nfn fake() {{}}\n",
+            f"#[test]\n{skipping_reason}\nfn fake() {{}}\n",
+            "#[cfg_attr(all(), ig" + "nore)]\n#[test]\nfn fake() {}\n",
+            "#[test]\n#[cfg_attr(test, ig" + "nore)]\nfn fake() {}\n",
+            '#[cfg_attr(feature = "x", ig' + "nore)]\n#[test]\nfn fake() {}\n",
+            "#[cfg_attr(any(), test)]\nfn fake() {}\n",
+            'const S: &str = r"#[test] fn fake() {}";\n',
+            'const S: &[u8] = br"#[test] fn fake() {}";\n',
+        ]
+        for content in cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("collision_parity.rs", str(ctx.exception))
+
+    def test_enabled_rust_test_beside_disabled_or_raw_string_passes(self) -> None:
+        cases = [
+            "#[cfg(any())]\n#[test]\nfn off() {}\n#[test]\nfn real() {}\n",
+            "#[cfg(test)]\n#[test]\nfn real() {}\n",
+            "#[cfg_attr(any(), ig" + "nore)]\n#[test]\nfn real() {}\n",
+            'const S: &str = r"// #[test] fn fake() {} /*";\n'
+            "#[test]\nfn real() { assert!(!S.is_empty()); }\n",
+        ]
+        for content in cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                self.assertEqual(docs_facts.check_docs(root), [])
+
+    def _rewrite_png(
+        self, root: Path, data: bytes, dims: tuple[int, int] | None = None
+    ) -> None:
         (root / "crates/render/tests/golden/c1_caixa_no_chao.png").write_bytes(data)
         gate = root / "docs/architecture/07-visual-gate.md"
         text = gate.read_text(encoding="utf-8")
@@ -248,6 +293,10 @@ class DocsFactsTest(unittest.TestCase):
             text,
             count=1,
         )
+        if dims is not None:
+            text = re.sub(
+                r"\(128×96,", f"({dims[0]}×{dims[1]},", text, count=1
+            )
         gate.write_text(text, encoding="utf-8")
 
     @staticmethod
@@ -255,8 +304,15 @@ class DocsFactsTest(unittest.TestCase):
         crc = binascii.crc32(kind + payload) & 0xFFFFFFFF
         return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
 
-    def _png(self, idat_payload: bytes, *, iend: bool = True) -> bytes:
-        ihdr = struct.pack(">IIBBBBB", 128, 96, 8, 6, 0, 0, 0)
+    def _png(
+        self,
+        idat_payload: bytes,
+        *,
+        iend: bool = True,
+        width: int = 128,
+        height: int = 96,
+    ) -> bytes:
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
         data = b"\x89PNG\r\n\x1a\n" + self._chunk(b"IHDR", ihdr)
         if idat_payload:
             data += self._chunk(b"IDAT", idat_payload)
@@ -288,6 +344,18 @@ class DocsFactsTest(unittest.TestCase):
                 with self.assertRaises(docs_facts.FactError) as ctx:
                     docs_facts.check_docs(root)
                 self.assertIn(reason, str(ctx.exception))
+
+    def test_zero_dimension_png_fails_despite_doc_and_sha(self) -> None:
+        for width, height in [(0, 96), (128, 0), (0, 0)]:
+            with self.subTest(width=width, height=height):
+                root = self._temp_root()
+                data = self._png(
+                    zlib.compress(b""), width=width, height=height
+                )
+                self._rewrite_png(root, data, dims=(width, height))
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("dimensões inválidas", str(ctx.exception))
 
     def test_rebuilt_valid_png_passes(self) -> None:
         root = self._temp_root()

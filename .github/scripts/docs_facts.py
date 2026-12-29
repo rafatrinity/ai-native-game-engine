@@ -143,7 +143,7 @@ def _check_recorded_run(root: Path, rel: str, evidence_rel: str) -> bool:
     return True
 
 
-_RAW_STRING = re.compile(r'(?:br|cr|r)(#+)"')
+_RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 _CHAR_LITERAL = re.compile(
     r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
 )
@@ -239,22 +239,145 @@ def _strip_rust_non_code(text: str, rel: str) -> str:
     return "".join(out)
 
 
+def _split_top_level(text: str) -> list[str]:
+    """Divide por vírgulas fora de parênteses/colchetes."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _cfg_value(expr: str) -> bool | None:
+    """Avalia expressão cfg em três valores: True/False prováveis ou
+    None (depende de feature/target). any() é falso, all() é
+    verdadeiro e test é verdadeiro no harness de testes; o resto é
+    desconhecido e não prova que o item compila/executa."""
+    expr = expr.strip()
+    match = re.fullmatch(r"(any|all|not)\s*\((.*)\)", expr, re.DOTALL)
+    if match:
+        kind, inner = match.group(1), match.group(2)
+        values = [_cfg_value(part) for part in _split_top_level(inner)]
+        if kind == "not":
+            if len(values) != 1 or values[0] is None:
+                return None
+            return not values[0]
+        if kind == "any":
+            if any(value is True for value in values):
+                return True
+            return False if all(value is False for value in values) else None
+        if any(value is False for value in values):
+            return False
+        return True if all(value is True for value in values) else None
+    if expr == "test":
+        return True
+    return None
+
+
+def _attr_path(attr: str) -> tuple[str, str]:
+    """Caminho do atributo e o restante (argumentos ou vazio)."""
+    match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)", attr)
+    if not match:
+        return "", attr.strip()
+    path = re.sub(r"\s+", "", match.group(1))
+    return path, attr[match.end() :].strip()
+
+
+def _attr_verdict(attr: str) -> tuple[bool, bool]:
+    """(é_teste_provável, desabilita_ou_não_prova_execução)."""
+    path, rest = _attr_path(attr)
+    leaf = path.rsplit("::", 1)[-1]
+    if leaf == "test" and not rest:
+        return True, False
+    if leaf == "ignore":
+        return False, True
+    if path == "cfg":
+        inner = rest[1:-1] if rest.startswith("(") and rest.endswith(")") else ""
+        return False, _cfg_value(inner) is not True
+    if path == "cfg_attr":
+        inner = rest[1:-1] if rest.startswith("(") and rest.endswith(")") else ""
+        parts = _split_top_level(inner)
+        if len(parts) < 2:
+            return False, True
+        condition = _cfg_value(parts[0])
+        if condition is False:
+            return False, False
+        is_test = False
+        disabling = False
+        for applied in parts[1:]:
+            applied_test, applied_disabling = _attr_verdict(applied)
+            if applied_test and condition is True:
+                is_test = True
+            elif applied_test or applied_disabling:
+                # Condição desconhecida: não prova que o teste existe
+                # nem que executa sem o atributo desabilitador.
+                disabling = True
+        return is_test, disabling
+    return False, False
+
+
+def _attribute_groups(code: str) -> list[tuple[list[str], int]]:
+    """Grupos de atributos consecutivos e a posição logo após eles."""
+    groups: list[tuple[list[str], int]] = []
+    index = 0
+    while True:
+        start = code.find("#[", index)
+        if start == -1:
+            return groups
+        attrs: list[str] = []
+        cursor = start
+        while code[cursor : cursor + 2] == "#[":
+            depth = 0
+            end = cursor + 1
+            while end < len(code):
+                if code[end] == "[":
+                    depth += 1
+                elif code[end] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                end += 1
+            if end >= len(code):
+                return groups
+            attrs.append(code[cursor + 2 : end])
+            cursor = end + 1
+            while cursor < len(code) and code[cursor].isspace():
+                cursor += 1
+        groups.append((attrs, cursor))
+        index = cursor
+
+
+_FN_AFTER_ATTRS = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
+    r"fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\("
+)
+
+
 def _check_rust_test(root: Path, rel: str) -> bool:
     text = _evidence_text(root, rel)
     if text is None:
         return False
     code = _strip_rust_non_code(text, rel)
-    if re.search(
-        r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]"
-        r"(?:\s*#\[[^\]]*\])*"
-        r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
-        r"fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(",
-        code,
-    ):
-        return True
+    for attrs, after in _attribute_groups(code):
+        if not _FN_AFTER_ATTRS.match(code, after):
+            continue
+        verdicts = [_attr_verdict(attr) for attr in attrs]
+        if any(is_test for is_test, _ in verdicts) and not any(
+            disabling for _, disabling in verdicts
+        ):
+            return True
     raise FactError(
-        f"evidência inválida {rel}: nenhuma função de teste executável "
-        "(#[test] seguido de fn fora de comentários/strings)"
+        f"evidência inválida {rel}: nenhuma função de teste habilitada "
+        "(#[test] seguido de fn fora de comentários/strings, sem "
+        "cfg(any()), atributo de ignorar ou cfg_attr desabilitador)"
     )
 
 
@@ -348,6 +471,16 @@ def _check_golden_png(
 
     ihdr = chunks[0][1]
     actual_width, actual_height = struct.unpack(">II", ihdr[:8])
+    if not 1 <= actual_width <= 0x7FFFFFFF or not 1 <= actual_height <= 0x7FFFFFFF:
+        raise invalid(
+            f"IHDR com dimensões inválidas {actual_width}×{actual_height} "
+            "(largura e altura devem estar entre 1 e 2^31-1)"
+        )
+    if not 1 <= width <= 0x7FFFFFFF or not 1 <= height <= 0x7FFFFFFF:
+        raise invalid(
+            f"doc do gate declara dimensões inválidas {width}×{height} "
+            "(largura e altura devem estar entre 1 e 2^31-1)"
+        )
     if (actual_width, actual_height) != (width, height):
         raise invalid(
             f"IHDR {actual_width}×{actual_height}, "
