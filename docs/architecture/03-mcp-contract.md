@@ -275,8 +275,10 @@ são estas:
   `render_capture`) canonicaliza para o teste `<scene>-color` quando
   o alias estável `<scene>-color.png` existe num dos lados. O
   candidato comparado é sempre o alias (captura mais recente da
-  cena); o baseline é o alias ou, sem ele, o arquivo por conteúdo
-  nomeado. União automática deduplica alias + artefatos da mesma
+  cena) — sem alias no candidato, `REGRESSION_CANDIDATE_MISSING`,
+  nunca fallback para o artefato por conteúdo; o baseline é o alias
+  ou, sem ele, o arquivo por conteúdo nomeado. União automática
+  deduplica alias + artefatos da mesma
   cena num único teste. Artefato antigo nunca aprova cena mudada: a
   mudança reprova por SSIM (`failed`), no `tests` explícito no nome
   antigo e no automático. Sem alias em nenhum lado, pareamento

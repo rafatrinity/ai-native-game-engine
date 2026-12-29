@@ -18,8 +18,9 @@
 //! `render_capture`) canonicaliza para o teste `<scene>-color` quando
 //! o alias estável `<scene>-color.png` existe num dos lados — o
 //! candidato comparado é sempre o alias (captura mais recente da
-//! cena) e o baseline é o alias ou, sem ele, o arquivo por conteúdo
-//! nomeado. Assim artefato antigo nunca aprova cena mudada: a
+//! cena) — sem alias no candidato, `REGRESSION_CANDIDATE_MISSING`,
+//! nunca fallback para o artefato por conteúdo — e o baseline é o
+//! alias ou, sem ele, o arquivo por conteúdo nomeado. Assim artefato antigo nunca aprova cena mudada: a
 //! mudança reprova por SSIM, no explícito e no automático. Sem alias
 //! em nenhum lado, o pareamento é o `<test_id>.png` literal. PNG cujo stem não é `stableId`
 //! não pode virar resultado: vira diagnóstico de erro agregado e
@@ -231,8 +232,10 @@ fn side_has_png(side: &Side, stem: &str) -> bool {
 }
 
 /// Pareia um id pedido/descoberto com os arquivos dos dois lados.
-/// Com alias presente num dos lados, o candidato é o alias (captura
-/// mais recente) — nunca o artefato antigo nomeado.
+/// Com alias presente num dos lados, o candidato é sempre o alias
+/// (captura mais recente) — sem alias no candidato, o resultado é
+/// `REGRESSION_CANDIDATE_MISSING`, nunca fallback para o artefato
+/// antigo por conteúdo (falso verde, #97).
 fn plan_test(baseline: &Side, candidate: &Side, test_id: &str) -> TestPlan {
     if let Some(alias) = scene_alias(test_id) {
         let baseline_alias = side_has_png(baseline, &alias);
@@ -244,11 +247,7 @@ fn plan_test(baseline: &Side, candidate: &Side, test_id: &str) -> TestPlan {
                 } else {
                     test_id.to_owned()
                 },
-                candidate_id: if candidate_alias {
-                    alias.clone()
-                } else {
-                    test_id.to_owned()
-                },
+                candidate_id: alias.clone(),
                 id: alias,
             };
         }
@@ -1597,5 +1596,59 @@ mod tests {
             .unwrap_or(Value::Null);
         assert_eq!(value["passed"], true, "{value}");
         assert_eq!(result_of(&value, "main_hall-color")["ssim"], 1.0);
+    }
+
+    #[test]
+    fn alias_pairing_never_falls_back_to_content_candidate() {
+        // Cenário do revisor: baseline tem o alias, candidato só tem
+        // o artefato antigo por conteúdo (sem alias). O pareamento
+        // por cena está ativo, então o candidato é o alias ausente:
+        // REGRESSION_CANDIDATE_MISSING — nunca o conteúdo antigo
+        // aprovando (falso verde).
+        let fixture = Fixture::new();
+        let old = solid(64, 64, [120, 130, 140, 255]);
+        let old_id = "main_hall-color-0123456789abcdef";
+        fixture.write_png("golden", "main_hall-color", &old);
+        fixture.write_png("candidate", old_id, &old);
+        for extra in [
+            json!({ "tests": [old_id] }),
+            json!({ "tests": ["main_hall-color", old_id] }),
+            json!({ "tests": [old_id, "main_hall-color"] }),
+            json!({}),
+        ] {
+            let value = fixture.diff(extra).unwrap_or(Value::Null);
+            assert_eq!(value["passed"], false, "{value}");
+            let results = value["results"].as_array().cloned().unwrap_or_default();
+            assert_eq!(results.len(), 1, "{value}");
+            let result = result_of(&value, "main_hall-color");
+            assert_eq!(result["status"], "error", "{value}");
+            assert_eq!(
+                codes(&result["diagnostics"]),
+                ["REGRESSION_CANDIDATE_MISSING"],
+                "{value}"
+            );
+        }
+        // Dedup nas duas ordens com alias presente e cena mudada:
+        // um único teste, reprovado por SSIM contra o alias novo.
+        let new = solid(64, 64, [200, 40, 40, 255]);
+        fixture.write_png("candidate", "main_hall-color", &new);
+        for tests in [
+            json!(["main_hall-color", old_id]),
+            json!([old_id, "main_hall-color"]),
+        ] {
+            let value = fixture
+                .diff(json!({ "tests": tests }))
+                .unwrap_or(Value::Null);
+            assert_eq!(value["passed"], false, "{value}");
+            let results = value["results"].as_array().cloned().unwrap_or_default();
+            assert_eq!(results.len(), 1, "{value}");
+            let result = result_of(&value, "main_hall-color");
+            assert_eq!(result["status"], "failed", "{value}");
+            assert_eq!(
+                codes(&result["diagnostics"]),
+                ["REGRESSION_SSIM_BELOW_THRESHOLD"],
+                "{value}"
+            );
+        }
     }
 }
