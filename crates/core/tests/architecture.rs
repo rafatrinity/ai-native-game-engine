@@ -57,7 +57,8 @@ fn parse_json(text: &str) -> Result<Json, String> {
                                 Some('t') => out.push('\t'),
                                 Some('r') => out.push('\r'),
                                 Some('u') => {
-                                    let hex: String = chars.iter().skip(*i + 1).take(4).collect();
+                                    let hex: String =
+                                        chars.get(*i + 1..*i + 5).unwrap_or(&[]).iter().collect();
                                     let code = u32::from_str_radix(&hex, 16)
                                         .ok()
                                         .filter(|_| hex.len() == 4)

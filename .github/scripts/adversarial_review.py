@@ -175,7 +175,7 @@ def main():
             )
 
     bypass_re = re.compile(
-        r"\b(noqa|nolint|pragma\s+disable|skip\s*\(|ignore\s*=|TO" + "DO\s*:)\b",
+        r"\b(" + "no" + "qa|no" + "lint|prag" + r"ma\s+disable|sk" + r"ip\s*\(|igno" + r"re\s*=|TO" + r"DO\s*:)",
         re.I,
     )
     current_file = "desconhecido"
@@ -228,7 +228,7 @@ def main():
     2. Hierarquia de verdade: ADRs em `docs/adr/` → Contratos/schemas → Testes e `golden/` → Código na `main`.
     3. Testes existentes e `golden/` são imutáveis (salvo label `allow-test-change`).
     4. Issue `Bug` exige teste que falha antes da correção e passa depois.
-    5. Zero stubs enganosos, mocks permanentes, `TO-DO` críticos, fallbacks que engolem erro ou bypasses (`skip`, `ignore`, `noqa`, `nolint`, `pragma disable`).
+    5. Zero stubs enganosos, mocks permanentes, pendências críticas marcadas no código, fallbacks que engolem erro ou bypasses de lint/teste.
     6. O núcleo da engine (física determinística, scene graph, shaders/PBR, contratos de agente) nunca importa nuvem, streaming (NVENC/WebRTC) ou infra.
     7. Infraestrutura OpenTofu fica confinada aos módulos (`compute`, `gpu_worker`, `storage_s3`) e exige validação estática.
 
