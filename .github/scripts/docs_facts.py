@@ -9,7 +9,10 @@ Fatos derivados do repositório, nunca de constante neste script:
 - ADRs presentes em `docs/adr/`, conjunto completo e contínuo desde 0001;
 - estado C0/C1 derivado das evidências versionadas declaradas abaixo
   (execução registrada + teste do loop; golden PNG + paridade de colisão
-  + doc do gate visual) — afirmação de fechamento sem evidência reprova.
+  + doc do gate visual), com conteúdo validado, não só existência:
+  markdown com resultado identificável, teste Rust executável, PNG com
+  assinatura/IHDR/sha256 conferindo com o doc do gate — afirmação de
+  fechamento sem evidência, ou evidência vazia/inválida, reprova.
 
 Os docs auditados declaram esses fatos em prosa; divergência, declaração
 ausente ou fonte ilegível reprova nomeando o fato (fail-closed).
@@ -17,7 +20,10 @@ ausente ou fonte ilegível reprova nomeando o fato (fail-closed).
 
 from __future__ import annotations
 
+import binascii
+import hashlib
 import re
+import struct
 import sys
 import tomllib
 from pathlib import Path
@@ -42,6 +48,123 @@ def _read(root: Path, rel: str, overrides: dict[str, str]) -> str:
     if not path.is_file():
         raise FactError(f"arquivo ausente: {rel}")
     return path.read_text(encoding="utf-8")
+
+
+def _evidence_bytes(root: Path, rel: str) -> bytes | None:
+    path = root / rel
+    return path.read_bytes() if path.is_file() else None
+
+
+def _evidence_text(root: Path, rel: str) -> str | None:
+    data = _evidence_bytes(root, rel)
+    if data is None:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FactError(f"evidência inválida {rel}: não é UTF-8 ({exc})") from exc
+    if not text.strip():
+        raise FactError(f"evidência inválida {rel}: arquivo vazio")
+    return text
+
+
+def _check_recorded_run(root: Path, rel: str) -> bool:
+    text = _evidence_text(root, rel)
+    if text is None:
+        return False
+    for marker in ("world_state_hash", "simulation_result_hash"):
+        if not re.search(rf"{marker}`?:\s*`sha256:[0-9a-f]{{64}}`", text):
+            raise FactError(
+                f"evidência inválida {rel}: resultado identificável ausente "
+                f"({marker} com sha256 completo)"
+            )
+    return True
+
+
+def _check_rust_test(root: Path, rel: str) -> bool:
+    text = _evidence_text(root, rel)
+    if text is None:
+        return False
+    lines = [line.strip() for line in text.splitlines()]
+    for index, line in enumerate(lines):
+        if not re.fullmatch(r"#\[(?:[a-z_]+::)?test\]", line):
+            continue
+        following = [
+            candidate
+            for candidate in lines[index + 1 :]
+            if candidate and not candidate.startswith("#[")
+        ]
+        if following and re.match(r"(?:pub\s+)?fn\s+[a-z_][a-z0-9_]*\s*\(", following[0]):
+            return True
+    raise FactError(
+        f"evidência inválida {rel}: nenhuma função de teste executável "
+        "(#[test] seguido de fn)"
+    )
+
+
+def _check_visual_gate_doc(root: Path, rel: str) -> tuple[int, int, str] | None:
+    text = _evidence_text(root, rel)
+    if text is None:
+        return None
+    match = re.search(
+        r"c1_caixa_no_chao\.png`\s*\((\d+)×(\d+),\s*sha256\s*`([0-9a-f]{64})`\)",
+        text,
+    )
+    if not match:
+        raise FactError(
+            f"evidência inválida {rel}: golden do C1 sem dimensões/sha256 "
+            "declarados (c1_caixa_no_chao.png)"
+        )
+    return int(match.group(1)), int(match.group(2)), match.group(3)
+
+
+def _check_golden_png(
+    root: Path, rel: str, expected: tuple[int, int, str] | None
+) -> bool:
+    data = _evidence_bytes(root, rel)
+    if data is None:
+        return False
+    if expected is None:
+        raise FactError(
+            f"evidência inválida {rel}: sem doc do gate para conferir "
+            "dimensões/sha256 esperados"
+        )
+    width, height, sha256 = expected
+    signature = b"\x89PNG\r\n\x1a\n"
+    if len(data) < 33 or not data.startswith(signature):
+        raise FactError(f"evidência inválida {rel}: assinatura PNG ausente")
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    if ihdr_len != 13 or data[12:16] != b"IHDR":
+        raise FactError(f"evidência inválida {rel}: primeiro chunk não é IHDR")
+    actual_width, actual_height = struct.unpack(">II", data[16:24])
+    if (actual_width, actual_height) != (width, height):
+        raise FactError(
+            f"evidência inválida {rel}: IHDR {actual_width}×{actual_height}, "
+            f"doc do gate declara {width}×{height}"
+        )
+    ihdr_crc = struct.unpack(">I", data[29:33])[0]
+    if binascii.crc32(data[12:29]) & 0xFFFFFFFF != ihdr_crc:
+        raise FactError(f"evidência inválida {rel}: CRC do IHDR não confere")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise FactError(
+            f"evidência inválida {rel}: sha256 diverge do doc do gate"
+        )
+    return True
+
+
+def _milestones(root: Path) -> dict[str, bool]:
+    gate = _check_visual_gate_doc(root, "docs/architecture/07-visual-gate.md")
+    return {
+        "C0": _check_recorded_run(
+            root, "docs/architecture/c0-execucao-registrada.md"
+        )
+        and _check_rust_test(root, "crates/mcp/tests/c0_loop.rs"),
+        "C1": gate is not None
+        and _check_golden_png(
+            root, "crates/render/tests/golden/c1_caixa_no_chao.png", gate
+        )
+        and _check_rust_test(root, "crates/mcp/tests/collision_parity.rs"),
+    }
 
 
 def derive_facts(root: Path) -> dict:
@@ -120,23 +243,7 @@ def derive_facts(root: Path) -> dict:
     missing = [f"{i:04d}" for i in range(1, max(adr_ids) + 1) if i not in adr_ids]
     if missing:
         raise FactError(f"ADR intermediário ausente: {', '.join(missing)}")
-    milestones = {
-        "C0": all(
-            (root / rel).is_file()
-            for rel in (
-                "docs/architecture/c0-execucao-registrada.md",
-                "crates/mcp/tests/c0_loop.rs",
-            )
-        ),
-        "C1": all(
-            (root / rel).is_file()
-            for rel in (
-                "crates/render/tests/golden/c1_caixa_no_chao.png",
-                "crates/mcp/tests/collision_parity.rs",
-                "docs/architecture/07-visual-gate.md",
-            )
-        ),
-    }
+    milestones = _milestones(root)
     return {
         "crates": crates,
         "packages": packages,

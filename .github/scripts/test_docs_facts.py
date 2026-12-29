@@ -178,6 +178,39 @@ class DocsFactsTest(unittest.TestCase):
         errors = docs_facts.check_docs(root)
         self.assertTrue(any("C1" in e for e in errors), errors)
 
+    def test_empty_or_invalid_evidence_content_fails(self) -> None:
+        # Evidência presente mas vazia/inválida reprova sem remover arquivo:
+        # existência não prova C0/C1, conteúdo sim.
+        cases = [
+            ("docs/architecture/c0-execucao-registrada.md", b""),
+            ("docs/architecture/c0-execucao-registrada.md", b"# C0\nsem resultado\n"),
+            ("crates/mcp/tests/c0_loop.rs", b""),
+            ("crates/mcp/tests/c0_loop.rs", b"fn helper() {}\n"),
+            ("crates/mcp/tests/collision_parity.rs", b""),
+            ("crates/mcp/tests/collision_parity.rs", b"// #[test]\n// fn fake() {}\n"),
+            ("crates/render/tests/golden/c1_caixa_no_chao.png", b""),
+            ("crates/render/tests/golden/c1_caixa_no_chao.png", b"not a png at all"),
+            ("docs/architecture/07-visual-gate.md", b""),
+            ("docs/architecture/07-visual-gate.md", b"# Gate visual\n"),
+        ]
+        for rel, content in cases:
+            with self.subTest(rel=rel, content=content[:20]):
+                root = self._temp_root()
+                (root / rel).write_bytes(content)
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn(rel, str(ctx.exception))
+
+    def test_png_with_wrong_dimensions_fails(self) -> None:
+        root = self._temp_root()
+        png = root / "crates/render/tests/golden/c1_caixa_no_chao.png"
+        data = bytearray(png.read_bytes())
+        data[16:20] = (64).to_bytes(4, "big")  # largura do IHDR: 128 -> 64
+        png.write_bytes(bytes(data))
+        with self.assertRaises(docs_facts.FactError) as ctx:
+            docs_facts.check_docs(root)
+        self.assertIn("c1_caixa_no_chao.png", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
