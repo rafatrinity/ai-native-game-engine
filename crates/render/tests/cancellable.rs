@@ -85,7 +85,7 @@ fn cancellation_at_every_stage_and_error_messages() {
                 saw_ok = true;
                 break;
             }
-            Err(other) => panic!("erro inesperado: {other}"),
+            Err(other) => assert_eq!(other, RasterError::Cancelled, "erro inesperado"),
         }
     }
     assert!(saw_cancelled && saw_ok);
@@ -111,7 +111,7 @@ fn cancellation_at_every_stage_and_error_messages() {
                 saw_ok = true;
                 break;
             }
-            Err(other) => panic!("erro inesperado: {other}"),
+            Err(other) => assert_eq!(other, PngError::Cancelled, "erro inesperado"),
         }
     }
     assert!(saw_cancelled && saw_ok);
