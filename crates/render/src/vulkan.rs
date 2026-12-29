@@ -135,6 +135,8 @@ pub enum VulkanError {
     /// Readback falhou: poll estourou o teto, `map_async` recusou ou o
     /// range mapeado não pôde ser lido.
     MapFailed(String),
+    /// Render graph inválido (ciclo, leitura sem escritor, nome duplicado).
+    InvalidGraph(String),
 }
 
 impl std::fmt::Display for VulkanError {
@@ -164,6 +166,7 @@ impl std::fmt::Display for VulkanError {
             Self::DeviceRequest(detail) => write!(f, "vulkan: request_device: {detail}"),
             Self::Validation(detail) => write!(f, "vulkan: validação wgpu: {detail}"),
             Self::MapFailed(detail) => write!(f, "vulkan: readback: {detail}"),
+            Self::InvalidGraph(detail) => write!(f, "vulkan: render graph: {detail}"),
         }
     }
 }
@@ -665,6 +668,615 @@ fn render_with_device(
     })
 }
 
+// ---- Fatia 2 da #11: render graph mínimo (Color + Depth) ----
+
+/// Fonte Slang vertex do graph: posição NDC xyz + cor por vértice.
+pub const GRAPH_VERTEX_SLANG: &str = "\
+struct VSIn { float3 pos : POSITION; float4 color : COLOR; };
+struct VSOut { float4 pos : SV_Position; float4 color : COLOR; };
+[shader(\"vertex\")]
+VSOut main(VSIn input)
+{
+    VSOut output;
+    output.pos = float4(input.pos, 1.0);
+    output.color = input.color;
+    return output;
+}
+";
+
+/// Vista perspectiva: câmera `eye` olhando `target`, `up` aproximado,
+/// FOV vertical em graus, planos `near`/`far` (0 < near < far).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerspectiveView {
+    /// Largura px.
+    pub width: u32,
+    /// Altura px.
+    pub height: u32,
+    /// Posição da câmera no mundo.
+    pub eye: [f64; 3],
+    /// Ponto alvo.
+    pub target: [f64; 3],
+    /// Direção "para cima" aproximada.
+    pub up: [f64; 3],
+    /// FOV vertical (graus, 1..179).
+    pub fov_y_degrees: f64,
+    /// Plano próximo (>0).
+    pub near: f64,
+    /// Plano distante (>near).
+    pub far: f64,
+}
+
+/// Recurso do render graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GraphResource {
+    /// Textura de cor RGBA8.
+    Color,
+    /// Textura de profundidade Depth32Float.
+    Depth,
+}
+
+/// Pass declarado do graph: lê/escreve recursos; dependência é derivada
+/// (quem lê depende de quem escreveu antes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphPass {
+    /// Nome do pass.
+    pub name: &'static str,
+    /// Recursos lidos.
+    pub reads: &'static [GraphResource],
+    /// Recursos escritos.
+    pub writes: &'static [GraphResource],
+}
+
+/// Graph padrão da fatia 2: pass `color_depth` escreve Color+Depth com
+/// depth test; pass `depth_readback` lê Depth (dependência explícita).
+#[must_use]
+pub fn default_render_graph() -> [GraphPass; 2] {
+    [
+        GraphPass {
+            name: "color_depth",
+            reads: &[],
+            writes: &[GraphResource::Color, GraphResource::Depth],
+        },
+        GraphPass {
+            name: "depth_readback",
+            reads: &[GraphResource::Depth],
+            writes: &[],
+        },
+    ]
+}
+
+/// Valida o graph e devolve ordem topológica de execução (índices).
+/// Reprova: nome duplicado/vazio, leitura sem escrita anterior de outro
+/// pass, ciclo de dependências. Determinístico (desempate por índice).
+///
+/// # Errors
+/// [`VulkanError::InvalidGraph`] nomeando o problema.
+pub fn validate_render_graph(passes: &[GraphPass]) -> Result<Vec<usize>, VulkanError> {
+    if passes.is_empty() {
+        return Err(VulkanError::InvalidGraph("graph vazio".to_owned()));
+    }
+    for (i, pass) in passes.iter().enumerate() {
+        if pass.name.is_empty() || passes[..i].iter().any(|p| p.name == pass.name) {
+            return Err(VulkanError::InvalidGraph(format!(
+                "nome de pass vazio/duplicado: {:?}",
+                pass.name
+            )));
+        }
+        for resource in pass.reads {
+            let written = passes
+                .iter()
+                .enumerate()
+                .any(|(j, p)| j != i && p.writes.contains(resource));
+            if !written {
+                return Err(VulkanError::InvalidGraph(format!(
+                    "pass {} lê {resource:?} sem escritor",
+                    pass.name
+                )));
+            }
+        }
+    }
+    // Kahn determinístico.
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); passes.len()];
+    for (i, pass) in passes.iter().enumerate() {
+        for resource in pass.reads {
+            for (j, writer) in passes.iter().enumerate() {
+                if j != i && writer.writes.contains(resource) && !deps[i].contains(&j) {
+                    deps[i].push(j);
+                }
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(passes.len());
+    let mut done = vec![false; passes.len()];
+    while order.len() < passes.len() {
+        let next = (0..passes.len()).find(|&i| !done[i] && deps[i].iter().all(|&d| done[d]));
+        match next {
+            Some(i) => {
+                done[i] = true;
+                order.push(i);
+            }
+            None => {
+                return Err(VulkanError::InvalidGraph(
+                    "ciclo de dependências entre passes".to_owned(),
+                ))
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// Frames do graph: cor e profundidade visualizada (cinza, perto=claro).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphFrames {
+    /// Frame de cor RGBA8.
+    pub color: Rgba8Frame,
+    /// Frame de profundidade RGBA8 (cinza; fundo preto).
+    pub depth: Rgba8Frame,
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = dot(v, v).sqrt();
+    if len.is_finite() && len > 0.0 {
+        Some([v[0] / len, v[1] / len, v[2] / len])
+    } else {
+        None
+    }
+}
+
+/// Base da câmera (right, up, forward) ou `None` se degenerada.
+fn camera_basis(view: &PerspectiveView) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let forward = normalize(sub(view.target, view.eye))?;
+    let right = normalize(cross(forward, view.up))?;
+    let up = cross(right, forward);
+    Some((right, up, forward))
+}
+
+fn validate_perspective(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+) -> Result<([f64; 3], [f64; 3], [f64; 3]), VulkanError> {
+    if view.width == 0
+        || view.height == 0
+        || view.width > MAX_VULKAN_DIMENSION
+        || view.height > MAX_VULKAN_DIMENSION
+        || u64::from(view.width) * u64::from(view.height) > MAX_VULKAN_PIXELS
+    {
+        return Err(VulkanError::InvalidDimensions {
+            width: view.width,
+            height: view.height,
+        });
+    }
+    let finite = view
+        .eye
+        .iter()
+        .chain(&view.target)
+        .chain(&view.up)
+        .all(|v| v.is_finite())
+        && view.fov_y_degrees.is_finite()
+        && view.near.is_finite()
+        && view.far.is_finite();
+    if !finite
+        || !(1.0..179.0).contains(&view.fov_y_degrees)
+        || view.near <= 0.0
+        || view.far <= view.near
+    {
+        return Err(VulkanError::InvalidView);
+    }
+    let basis = camera_basis(view).ok_or(VulkanError::InvalidView)?;
+    if bodies.len() > MAX_VULKAN_BODIES {
+        return Err(VulkanError::TooManyBodies {
+            count: bodies.len(),
+        });
+    }
+    for (index, body) in bodies.iter().enumerate() {
+        let valid = body.position.iter().all(|v| v.is_finite())
+            && body.half_extents.iter().all(|v| v.is_finite() && *v >= 0.0);
+        if !valid {
+            return Err(VulkanError::InvalidBody { index });
+        }
+        // Todos os cantos à frente do plano near: sem clipping de
+        // triângulo nesta fatia, corpo cruzando a câmera é erro explícito.
+        for corner in box_corners(body) {
+            let rel = sub(corner, view.eye);
+            if dot(rel, basis.2) <= view.near {
+                return Err(VulkanError::InvalidBody { index });
+            }
+        }
+    }
+    Ok(basis)
+}
+
+fn box_corners(body: &SnapshotBody) -> [[f64; 3]; 8] {
+    let (p, h) = (body.position, body.half_extents);
+    [
+        [p[0] - h[0], p[1] - h[1], p[2] - h[2]],
+        [p[0] + h[0], p[1] - h[1], p[2] - h[2]],
+        [p[0] + h[0], p[1] + h[1], p[2] - h[2]],
+        [p[0] - h[0], p[1] + h[1], p[2] - h[2]],
+        [p[0] - h[0], p[1] - h[1], p[2] + h[2]],
+        [p[0] + h[0], p[1] - h[1], p[2] + h[2]],
+        [p[0] + h[0], p[1] + h[1], p[2] + h[2]],
+        [p[0] - h[0], p[1] + h[1], p[2] + h[2]],
+    ]
+}
+
+/// Faces da caixa (cantos, sombreamento fixo por face).
+const BOX_FACES: [([usize; 4], f32); 6] = [
+    ([4, 5, 6, 7], 1.0),  // +z
+    ([1, 0, 3, 2], 0.55), // -z
+    ([5, 1, 2, 6], 0.8),  // +x
+    ([0, 4, 7, 3], 0.65), // -x
+    ([7, 6, 2, 3], 0.9),  // +y
+    ([0, 1, 5, 4], 0.45), // -y
+];
+
+/// Vértices NDC xyz + cor das caixas sob perspectiva (divide na CPU;
+/// depth NDC Vulkan em [0,1], y invertido p/ framebuffer).
+fn build_graph_vertices(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+    basis: ([f64; 3], [f64; 3], [f64; 3]),
+) -> Vec<[f32; 7]> {
+    let (right, up, forward) = basis;
+    let focal = 1.0 / (view.fov_y_degrees.to_radians() / 2.0).tan();
+    let aspect = f64::from(view.width) / f64::from(view.height);
+    let project = |point: [f64; 3]| -> [f32; 3] {
+        let rel = sub(point, view.eye);
+        let x = dot(rel, right);
+        let y = dot(rel, up);
+        let z = dot(rel, forward);
+        let ndc_x = focal * x / (aspect * z);
+        let ndc_y = -focal * y / z;
+        // z_view em [near,far] -> depth [0,1] (perspectiva padrão).
+        let depth = view.far / (view.far - view.near) * (1.0 - view.near / z);
+        [ndc_x as f32, ndc_y as f32, depth as f32]
+    };
+    let mut vertices = Vec::with_capacity(bodies.len() * 36);
+    for body in bodies {
+        let base = rgba_f32(match body.kind {
+            SnapshotBodyKind::Dynamic => DYNAMIC_RGBA,
+            SnapshotBodyKind::Static => STATIC_RGBA,
+        });
+        let corners = box_corners(body);
+        for (face, shade) in BOX_FACES {
+            let color = [base[0] * shade, base[1] * shade, base[2] * shade, 1.0];
+            for index in [0usize, 1, 2, 0, 2, 3] {
+                let p = project(corners[face[index]]);
+                vertices.push([p[0], p[1], p[2], color[0], color[1], color[2], color[3]]);
+            }
+        }
+    }
+    vertices
+}
+
+/// Compila vertex do graph + fragment de referência pelo Slang pinado.
+///
+/// # Errors
+/// [`VulkanError::ShaderCompile`].
+pub fn compile_graph_shaders(work_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), VulkanError> {
+    let vertex = engine_shaders::compile(GRAPH_VERTEX_SLANG, "main", "vertex", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    let fragment = engine_shaders::compile(REFERENCE_FRAGMENT_SLANG, "main", "fragment", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    Ok((vertex.spirv, fragment.spirv))
+}
+
+/// Executa o render graph padrão (Color+Depth, depois leitura de Depth)
+/// offscreen em lavapipe: caixas 3D sob perspectiva com depth test —
+/// oclusão independente da ordem de entrada dos corpos.
+///
+/// # Errors
+/// [`VulkanError`] estruturado; nenhum frame parcial.
+pub fn render_graph_vulkan(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<GraphFrames, VulkanError> {
+    let basis = validate_perspective(bodies, view)?;
+    validate_render_graph(&default_render_graph())?;
+    let vertex_words = spirv_words(vertex_spirv, "vertex")?;
+    let fragment_words = spirv_words(fragment_spirv, "fragment")?;
+    let vertices = build_graph_vertices(bodies, view, basis);
+    run_with_device(|device, queue| {
+        render_graph_with_device(device, queue, view, &vertices, vertex_words, fragment_words)
+    })
+}
+
+/// Device lavapipe + error scopes, compartilhado pelos dois caminhos.
+fn run_with_device<T>(
+    f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> Result<T, VulkanError>,
+) -> Result<T, VulkanError> {
+    let (_instance, adapter) = request_fallback_adapter()?;
+    let device_descriptor = wgpu::DeviceDescriptor {
+        label: Some("engine-render vulkan lavapipe"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
+        .map_err(|e| VulkanError::DeviceRequest(e.to_string()))?;
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&captured);
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        if let Ok(mut errors) = sink.lock() {
+            errors.push(error.to_string());
+        }
+    }));
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = f(&device, &queue);
+    let scope_error = pollster::block_on(scope.pop());
+    let value = result?;
+    if let Some(error) = scope_error {
+        return Err(VulkanError::Validation(error.to_string()));
+    }
+    if let Ok(errors) = captured.lock() {
+        if !errors.is_empty() {
+            return Err(VulkanError::Validation(errors.join("; ")));
+        }
+    }
+    Ok(value)
+}
+
+const GRAPH_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 12,
+        shader_location: 1,
+    },
+];
+
+fn readback_buffer(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+) -> Result<Vec<u8>, VulkanError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        })
+        .map_err(|e| VulkanError::MapFailed(format!("poll: {e}")))?;
+    receiver
+        .recv_timeout(READBACK_TIMEOUT)
+        .map_err(|e| VulkanError::MapFailed(format!("map_async sem resposta: {e}")))?
+        .map_err(|e| VulkanError::MapFailed(e.to_string()))?;
+    let padded_row = padded_bytes_per_row(width) as usize;
+    let row_bytes = width as usize * bytes_per_pixel;
+    let mut out = Vec::with_capacity(row_bytes * height as usize);
+    {
+        let mapped = staging
+            .get_mapped_range(..)
+            .map_err(|e| VulkanError::MapFailed(e.to_string()))?;
+        for row in 0..height as usize {
+            let start = row * padded_row;
+            let slice = mapped
+                .get(start..start + row_bytes)
+                .ok_or_else(|| VulkanError::MapFailed("range mapeado menor".to_owned()))?;
+            out.extend_from_slice(slice);
+        }
+    }
+    staging.unmap();
+    Ok(out)
+}
+
+fn render_graph_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &PerspectiveView,
+    vertices: &[[f32; 7]],
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+) -> Result<GraphFrames, VulkanError> {
+    let vertex_module = shader_module(device, vertex_words, "vertex")?;
+    let fragment_module = shader_module(device, fragment_words, "fragment")?;
+    let vertex_layouts = [Some(wgpu::VertexBufferLayout {
+        array_stride: 28,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &GRAPH_VERTEX_ATTRIBUTES,
+    })];
+    let targets = [Some(wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("engine-render graph color_depth"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &vertex_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &vertex_layouts,
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let size = wgpu::Extent3d {
+        width: view.width,
+        height: view.height,
+        depth_or_array_layers: 1,
+    };
+    let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("graph color"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("graph depth"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let vertex_bytes: Vec<u8> = vertices
+        .iter()
+        .flat_map(|v| v.iter().flat_map(|x| x.to_le_bytes()))
+        .collect();
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("graph vertices"),
+        size: u64::try_from(vertex_bytes.len().max(28)).unwrap_or(u64::MAX),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !vertex_bytes.is_empty() {
+        queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
+    }
+    let padded_row = padded_bytes_per_row(view.width);
+    let staging = |label: &'static str| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: u64::from(padded_row) * u64::from(view.height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let color_staging = staging("graph color staging");
+    let depth_staging = staging("graph depth staging");
+    let background = rgba_f32(BACKGROUND_RGBA);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("graph encoder"),
+    });
+    {
+        // Pass 1 do graph: color_depth (escreve Color + Depth).
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("color_depth"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(background[0]),
+                        g: f64::from(background[1]),
+                        b: f64::from(background[2]),
+                        a: f64::from(background[3]),
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.draw(0..u32::try_from(vertices.len()).unwrap_or(u32::MAX), 0..1);
+    }
+    // Pass 2 do graph: depth_readback (lê Depth; cópias p/ staging).
+    for (texture, buffer, aspect) in [
+        (&color_texture, &color_staging, wgpu::TextureAspect::All),
+        (
+            &depth_texture,
+            &depth_staging,
+            wgpu::TextureAspect::DepthOnly,
+        ),
+    ] {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(view.height),
+                },
+            },
+            size,
+        );
+    }
+    queue.submit([encoder.finish()]);
+    let color_pixels = readback_buffer(device, &color_staging, view.width, view.height, 4)?;
+    let depth_bytes = readback_buffer(device, &depth_staging, view.width, view.height, 4)?;
+    let mut depth_pixels = Vec::with_capacity(depth_bytes.len());
+    for chunk in depth_bytes.as_chunks::<4>().0 {
+        let d = f32::from_le_bytes(*chunk).clamp(0.0, 1.0);
+        let gray = ((1.0 - d) * 255.0).round() as u8;
+        depth_pixels.extend_from_slice(&[gray, gray, gray, 255]);
+    }
+    Ok(GraphFrames {
+        color: Rgba8Frame {
+            width: view.width,
+            height: view.height,
+            pixels: color_pixels,
+        },
+        depth: Rgba8Frame {
+            width: view.width,
+            height: view.height,
+            pixels: depth_pixels,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -878,5 +1490,61 @@ mod tests {
         assert_eq!(padded_bytes_per_row(65), 512);
         assert_eq!(padded_bytes_per_row(1), 256);
         assert_eq!(padded_bytes_per_row(4096), 16384);
+    }
+    #[test]
+    fn graph_validation_orders_and_rejects() {
+        use super::{default_render_graph, validate_render_graph, GraphPass, GraphResource};
+        assert_eq!(
+            validate_render_graph(&default_render_graph()),
+            Ok(vec![0, 1])
+        );
+        // Ordem declarada invertida: topológica corrige.
+        let g = default_render_graph();
+        assert_eq!(
+            validate_render_graph(&[g[1].clone(), g[0].clone()]),
+            Ok(vec![1, 0])
+        );
+        let orphan = [GraphPass {
+            name: "x",
+            reads: &[GraphResource::Depth],
+            writes: &[],
+        }];
+        assert!(validate_render_graph(&orphan).is_err());
+        let cycle = [
+            GraphPass {
+                name: "a",
+                reads: &[GraphResource::Color],
+                writes: &[GraphResource::Depth],
+            },
+            GraphPass {
+                name: "b",
+                reads: &[GraphResource::Depth],
+                writes: &[GraphResource::Color],
+            },
+        ];
+        assert!(validate_render_graph(&cycle).is_err());
+    }
+
+    #[test]
+    fn perspective_projection_and_validation() {
+        use super::{build_graph_vertices, validate_perspective, PerspectiveView};
+        let view = PerspectiveView {
+            width: 128,
+            height: 96,
+            eye: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_degrees: 60.0,
+            near: 0.1,
+            far: 100.0,
+        };
+        let basis = validate_perspective(&[crate_body()], &view).expect("válida");
+        let verts = build_graph_vertices(&[crate_body()], &view, basis);
+        assert_eq!(verts.len(), 36);
+        assert!(verts.iter().all(|v| (0.0..=1.0).contains(&v[2])));
+        // Corpo atrás da câmera reprova antes do driver.
+        let mut behind = crate_body();
+        behind.position = [0.0, 0.0, 10.0];
+        assert!(validate_perspective(&[behind], &view).is_err());
     }
 }

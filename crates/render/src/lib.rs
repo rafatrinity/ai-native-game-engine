@@ -29,7 +29,7 @@
 //! deadline dentro do trabalho, sem o núcleo ler relógio e sem mudar
 //! resultado algum quando não cancela.
 //!
-//! Fatia 1 da #11: backend Vulkan headless offscreen atrás da feature
+//! Fatias 1-2 da #11: backend Vulkan (fatia 2: render graph Color+Depth, perspectiva) headless offscreen atrás da feature
 //! `vulkan` (desligada por padrão) — mesmo snapshot/projeção/cores do
 //! raster CPU, adapter fallback (lavapipe, nível [`CiTier::Lavapipe`]),
 //! SPIR-V do pipeline Slang pinado. Sem a feature, nada muda no gate CPU.
@@ -47,7 +47,9 @@ pub use raster::{
 };
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
-    compile_reference_shaders, describe_fallback_adapter, render_bodies_vulkan, VulkanError,
+    compile_graph_shaders, compile_reference_shaders, default_render_graph,
+    describe_fallback_adapter, render_bodies_vulkan, render_graph_vulkan, validate_render_graph,
+    GraphFrames, GraphPass, GraphResource, PerspectiveView, VulkanError,
 };
 
 /// Nível de CI da evidência visual.

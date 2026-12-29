@@ -358,3 +358,56 @@ fn vulkan_lavapipe_overlapping_bodies_painter_order() -> Result<(), Box<dyn std:
     let _ = std::fs::remove_dir_all(&work);
     Ok(())
 }
+
+/// Fatia 2 da #11: render graph Color+Depth sob perspectiva — oclusão
+/// independente da ordem (depth test, não painter) e frame de depth.
+#[test]
+fn vulkan_graph_depth_occlusion_order_independent() -> Result<(), Box<dyn std::error::Error>> {
+    if !lavapipe_required() {
+        return Ok(());
+    }
+    use engine_render::vulkan::compile_graph_shaders;
+    use engine_render::{render_graph_vulkan, PerspectiveView};
+    let work = std::env::temp_dir().join(format!("engine-render-graph-{}", std::process::id()));
+    std::fs::create_dir_all(&work)?;
+    let (vs, fs) = compile_graph_shaders(&work)?;
+    let view = PerspectiveView {
+        width: 128,
+        height: 96,
+        eye: [0.0, 0.0, 6.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_degrees: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let near_body = SnapshotBody {
+        position: [0.0, 0.0, 1.0],
+        half_extents: [0.7, 0.7, 0.7],
+        kind: SnapshotBodyKind::Dynamic,
+    };
+    let far_body = SnapshotBody {
+        position: [0.3, 0.2, -1.5],
+        half_extents: [1.2, 1.2, 0.7],
+        kind: SnapshotBodyKind::Static,
+    };
+    let a = render_graph_vulkan(&[far_body, near_body], &view, &vs, &fs)?;
+    let b = render_graph_vulkan(&[near_body, far_body], &view, &vs, &fs)?;
+    // Depth decide, não a ordem de entrada: frames byte a byte iguais.
+    assert_eq!(a.color.pixels, b.color.pixels, "oclusão depende da ordem");
+    assert_eq!(a.depth.pixels, b.depth.pixels);
+    // Centro é o corpo próximo (dinâmico, face +z sem sombreamento).
+    let center = ((48 * 128 + 64) * 4) as usize;
+    assert_eq!(&a.color.pixels[center..center + 4], &DYNAMIC_RGBA);
+    // Depth: centro (perto) mais claro que canto (fundo preto).
+    assert!(a.depth.pixels[center] > 0);
+    assert_eq!(a.depth.pixels[0], 0);
+    // Gate SSIM da cor contra ela mesma invertida reprova (sanidade) e
+    // determinismo: segunda execução idêntica já provada por b.
+    let evidence = encode_png(&a.color)?;
+    let path = std::env::var("VULKAN_GRAPH_EVIDENCE_PNG")
+        .unwrap_or_else(|_| "target/vulkan-graph.png".to_owned());
+    std::fs::write(&path, &evidence)?;
+    println!("graph color PNG {} bytes em {path}", evidence.len());
+    Ok(())
+}

@@ -140,3 +140,16 @@ cadeia Slang → SPIR-V → Vulkan → frame → gate.
 - **Limites**: até 4096 px/eixo, 4096×4096 pixels, 1.000.000 de corpos;
   entrada inválida reprova com erro estruturado antes de tocar no
   driver, com as mesmas regras de vista/corpo do raster CPU.
+
+## Render graph Color+Depth (fatia 2 da #11)
+
+`render_graph_vulkan(bodies, PerspectiveView, vs, fs)` executa o graph
+declarado `default_render_graph()` — pass `color_depth` escreve
+Color+Depth com depth test (`Less`, Depth32Float), pass `depth_readback`
+lê Depth (dependência validada por `validate_render_graph`: ordem
+topológica, ciclo e leitura sem escritor reprovam). Caixas 3D sob
+perspectiva (projeção na CPU, divide incluído; corpo cruzando o plano
+near é erro estruturado, sem clipping de triângulo nesta fatia),
+sombreamento fixo por face. Oclusão é do depth buffer: ordem de entrada
+não muda o frame (provado byte a byte no teste lavapipe, com frame de
+depth em cinza, perto claro). RT/PBR/glTF continuam alvo futuro.
