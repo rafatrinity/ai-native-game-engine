@@ -10,9 +10,12 @@ Fatos derivados do repositório, nunca de constante neste script:
 - estado C0/C1 derivado das evidências versionadas declaradas abaixo
   (execução registrada + teste do loop; golden PNG + paridade de colisão
   + doc do gate visual), com conteúdo validado, não só existência:
-  markdown com resultado identificável, teste Rust executável, PNG com
-  assinatura/IHDR/sha256 conferindo com o doc do gate — afirmação de
-  fechamento sem evidência, ou evidência vazia/inválida, reprova.
+  markdown com resultado identificável cujos hashes conferem campo a
+  campo com a evidência bruta registrada, teste Rust executável fora
+  de comentários/strings, PNG estruturalmente íntegro (chunks/CRC,
+  IDAT/IEND, zlib e scanlines) com sha256 conferindo com o doc do
+  gate — afirmação de fechamento sem evidência, ou evidência
+  vazia/inválida, reprova.
 
 Os docs auditados declaram esses fatos em prosa; divergência, declaração
 ausente ou fonte ilegível reprova nomeando o fato (fail-closed).
@@ -25,6 +28,7 @@ import hashlib
 import re
 import struct
 import sys
+import zlib
 import tomllib
 from pathlib import Path
 
@@ -68,37 +72,189 @@ def _evidence_text(root: Path, rel: str) -> str | None:
     return text
 
 
-def _check_recorded_run(root: Path, rel: str) -> bool:
+# Campos de hash declarados no registro do C0: o resumo e a evidência
+# bruta têm de concordar campo a campo, nos dois sentidos. Hash solto
+# ou inventado em qualquer um dos lados reprova.
+C0_HASH_FIELDS = (
+    "ir_hash",
+    "new_ir_hash",
+    "world_state_hash",
+    "simulation_result_hash",
+    "state_hash",
+)
+
+
+def _declared_hashes(text: str) -> dict[str, set[str]]:
+    """Hashes por campo declarado, atribuídos pela menção mais próxima
+    anterior na mesma linha (tabela/bullet do resumo, JSON bruto e
+    lista final da evidência)."""
+    found: dict[str, set[str]] = {field: set() for field in C0_HASH_FIELDS}
+    for line in text.splitlines():
+        mentions = [
+            (match.end(), match.group(1))
+            for match in re.finditer(
+                r"\b(" + "|".join(C0_HASH_FIELDS) + r")\b", line
+            )
+        ]
+        for match in re.finditer(r"sha256:([0-9a-f]{64})", line):
+            preceding = [m for m in mentions if m[0] <= match.start()]
+            if preceding and match.start() - preceding[-1][0] <= 40:
+                found[preceding[-1][1]].add(match.group(1))
+    return found
+
+
+def _check_recorded_run(root: Path, rel: str, evidence_rel: str) -> bool:
     text = _evidence_text(root, rel)
-    if text is None:
+    evidence = _evidence_text(root, evidence_rel)
+    if text is None or evidence is None:
         return False
-    for marker in ("world_state_hash", "simulation_result_hash"):
-        if not re.search(rf"{marker}`?:\s*`sha256:[0-9a-f]{{64}}`", text):
+    summary_hashes = _declared_hashes(text)
+    evidence_hashes = _declared_hashes(evidence)
+    for field in C0_HASH_FIELDS:
+        if not summary_hashes[field]:
             raise FactError(
                 f"evidência inválida {rel}: resultado identificável ausente "
-                f"({marker} com sha256 completo)"
+                f"({field} com sha256 completo)"
             )
+        # Resumo ⊆ evidência campo a campo. A igualdade campo a campo
+        # não vale para ir_hash: na evidência bruta ele evolui após o
+        # patch, e o resumo declara esse segundo valor como
+        # new_ir_hash — por isso o sentido inverso é sobre a união
+        # dos campos declarados, logo abaixo.
+        if not summary_hashes[field] <= evidence_hashes[field]:
+            raise FactError(
+                f"evidência inválida {rel}: {field} do resumo "
+                f"{sorted(summary_hashes[field] - evidence_hashes[field])} "
+                f"não consta na evidência bruta {evidence_rel}"
+            )
+    declared = set().union(*summary_hashes.values())
+    evidence_declared = set().union(*evidence_hashes.values())
+    if not evidence_declared <= declared:
+        raise FactError(
+            f"evidência inválida {evidence_rel}: hash de campo declarado "
+            f"ausente no resumo {rel}: "
+            f"{sorted(evidence_declared - declared)}"
+        )
+    for orphan in sorted(set(re.findall(r"sha256:([0-9a-f]{64})", text)) - declared):
+        raise FactError(
+            f"evidência inválida {rel}: sha256 sem campo declarado "
+            f"(sha256:{orphan})"
+        )
     return True
+
+
+_RAW_STRING = re.compile(r'(?:br|cr|r)(#+)"')
+_CHAR_LITERAL = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
+)
+
+
+def _strip_rust_non_code(text: str, rel: str) -> str:
+    """Apaga comentários (linha e bloco aninhado) e literais de
+    string/raw string/byte string/char, preservando quebras de linha.
+    O que sobra é só código: #[test] dentro de comentário ou string
+    não conta como teste executável."""
+    out = list(text)
+    size = len(text)
+
+    def blank(start: int, end: int) -> None:
+        for pos in range(start, end):
+            if out[pos] != "\n":
+                out[pos] = " "
+
+    index = 0
+    while index < size:
+        pair = text[index : index + 2]
+        if pair == "//":
+            end = text.find("\n", index)
+            end = size if end == -1 else end
+            blank(index, end)
+            index = end
+        elif pair == "/*":
+            depth = 1
+            cursor = index + 2
+            while cursor < size and depth:
+                if text[cursor : cursor + 2] == "/*":
+                    depth += 1
+                    cursor += 2
+                elif text[cursor : cursor + 2] == "*/":
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            if depth:
+                raise FactError(
+                    f"evidência inválida {rel}: comentário de bloco não fechado"
+                )
+            blank(index, cursor)
+            index = cursor
+        elif (
+            (match := _RAW_STRING.match(text, index))
+            and not (index and (text[index - 1].isalnum() or text[index - 1] == "_"))
+        ):
+            closing = '"' + match.group(1)
+            end = text.find(closing, match.end())
+            if end == -1:
+                raise FactError(
+                    f"evidência inválida {rel}: raw string não fechada"
+                )
+            end += len(closing)
+            blank(index, end)
+            index = end
+        elif text[index] == '"' or (
+            text[index] in "bc"
+            and text[index + 1 : index + 2] == '"'
+            and not (index and (text[index - 1].isalnum() or text[index - 1] == "_"))
+        ):
+            cursor = index + 1 if text[index] == '"' else index + 2
+            while cursor < size:
+                if text[cursor] == "\\":
+                    cursor += 2
+                elif text[cursor] == '"':
+                    cursor += 1
+                    break
+                elif text[cursor] == "\n":
+                    raise FactError(
+                        f"evidência inválida {rel}: string não fechada"
+                    )
+                else:
+                    cursor += 1
+            else:
+                raise FactError(f"evidência inválida {rel}: string não fechada")
+            blank(index, cursor)
+            index = cursor
+        elif text[index] == "'" and (match := _CHAR_LITERAL.match(text, index)):
+            blank(index, match.end())
+            index = match.end()
+        elif (
+            text[index] == "b"
+            and text[index + 1 : index + 2] == "'"
+            and (match := _CHAR_LITERAL.match(text, index + 1))
+            and not (index and (text[index - 1].isalnum() or text[index - 1] == "_"))
+        ):
+            blank(index, match.end())
+            index = match.end()
+        else:
+            index += 1
+    return "".join(out)
 
 
 def _check_rust_test(root: Path, rel: str) -> bool:
     text = _evidence_text(root, rel)
     if text is None:
         return False
-    lines = [line.strip() for line in text.splitlines()]
-    for index, line in enumerate(lines):
-        if not re.fullmatch(r"#\[(?:[a-z_]+::)?test\]", line):
-            continue
-        following = [
-            candidate
-            for candidate in lines[index + 1 :]
-            if candidate and not candidate.startswith("#[")
-        ]
-        if following and re.match(r"(?:pub\s+)?fn\s+[a-z_][a-z0-9_]*\s*\(", following[0]):
-            return True
+    code = _strip_rust_non_code(text, rel)
+    if re.search(
+        r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]"
+        r"(?:\s*#\[[^\]]*\])*"
+        r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
+        r"fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(",
+        code,
+    ):
+        return True
     raise FactError(
         f"evidência inválida {rel}: nenhuma função de teste executável "
-        "(#[test] seguido de fn)"
+        "(#[test] seguido de fn fora de comentários/strings)"
     )
 
 
@@ -130,25 +286,151 @@ def _check_golden_png(
             "dimensões/sha256 esperados"
         )
     width, height, sha256 = expected
-    signature = b"\x89PNG\r\n\x1a\n"
-    if len(data) < 33 or not data.startswith(signature):
-        raise FactError(f"evidência inválida {rel}: assinatura PNG ausente")
-    ihdr_len = struct.unpack(">I", data[8:12])[0]
-    if ihdr_len != 13 or data[12:16] != b"IHDR":
-        raise FactError(f"evidência inválida {rel}: primeiro chunk não é IHDR")
-    actual_width, actual_height = struct.unpack(">II", data[16:24])
-    if (actual_width, actual_height) != (width, height):
-        raise FactError(
-            f"evidência inválida {rel}: IHDR {actual_width}×{actual_height}, "
-            f"doc do gate declara {width}×{height}"
-        )
-    ihdr_crc = struct.unpack(">I", data[29:33])[0]
-    if binascii.crc32(data[12:29]) & 0xFFFFFFFF != ihdr_crc:
-        raise FactError(f"evidência inválida {rel}: CRC do IHDR não confere")
     if hashlib.sha256(data).hexdigest() != sha256:
         raise FactError(
             f"evidência inválida {rel}: sha256 diverge do doc do gate"
         )
+
+    def invalid(reason: str) -> FactError:
+        return FactError(f"evidência inválida {rel}: {reason}")
+
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise invalid("assinatura PNG ausente")
+
+    # Sequência completa de chunks: tamanhos dentro do arquivo, CRC de
+    # todos, IHDR primeiro e único, IDAT presente e contíguo, IEND por
+    # último sem truncamento nem lixo depois dele.
+    chunks: list[tuple[bytes, bytes]] = []
+    offset = 8
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise invalid("chunk truncado (cabeçalho incompleto)")
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        kind = data[offset + 4 : offset + 8]
+        if length > 0x7FFFFFFF:
+            raise invalid(f"chunk {kind!r} com tamanho acima do limite PNG")
+        if not all(65 <= byte <= 90 or 97 <= byte <= 122 for byte in kind):
+            raise invalid(f"tipo de chunk inválido {kind!r}")
+        if not 65 <= kind[2] <= 90:
+            raise invalid(f"chunk {kind.decode()} com bit reservado inválido")
+        end = offset + 8 + length
+        if end + 4 > len(data):
+            raise invalid(f"chunk {kind.decode()} truncado")
+        payload = data[offset + 8 : end]
+        crc = struct.unpack(">I", data[end : end + 4])[0]
+        if binascii.crc32(kind + payload) & 0xFFFFFFFF != crc:
+            raise invalid(f"CRC do chunk {kind.decode()} não confere")
+        chunks.append((kind, payload))
+        offset = end + 4
+        if kind == b"IEND":
+            break
+    if offset != len(data):
+        raise invalid("lixo após o IEND")
+    kinds = [kind for kind, _ in chunks]
+    if not kinds or kinds[0] != b"IHDR" or len(chunks[0][1]) != 13:
+        raise invalid("primeiro chunk não é IHDR de 13 bytes")
+    if kinds.count(b"IHDR") != 1:
+        raise invalid("IHDR duplicado")
+    if kinds[-1] != b"IEND" or chunks[-1][1]:
+        raise invalid("IEND ausente ou com payload")
+    if kinds.count(b"IEND") != 1:
+        raise invalid("IEND duplicado")
+    if b"IDAT" not in kinds:
+        raise invalid("IDAT ausente")
+    first_idat = kinds.index(b"IDAT")
+    last_idat = len(kinds) - 1 - kinds[::-1].index(b"IDAT")
+    if any(kind != b"IDAT" for kind in kinds[first_idat : last_idat + 1]):
+        raise invalid("chunks IDAT não contíguos")
+    known_critical = {b"IHDR", b"PLTE", b"IDAT", b"IEND"}
+    for kind in kinds:
+        if 65 <= kind[0] <= 90 and kind not in known_critical:
+            raise invalid(f"chunk crítico desconhecido {kind.decode()}")
+
+    ihdr = chunks[0][1]
+    actual_width, actual_height = struct.unpack(">II", ihdr[:8])
+    if (actual_width, actual_height) != (width, height):
+        raise invalid(
+            f"IHDR {actual_width}×{actual_height}, "
+            f"doc do gate declara {width}×{height}"
+        )
+    bit_depth, color_type, compression, filter_method, interlace = ihdr[8:13]
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    valid_depths = {
+        0: {1, 2, 4, 8, 16},
+        2: {8, 16},
+        3: {1, 2, 4, 8},
+        4: {8, 16},
+        6: {8, 16},
+    }
+    if color_type not in channels or bit_depth not in valid_depths[color_type]:
+        raise invalid(
+            f"IHDR com bit depth {bit_depth} / color type {color_type} inválidos"
+        )
+    if compression != 0 or filter_method != 0 or interlace not in (0, 1):
+        raise invalid("IHDR com compressão/filtro/interlace inválidos")
+    if color_type == 3 and b"PLTE" not in kinds[:first_idat]:
+        raise invalid("color type 3 sem PLTE antes do IDAT")
+    if color_type in (0, 4) and b"PLTE" in kinds:
+        raise invalid(f"PLTE proibido para color type {color_type}")
+    if kinds.count(b"PLTE") > 1:
+        raise invalid("PLTE duplicado")
+
+    # Fluxo zlib íntegro e scanlines coerentes com as dimensões.
+    bits_per_pixel = channels[color_type] * bit_depth
+
+    def scanline_bytes(pass_width: int, pass_height: int) -> int:
+        if not pass_width or not pass_height:
+            return 0
+        return pass_height * (1 + (pass_width * bits_per_pixel + 7) // 8)
+
+    if interlace == 0:
+        passes = [(width, height)]
+    else:
+        passes = [
+            (
+                (width - x_start + x_step - 1) // x_step if width > x_start else 0,
+                (height - y_start + y_step - 1) // y_step if height > y_start else 0,
+            )
+            for x_start, y_start, x_step, y_step in (
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            )
+        ]
+    expected_raw = sum(scanline_bytes(w, h) for w, h in passes)
+    compressed = b"".join(payload for kind, payload in chunks if kind == b"IDAT")
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(compressed, expected_raw + 1)
+    except zlib.error as exc:
+        raise invalid(f"fluxo zlib do IDAT inválido ({exc})") from exc
+    if len(raw) > expected_raw or inflater.unconsumed_tail:
+        raise invalid(
+            f"scanlines excedem o esperado para {width}×{height} "
+            f"(>{expected_raw} bytes)"
+        )
+    if not inflater.eof:
+        raise invalid("fluxo zlib do IDAT truncado")
+    if inflater.unused_data:
+        raise invalid("lixo após o fim do fluxo zlib no IDAT")
+    if len(raw) != expected_raw:
+        raise invalid(
+            f"scanlines com {len(raw)} bytes, esperado {expected_raw} "
+            f"para {width}×{height}"
+        )
+    cursor = 0
+    for pass_width, pass_height in passes:
+        if not pass_width or not pass_height:
+            continue
+        row_bytes = 1 + (pass_width * bits_per_pixel + 7) // 8
+        for _ in range(pass_height):
+            if raw[cursor] > 4:
+                raise invalid(f"filtro de scanline inválido ({raw[cursor]})")
+            cursor += row_bytes
     return True
 
 
@@ -156,7 +438,9 @@ def _milestones(root: Path) -> dict[str, bool]:
     gate = _check_visual_gate_doc(root, "docs/architecture/07-visual-gate.md")
     return {
         "C0": _check_recorded_run(
-            root, "docs/architecture/c0-execucao-registrada.md"
+            root,
+            "docs/architecture/c0-execucao-registrada.md",
+            "docs/architecture/c0-execucao-registrada-evidencia.md",
         )
         and _check_rust_test(root, "crates/mcp/tests/c0_loop.rs"),
         "C1": gate is not None

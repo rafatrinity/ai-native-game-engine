@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import binascii
+import hashlib
+import re
 import shutil
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 import docs_facts
@@ -121,6 +126,7 @@ class DocsFactsTest(unittest.TestCase):
             "crates/mcp/tests/c0_loop.rs",
             "crates/mcp/tests/collision_parity.rs",
             "docs/architecture/c0-execucao-registrada.md",
+            "docs/architecture/c0-execucao-registrada-evidencia.md",
             "docs/architecture/07-visual-gate.md",
             "crates/render/tests/golden/c1_caixa_no_chao.png",
         ]:
@@ -200,6 +206,137 @@ class DocsFactsTest(unittest.TestCase):
                 with self.assertRaises(docs_facts.FactError) as ctx:
                     docs_facts.check_docs(root)
                 self.assertIn(rel, str(ctx.exception))
+
+    def test_rust_test_only_in_comment_or_string_fails(self) -> None:
+        cases = [
+            "/* #[test]\nfn fake() {} */\n",
+            "/* externo /* interno */\n#[test]\nfn fake() {} */\n",
+            'const S: &str = "#[test] fn fake() {}";\n',
+            'const S: &str = r#"#[test]\nfn fake() {}"#;\n',
+            'const S: &[u8] = br##"#[test] fn fake() {}"##;\n',
+            "const C: char = '#';\n// #[test]\n// fn fake() {}\n",
+        ]
+        for content in cases:
+            with self.subTest(content=content[:30]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("collision_parity.rs", str(ctx.exception))
+
+    def test_rust_test_after_tricky_literals_passes(self) -> None:
+        root = self._temp_root()
+        (root / "crates/mcp/tests/collision_parity.rs").write_text(
+            'const A: &str = "// não é comentário /* nem bloco";\n'
+            "const B: &str = r#\"aspas \" e #[test] falso\"#;\n"
+            "const C: char = '\\'';\n"
+            "fn helper<'a>(value: &'a str) -> &'a str { value }\n"
+            "#[test]\nfn real() { assert_eq!(helper(A), A); }\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(docs_facts.check_docs(root), [])
+
+    def _rewrite_png(self, root: Path, data: bytes) -> None:
+        (root / "crates/render/tests/golden/c1_caixa_no_chao.png").write_bytes(data)
+        gate = root / "docs/architecture/07-visual-gate.md"
+        text = gate.read_text(encoding="utf-8")
+        text = re.sub(
+            r"sha256\s*`[0-9a-f]{64}`",
+            f"sha256 `{hashlib.sha256(data).hexdigest()}`",
+            text,
+            count=1,
+        )
+        gate.write_text(text, encoding="utf-8")
+
+    @staticmethod
+    def _chunk(kind: bytes, payload: bytes) -> bytes:
+        crc = binascii.crc32(kind + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+    def _png(self, idat_payload: bytes, *, iend: bool = True) -> bytes:
+        ihdr = struct.pack(">IIBBBBB", 128, 96, 8, 6, 0, 0, 0)
+        data = b"\x89PNG\r\n\x1a\n" + self._chunk(b"IHDR", ihdr)
+        if idat_payload:
+            data += self._chunk(b"IDAT", idat_payload)
+        if iend:
+            data += self._chunk(b"IEND", b"")
+        return data
+
+    def test_structurally_invalid_png_fails_despite_declared_sha(self) -> None:
+        raw = b"".join(b"\x00" + bytes(128 * 4) for _ in range(96))
+        valid = self._png(zlib.compress(raw))
+        bad_crc = bytearray(valid)
+        bad_crc[50] ^= 0xFF  # dentro do payload do IDAT, CRC não confere
+        bad_filter = bytearray(raw)
+        bad_filter[0] = 9
+        cases = [
+            (self._png(b"", iend=False), "IEND"),
+            (self._png(b""), "IDAT ausente"),
+            (valid[:-10], "truncado"),
+            (valid + b"lixo", "lixo após o IEND"),
+            (bytes(bad_crc), "CRC do chunk IDAT"),
+            (self._png(b"isto nao e zlib"), "fluxo zlib"),
+            (self._png(zlib.compress(raw[:100])), "scanlines com 100 bytes"),
+            (self._png(zlib.compress(bytes(bad_filter))), "filtro de scanline"),
+        ]
+        for data, reason in cases:
+            with self.subTest(reason=reason):
+                root = self._temp_root()
+                self._rewrite_png(root, data)
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn(reason, str(ctx.exception))
+
+    def test_rebuilt_valid_png_passes(self) -> None:
+        root = self._temp_root()
+        raw = b"".join(b"\x00" + bytes(128 * 4) for _ in range(96))
+        self._rewrite_png(root, self._png(zlib.compress(raw)))
+        self.assertEqual(docs_facts.check_docs(root), [])
+
+    def test_invented_c0_hash_fails_both_directions(self) -> None:
+        invented = "sha256:" + "0" * 64
+        cases = [
+            # Hash inventado no resumo: não consta na evidência bruta.
+            (
+                "docs/architecture/c0-execucao-registrada.md",
+                "sha256:94fae536186fa977beec89a48fa58b944c236aead997dc0b9984a64e829db128",
+                invented,
+            ),
+            # Hash inventado na evidência bruta: ausente no resumo.
+            (
+                "docs/architecture/c0-execucao-registrada-evidencia.md",
+                "- `world_state_hash`: `sha256:94fae536186fa977beec89a48fa58b944c236aead997dc0b9984a64e829db128`",
+                f"- `world_state_hash`: `{invented}`",
+            ),
+        ]
+        for rel, old, new in cases:
+            with self.subTest(rel=rel):
+                root = self._temp_root()
+                path = root / rel
+                text = path.read_text(encoding="utf-8")
+                self.assertIn(old, text)
+                path.write_text(text.replace(old, new, 1), encoding="utf-8")
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertTrue(
+                    "world_state_hash" in str(ctx.exception)
+                    or "0" * 64 in str(ctx.exception),
+                    str(ctx.exception),
+                )
+
+    def test_orphan_c0_hash_in_summary_fails(self) -> None:
+        root = self._temp_root()
+        path = root / "docs/architecture/c0-execucao-registrada.md"
+        path.write_text(
+            path.read_text(encoding="utf-8")
+            + "\n- extra: `sha256:" + "f" * 64 + "`\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(docs_facts.FactError) as ctx:
+            docs_facts.check_docs(root)
+        self.assertIn("sem campo declarado", str(ctx.exception))
 
     def test_png_with_wrong_dimensions_fails(self) -> None:
         root = self._temp_root()
