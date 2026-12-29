@@ -292,10 +292,15 @@ def _attr_path(attr: str) -> tuple[str, str]:
 
 
 def _attr_verdict(attr: str) -> tuple[bool, bool]:
-    """(é_teste_provável, desabilita_ou_não_prova_execução)."""
+    """(é_teste_provável, desabilita_ou_não_prova_execução).
+
+    Só o #[test] nativo conta: path exatamente "test", sem
+    argumentos. Atributo namespaced (#[bogus::test], framework de
+    teste) não é evidência — nenhum framework está permitido;
+    permitir um exige decisão explícita registrada aqui."""
     path, rest = _attr_path(attr)
     leaf = path.rsplit("::", 1)[-1]
-    if leaf == "test" and not rest:
+    if path == "test" and not rest:
         return True, False
     if leaf == "ignore":
         return False, True
@@ -322,6 +327,64 @@ def _attr_verdict(attr: str) -> tuple[bool, bool]:
                 disabling = True
         return is_test, disabling
     return False, False
+
+
+_MACRO_RULES = re.compile(r"macro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*")
+_MACRO_INVOCATION = re.compile(
+    r"(?:::\s*)?[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*\s*!\s*"
+)
+_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+
+
+def _blank_macro_token_trees(code: str, rel: str) -> str:
+    """Apaga token trees de macro_rules! e de invocações de macro.
+
+    Política conservadora: o corpo de uma macro declarativa não é
+    código executável — macro não invocada não gera teste algum — e
+    teste gerado por invocação não é evidência direta, pois o
+    validador não expande macros. Só #[test] escrito fora de macro
+    conta. Strings/comentários já foram apagados antes, então os
+    delimitadores restantes são estruturais."""
+    out = list(code)
+    size = len(code)
+    index = 0
+    while index < size:
+        if not (code[index].isalpha() or code[index] == "_"):
+            index += 1
+            continue
+        if index and (code[index - 1].isalnum() or code[index - 1] == "_"):
+            index += 1
+            continue
+        match = _MACRO_RULES.match(code, index) or _MACRO_INVOCATION.match(
+            code, index
+        )
+        if not match or match.end() >= size or code[match.end()] not in _DELIMITERS:
+            index = match.end() if match else index + 1
+            continue
+        stack = [_DELIMITERS[code[match.end()]]]
+        cursor = match.end() + 1
+        while cursor < size and stack:
+            char = code[cursor]
+            if char in _DELIMITERS:
+                stack.append(_DELIMITERS[char])
+            elif char in ")]}":
+                if char != stack[-1]:
+                    raise FactError(
+                        f"evidência inválida {rel}: delimitador de macro "
+                        "desbalanceado"
+                    )
+                stack.pop()
+            cursor += 1
+        if stack:
+            raise FactError(
+                f"evidência inválida {rel}: token tree de macro não fechado"
+            )
+        for pos in range(index, cursor):
+            if out[pos] != "\n":
+                out[pos] = " "
+        index = cursor
+    return "".join(out)
 
 
 def _attribute_groups(code: str) -> list[tuple[list[str], int]]:
@@ -365,7 +428,7 @@ def _check_rust_test(root: Path, rel: str) -> bool:
     text = _evidence_text(root, rel)
     if text is None:
         return False
-    code = _strip_rust_non_code(text, rel)
+    code = _blank_macro_token_trees(_strip_rust_non_code(text, rel), rel)
     for attrs, after in _attribute_groups(code):
         if not _FN_AFTER_ATTRS.match(code, after):
             continue
@@ -376,8 +439,9 @@ def _check_rust_test(root: Path, rel: str) -> bool:
             return True
     raise FactError(
         f"evidência inválida {rel}: nenhuma função de teste habilitada "
-        "(#[test] seguido de fn fora de comentários/strings, sem "
-        "cfg(any()), atributo de ignorar ou cfg_attr desabilitador)"
+        "(#[test] nativo seguido de fn fora de comentários/strings e "
+        "de macros, sem cfg(any()), atributo de ignorar ou cfg_attr "
+        "desabilitador)"
     )
 
 

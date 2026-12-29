@@ -265,6 +265,70 @@ class DocsFactsTest(unittest.TestCase):
                     docs_facts.check_docs(root)
                 self.assertIn("collision_parity.rs", str(ctx.exception))
 
+    def test_namespaced_test_attribute_does_not_count(self) -> None:
+        # Só o #[test] nativo (path exatamente "test") é evidência;
+        # atributo namespaced de framework não permitido não conta,
+        # nem direto nem via cfg_attr.
+        cases = [
+            "#[bogus::test]\nfn fake() {}\n",
+            "#[bogus :: test]\nfn fake() {}\n",
+            "#[a::b::test]\nfn fake() {}\n",
+            "#[cfg_attr(all(), bogus::test)]\nfn fake() {}\n",
+            "#[cfg_attr(test, bogus::test)]\nfn fake() {}\n",
+        ]
+        for content in cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("collision_parity.rs", str(ctx.exception))
+
+    def test_test_inside_macro_rules_or_invocation_does_not_count(self) -> None:
+        # Token tree de macro_rules! não é código executável: macro
+        # não invocada não gera teste, e teste gerado por invocação
+        # não é evidência direta (política conservadora).
+        cases = [
+            "macro_rules! gen { () => { #[test] fn fake() {} } }\n",
+            "macro_rules! gen { () => { #[test] fn fake() {} } }\ngen!();\n",
+            "macro_rules! gen(() => { #[test] fn fake() {} });\n",
+            "macro_rules! gen[() => { #[test] fn fake() {} }];\n",
+            "#[macro_export]\nmacro_rules! gen {\n"
+            "    () => { #[test] fn fake() {} };\n"
+            "    ($n:ident) => { #[test] fn $n() {} };\n"
+            "}\n",
+            "gen! { #[test] fn fake() {} }\n",
+            "crate::gen! { #[test] fn fake() {} }\n",
+            "gen!(#[test] fn fake() {});\n",
+        ]
+        for content in cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                with self.assertRaises(docs_facts.FactError) as ctx:
+                    docs_facts.check_docs(root)
+                self.assertIn("collision_parity.rs", str(ctx.exception))
+
+    def test_real_test_beside_macro_or_namespaced_attr_passes(self) -> None:
+        cases = [
+            "macro_rules! gen { () => { #[test] fn fake() {} } }\n"
+            "#[test]\nfn real() {}\n",
+            "gen! { #[test] fn fake() {} }\n#[test]\nfn real() {}\n",
+            "#[bogus::test]\nfn fake() {}\n#[test]\nfn real() {}\n",
+            "#[test]\nfn real() { assert_eq!(vec![1, 2].len(), 2); }\n",
+        ]
+        for content in cases:
+            with self.subTest(content=content[:40]):
+                root = self._temp_root()
+                (root / "crates/mcp/tests/collision_parity.rs").write_text(
+                    content, encoding="utf-8"
+                )
+                self.assertEqual(docs_facts.check_docs(root), [])
+
     def test_enabled_rust_test_beside_disabled_or_raw_string_passes(self) -> None:
         cases = [
             "#[cfg(any())]\n#[test]\nfn off() {}\n#[test]\nfn real() {}\n",
