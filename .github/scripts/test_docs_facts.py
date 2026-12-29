@@ -42,10 +42,10 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_wrong_implemented_tool_count_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "7 implementadas", "8 implementadas")
+            ROOT, mutated("README.md", "8 implementadas", "7 implementadas")
         )
         self.assertTrue(
-            any("ferramentas MCP implementadas declara 8" in e for e in errors), errors
+            any("ferramentas MCP implementadas declara 7" in e for e in errors), errors
         )
 
     def test_tool_claimed_implemented_but_not_in_code_fails(self) -> None:
@@ -53,11 +53,11 @@ class DocsFactsTest(unittest.TestCase):
             ROOT,
             mutated(
                 "docs/architecture/03-mcp-contract.md",
-                "`shader_check`,\n`render_capture`.\n\nDeclaradas no contrato",
-                "`shader_check`, `render_capture`, `regression_diff`.\n\nDeclaradas no contrato",
+                "`render_capture`, `regression_diff`.\n\nDeclaradas no contrato",
+                "`render_capture`, `regression_diff`, `export_build`.\n\nDeclaradas no contrato",
             ),
         )
-        self.assertTrue(any("regression_diff" in e for e in errors), errors)
+        self.assertTrue(any("export_build" in e for e in errors), errors)
 
     def test_existing_crate_listed_as_planned_fails(self) -> None:
         errors = docs_facts.check_docs(
@@ -89,9 +89,9 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_same_count_wrong_tool_identity_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "`render_capture`)", "`regression_diff`)")
+            ROOT, mutated("README.md", "`regression_diff`)", "`export_build`)")
         )
-        self.assertTrue(any("identidade" in e and "regression_diff" in e for e in errors), errors)
+        self.assertTrue(any("identidade" in e and "export_build" in e for e in errors), errors)
 
     def test_same_count_wrong_crate_identity_fails(self) -> None:
         errors = docs_facts.check_docs(

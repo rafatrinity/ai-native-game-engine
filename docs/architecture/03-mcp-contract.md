@@ -20,15 +20,15 @@ versão maior + ADR, como no IR.
 | `shader_check` | `shader-check.request` | `shader-check.response` | Leitura: compila Slang para os targets e devolve bindings/hashes. |
 | `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `world_state_hash`/`simulation_result_hash` (e `state_hash` deprecated). |
 | `render_capture` | `render-capture.request` | `render-capture.response` | Captura headless CPU do pass `color` (PNG no projeto); passes de debug são diagnóstico; detecta black-frame. |
-| `regression_diff` | `regression-diff.request` | `regression-diff.response` | Compara baseline (golden) × candidato: SSIM/LPIPS e state hash. |
+| `regression_diff` | `regression-diff.request` | `regression-diff.response` | Leitura: compara PNGs baseline (golden) × candidato pelo gate visual C1 (SSIM janela/canal e pior bloco). |
 | `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
 
-Implementadas e expostas em `tools/list` (7): `project_validate`,
+Implementadas e expostas em `tools/list` (8): `project_validate`,
 `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`,
-`render_capture`.
+`render_capture`, `regression_diff`.
 
-Declaradas no contrato e ainda não implementadas (2), fora de `tools/list` e com erro
-estruturado ao chamar: `regression_diff`, `export_build`.
+Declaradas no contrato e ainda não implementadas (1), fora de `tools/list` e com erro
+estruturado ao chamar: `export_build`.
 
 ## Atomicidade, idempotência e concorrência
 
@@ -239,6 +239,89 @@ ele não expressa são estas:
   fechá-la exigiria lock inter-processo ou `openat2`, decisão de
   arquitetura própria, não desta fatia.
 
+
+## Diff de regressão visual (`regression_diff`, issue #91 fatia 3)
+
+Leitura que compara PNGs baseline (golden) × candidato pelo gate
+visual CPU de `engine-render` (`evaluate_windowed`, o mesmo do C1) e
+devolve `passed`, `results` por teste e `diagnostics`. Não muta o
+projeto. O schema v1 não mudou; as convenções que ele não expressa
+são estas:
+
+- **Refs são diretórios do projeto:** `baseline_ref` e
+  `candidate_ref` são diretórios relativos dentro do projeto (não
+  ref Git nem `ir_hash` nesta fatia), sem `..`, sem symlink em nenhum
+  componente e com o charset de `relativePath` do IR v1
+  (`REGRESSION_PATH_UNSAFE`); ref explícita inexistente ou que não é
+  diretório é erro de ferramenta (`REGRESSION_REF_NOT_FOUND`/
+  `REGRESSION_PATH_UNSAFE`). `candidate_ref` ausente é
+  `artifacts/render` (saída do `render_capture`); esse diretório
+  ainda não existir não é erro de ferramenta — é o lado candidato
+  vazio, e os testes da baseline viram `error`
+  `REGRESSION_CANDIDATE_MISSING`.
+- **Testes são arquivos:** cada teste é `<test_id>.png` nos dois
+  diretórios, sem recursão; outros arquivos são ignorados. `tests`
+  ausente/vazio é a união ordenada dos stems `.png` dos dois lados;
+  lista explícita preserva a ordem pedida e exige `stableId` únicos
+  (`REGRESSION_INVALID_TEST_ID`). PNG com stem fora de `stableId` não
+  pode virar resultado: diagnóstico de erro agregado
+  `REGRESSION_TEST_ID_INVALID` (contagem e exemplos) e `passed:
+  false` — nunca descarte silencioso.
+- **Gate fixo do C1:** limiares do baseline v2
+  (`min_mean_luma=0,01`, `min_ssim=0,98`,
+  `min_worst_block_ssim=0,98`) aplicados a candidato × baseline;
+  request não os rebaixa. O `ssim` do resultado é o `mean_ssim`
+  janela/canal grampeado em `[0, 1]` (o valor bruto vai em
+  `details`); pior bloco, canal, luminância média e métrica
+  reprovada vão em `details` do diagnóstico do resultado
+  (`REGRESSION_GATE_PASSED` info, `REGRESSION_SSIM_BELOW_THRESHOLD`
+  ou `REGRESSION_BLACK_FRAME`). `lpips` e `state_hash_match` são
+  omitidos: não são medidos nesta fatia e nunca são inventados.
+  `budget` é trivialmente atendido: custo e minutos de GPU do
+  caminho CPU são zero.
+- **PNG suportado:** só o subconjunto do encoder da engine (RGBA
+  8-bit, filtro 0, zlib stored — o que `render_capture` e o golden
+  produzem). PNG fora dele ou corrompido é `error` do teste
+  (`REGRESSION_INVALID_PNG`), não sucesso fingido; decoder PNG geral
+  é fatia própria se um dia entrar.
+- **Status e `passed` geral:** `passed`/`failed` pelo gate; `error`
+  para arquivo ausente num lado (`REGRESSION_BASELINE_MISSING`/
+  `REGRESSION_CANDIDATE_MISSING`), PNG inválido, dimensões
+  divergentes (`REGRESSION_DIMENSION_MISMATCH`), symlink/não-regular
+  (`REGRESSION_PATH_UNSAFE`) e limites (`REGRESSION_IMAGE_TOO_LARGE`),
+  sempre com diagnóstico estável e sem `ssim` fingido. `passed`
+  geral exige ao menos um teste e todos `passed`, sem diagnóstico
+  de erro no topo: zero testes é `passed: false` +
+  `REGRESSION_NO_TESTS` (fail-closed).
+- **Limites e deadline:** até 256 testes por chamada (união ou
+  lista; excesso é `REGRESSION_TOO_MANY_TESTS`, sem truncar em
+  silêncio), listagem de até 10.000 entradas por diretório
+  (`REGRESSION_REF_TOO_LARGE`), arquivo PNG de até 36 MiB, frame de
+  até 4096 por eixo e 8.388.608 pixels (conferidos no IHDR antes do
+  decode e de novo no frame decodificado) e trabalho total limitado
+  **antes** de decodificar — até 268.435.456 pixels somados dos
+  dois lados e 512 MiB de arquivo somados, por sondagem de
+  cabeçalho/tamanho (`REGRESSION_WORK_TOO_LARGE`). Projeto inválido
+  é erro de ferramenta pelo mesmo caminho das leituras, antes de
+  qualquer comparação. Deadline efetivo
+  `min(timeout_ms, 30 s, restante da chamada)`, checado
+  cooperativamente na carga, na listagem, entre testes, na leitura
+  em blocos e **dentro** do decode e do SSIM via checkpoints de
+  `engine-render` (`decode_png_cancellable`/
+  `evaluate_windowed_cancellable`, blocos de bytes e linhas de
+  blocos; o núcleo não lê relógio). Deadline vencido no meio é
+  `INTERNAL_TIMEOUT` sem resultado parcial; só a luminância média de
+  um frame (limitado pelos tetos de pixels) é unidade
+  não-interrompível, com checkpoint antes.
+- **Modelo de ameaça (mutação concorrente):** o mesmo do
+  `shader_check`/`render_capture`: servidor local single-writer sem
+  lock entre processos; outro processo trocando diretório/arquivo
+  por symlink entre a validação do ref e a leitura (janela TOCTOU)
+  está **fora do modelo de ameaça**. As garantias de
+  contenção/sem-symlink valem para o estado do projeto estável
+  durante a chamada; fechá-la exigiria lock inter-processo ou
+  `openat2`, decisão de arquitetura própria, não desta fatia.
+
 ## Construção única de mundo (issue #68, fatia 2)
 
 `physics_step` (MCP) e `engine-runtime` montam o mundo pela mesma
@@ -326,6 +409,11 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
   cena de até 10.000 entidades, trabalho de raster de até 268.435.456
   pixel-corpos, PNG de até 36 MiB, artefato contido em
   `artifacts/render/` sem symlink e deadline efetivo
+  `min(timeout_ms, 30 s, restante)` (ver seção própria acima).
+- `regression_diff`: até 256 testes, PNG de até 36 MiB, frame de até
+  4096 por eixo e 8.388.608 pixels, trabalho total de até
+  268.435.456 pixels somados e 512 MiB de arquivo somados, refs
+  contidos no projeto sem symlink e deadline efetivo
   `min(timeout_ms, 30 s, restante)` (ver seção própria acima).
 - Log JSON por chamada de ferramenta em `stderr` (ferramenta, duração,
   ok/erro, id de correlação, sem payload); `stdout` carrega só JSON-RPC.

@@ -1060,7 +1060,8 @@ mod tests {
                 "entity_list",
                 "scene_patch",
                 "shader_check",
-                "render_capture"
+                "render_capture",
+                "regression_diff"
             ]
         );
         assert!(tools["tools"][4]["inputSchema"].is_object());

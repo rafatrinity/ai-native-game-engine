@@ -22,11 +22,17 @@
 //! ([`encode_png`]/[`decode_png`], subconjunto stored) para golden frame
 //! versionado avaliado por este gate. Procedimento de atualização do golden
 //! em `docs/architecture/07-visual-gate.md`; teste nunca atualiza golden.
+//!
+//! Fatia 3 da #91: variantes cooperativamente canceláveis do decode e
+//! do gate ([`decode_png_cancellable`], [`ssim_windowed_cancellable`],
+//! [`evaluate_windowed_cancellable`]) para o `regression_diff` impor
+//! deadline dentro do trabalho, sem o núcleo ler relógio e sem mudar
+//! resultado algum quando não cancela.
 
 pub mod png;
 pub mod raster;
 
-pub use png::{decode_png, encode_png, encode_png_cancellable, PngError};
+pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
     rasterize_ortho, rasterize_ortho_cancellable, OrthoView, RasterError, SnapshotBody,
     SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
@@ -47,8 +53,10 @@ pub enum CiTier {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateFailure {
     /// Métrica que reprovou: black_frame, nan, ssim, ssim_worst_block,
-    /// dimension, baseline ou o nome do limiar inválido (`min_mean_luma`,
-    /// `min_ssim`, `min_worst_block_ssim`).
+    /// dimension, baseline, o nome do limiar inválido (`min_mean_luma`,
+    /// `min_ssim`, `min_worst_block_ssim`) ou `cancelled` (checkpoint
+    /// cooperativo das variantes `_cancellable` pediu interrupção; não
+    /// é reprovação do gate, é deadline do chamador).
     pub metric: &'static str,
     /// Valor observado.
     pub value: f64,
@@ -165,6 +173,23 @@ fn dimension_failure(a: &Rgba8Frame, b: &Rgba8Frame) -> GateFailure {
 /// # Errors
 /// [`GateFailure`] métrica `dimension` em divergência de tamanho/formato.
 pub fn ssim_windowed(a: &Rgba8Frame, b: &Rgba8Frame) -> Result<SsimReport, GateFailure> {
+    ssim_windowed_cancellable(a, b, &mut || true)
+}
+
+/// Como [`ssim_windowed`], mas consultando `checkpoint` a cada linha de
+/// blocos: retornar `false` interrompe com [`GateFailure`] métrica
+/// `cancelled`, sem relatório parcial. É como o chamador impõe deadline
+/// sem o núcleo ler relógio (fatia 3 da #91). Sem cancelamento, o
+/// relatório é idêntico ao de [`ssim_windowed`].
+///
+/// # Errors
+/// [`GateFailure`] métrica `dimension` em divergência de tamanho/formato
+/// ou `cancelled` se o checkpoint interromper.
+pub fn ssim_windowed_cancellable(
+    a: &Rgba8Frame,
+    b: &Rgba8Frame,
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<SsimReport, GateFailure> {
     if a.width != b.width || a.height != b.height || !a.is_well_formed() || !b.is_well_formed() {
         return Err(dimension_failure(a, b));
     }
@@ -187,6 +212,13 @@ pub fn ssim_windowed(a: &Rgba8Frame, b: &Rgba8Frame) -> Result<SsimReport, GateF
     let mut total = 0.0f64;
     let mut by = 0usize;
     while by < height {
+        if !checkpoint() {
+            return Err(GateFailure {
+                metric: "cancelled",
+                value: 0.0,
+                threshold: 0.0,
+            });
+        }
         let bh = block.min(height - by);
         let mut bx = 0usize;
         while bx < width {
@@ -365,7 +397,33 @@ pub fn evaluate_windowed(
     baseline: &Rgba8Frame,
     thresholds: GateThresholds,
 ) -> Result<WindowedEvidence, GateFailure> {
+    evaluate_windowed_cancellable(frame, baseline, thresholds, &mut || true)
+}
+
+/// Como [`evaluate_windowed`], mas com checkpoint cooperativo antes da
+/// luminância média e dentro do SSIM (por linha de blocos): retornar
+/// `false` interrompe com [`GateFailure`] métrica `cancelled`, sem
+/// evidência parcial — cancelamento nunca vira aprovação nem reprovação
+/// do gate. Sem cancelamento, o resultado é idêntico ao de
+/// [`evaluate_windowed`].
+///
+/// # Errors
+/// [`GateFailure`] com a métrica divergente, o limiar inválido ou
+/// `cancelled` se o checkpoint interromper.
+pub fn evaluate_windowed_cancellable(
+    frame: &Rgba8Frame,
+    baseline: &Rgba8Frame,
+    thresholds: GateThresholds,
+    checkpoint: &mut dyn FnMut() -> bool,
+) -> Result<WindowedEvidence, GateFailure> {
     validate_thresholds(&thresholds)?;
+    if !checkpoint() {
+        return Err(GateFailure {
+            metric: "cancelled",
+            value: 0.0,
+            threshold: 0.0,
+        });
+    }
     if !frame.is_well_formed() || !baseline.is_well_formed() {
         return Err(GateFailure {
             metric: "dimension",
@@ -381,7 +439,7 @@ pub fn evaluate_windowed(
             threshold: thresholds.min_mean_luma,
         });
     }
-    let report = ssim_windowed(frame, baseline)?;
+    let report = ssim_windowed_cancellable(frame, baseline, checkpoint)?;
     if report.mean_ssim < thresholds.min_ssim {
         return Err(GateFailure {
             metric: "ssim",
