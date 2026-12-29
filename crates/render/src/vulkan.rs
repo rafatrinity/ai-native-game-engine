@@ -1,0 +1,751 @@
+//! Backend Vulkan headless offscreen (fatia 1 da #11), atrás da feature
+//! `vulkan` (desligada por padrão; o gate CPU não puxa wgpu).
+//!
+//! Escopo desta fatia: rasterização mínima dos mesmos corpos do raster CPU
+//! ([`SnapshotBody`]/[`OrthoView`], mesmas cores e mesma projeção
+//! ortográfica XY) numa textura `Rgba8Unorm` fora de tela, via wgpu sobre
+//! Vulkan, com readback para [`Rgba8Frame`]. Sem janela, sem surface, sem
+//! depth: os corpos são desenhados na ordem de entrada (painter, o último
+//! fica por cima), exatamente como em [`crate::rasterize_ortho`]. RT/PBR e
+//! GPU física são alvo futuro; este backend é o nível de CI
+//! [`crate::CiTier::Lavapipe`].
+//!
+//! Adapter: `force_fallback_adapter = true` de propósito. O objetivo é o
+//! driver de software determinístico (lavapipe/Mesa no CI), não a GPU que
+//! por acaso estiver na máquina — mesma cena no mesmo driver produz os
+//! mesmos bytes; entre drivers/versões a igualdade byte a byte **não** é
+//! prometida, e é por isso que a comparação com o raster CPU é por SSIM
+//! (gate visual), não por hash. Sem adapter fallback, o erro é
+//! estruturado ([`VulkanError::NoFallbackAdapter`]), nunca fallback
+//! silencioso para GPU física.
+//!
+//! Shaders: SPIR-V binário produzido fora daqui pelo pipeline Slang pinado
+//! (`engine-shaders`), entry point `main` nos dois estágios, compilados
+//! separadamente com `-stage vertex`/`-stage fragment` (convenção do
+//! `shader_check`). [`REFERENCE_VERTEX_SLANG`]/[`REFERENCE_FRAGMENT_SLANG`]
+//! são as fontes de referência deste backend (posição NDC + cor por
+//! vértice); [`compile_reference_shaders`] as compila pelo pipeline pinado.
+//! O SPIR-V é entregue ao wgpu como [`wgpu::ShaderSource::SpirV`] (feature
+//! `spirv`, caminho validado pelo Naga — sem `unsafe`, que o workspace
+//! proíbe).
+
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::raster::{
+    OrthoView, SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
+};
+use crate::Rgba8Frame;
+
+/// Maior largura/altura aceita por eixo, em pixels. Coerente com o teto de
+/// textura 2D dos limites padrão do wgpu e muito acima do frame do gate
+/// (128×96); acima disso é erro estruturado, não alocação hostil.
+pub const MAX_VULKAN_DIMENSION: u32 = 4096;
+/// Teto de pixels do frame (`4096×4096`): o staging de readback com padding
+/// de 256 bytes/linha fica em 64 MiB no pior caso.
+pub const MAX_VULKAN_PIXELS: u64 = 4096 * 4096;
+/// Teto de corpos por chamada: 6 vértices × 24 bytes por corpo mantém o
+/// vertex buffer abaixo do `max_buffer_size` padrão do wgpu (256 MiB).
+pub const MAX_VULKAN_BODIES: usize = 1_000_000;
+
+/// Fonte Slang de referência do estágio vertex: posição NDC (`POSITION`,
+/// location 0) e cor RGBA (`COLOR`, location 1) por vértice; a cor sai
+/// como varying `COLOR` (location 0). Compilar com entry `main`, stage
+/// `vertex`, pelo pipeline pinado de `engine-shaders`.
+pub const REFERENCE_VERTEX_SLANG: &str = "\
+struct VSIn { float2 pos : POSITION; float4 color : COLOR; };
+struct VSOut { float4 pos : SV_Position; float4 color : COLOR; };
+[shader(\"vertex\")]
+VSOut main(VSIn input)
+{
+    VSOut output;
+    output.pos = float4(input.pos, 0.0, 1.0);
+    output.color = input.color;
+    return output;
+}
+";
+
+/// Fonte Slang de referência do estágio fragment: devolve a cor interpolada
+/// do varying `COLOR` (location 0) como `SV_Target`. Compilar com entry
+/// `main`, stage `fragment`, pelo pipeline pinado de `engine-shaders`.
+pub const REFERENCE_FRAGMENT_SLANG: &str = "\
+struct FSIn { float4 color : COLOR; };
+[shader(\"fragment\")]
+float4 main(FSIn input) : SV_Target
+{
+    return input.color;
+}
+";
+
+/// Falha do backend Vulkan, sem panic e sem frame parcial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VulkanError {
+    /// Dimensões zero, acima de [`MAX_VULKAN_DIMENSION`] por eixo ou acima
+    /// de [`MAX_VULKAN_PIXELS`] no total.
+    InvalidDimensions {
+        /// Largura pedida.
+        width: u32,
+        /// Altura pedida.
+        height: u32,
+    },
+    /// Escala ou centro não-finito, ou escala `<= 0` (mesma regra do
+    /// raster CPU).
+    InvalidView,
+    /// Corpo com posição/meia-extensão não-finita ou meia-extensão
+    /// negativa (mesma regra do raster CPU).
+    InvalidBody {
+        /// Índice do corpo na entrada.
+        index: usize,
+    },
+    /// Corpos acima de [`MAX_VULKAN_BODIES`].
+    TooManyBodies {
+        /// Quantidade pedida.
+        count: usize,
+    },
+    /// SPIR-V inválido antes ou durante a criação do shader module:
+    /// vazio, tamanho não múltiplo de 4, magic errado ou rejeitado pela
+    /// validação do wgpu/Naga.
+    InvalidSpirv {
+        /// Estágio: `"vertex"` ou `"fragment"`.
+        stage: &'static str,
+        /// Detalhe legível da rejeição.
+        detail: String,
+    },
+    /// Compilação Slang das fontes de referência falhou no pipeline
+    /// pinado (diagnóstico `SHADER_*` de `engine-shaders`).
+    ShaderCompile(String),
+    /// Nenhum adapter Vulkan fallback (software/lavapipe) disponível.
+    NoFallbackAdapter(String),
+    /// `request_device` recusado pelo adapter.
+    DeviceRequest(String),
+    /// Erro de validação/OOM/internal capturado por error scope ou pelo
+    /// handler de erros não capturados do wgpu (que por padrão panica;
+    /// aqui vira erro estruturado).
+    Validation(String),
+    /// Readback falhou: poll estourou o teto, `map_async` recusou ou o
+    /// range mapeado não pôde ser lido.
+    MapFailed(String),
+}
+
+impl std::fmt::Display for VulkanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDimensions { width, height } => {
+                write!(f, "vulkan: dimensões inválidas {width}x{height}")
+            }
+            Self::InvalidView => write!(f, "vulkan: vista inválida (escala/centro)"),
+            Self::InvalidBody { index } => write!(f, "vulkan: corpo {index} inválido"),
+            Self::TooManyBodies { count } => {
+                write!(f, "vulkan: corpos demais ({count} > {MAX_VULKAN_BODIES})")
+            }
+            Self::InvalidSpirv { stage, detail } => {
+                write!(f, "vulkan: SPIR-V {stage} inválido: {detail}")
+            }
+            Self::ShaderCompile(detail) => write!(f, "vulkan: compilação Slang: {detail}"),
+            Self::NoFallbackAdapter(detail) => {
+                write!(f, "vulkan: sem adapter fallback (lavapipe): {detail}")
+            }
+            Self::DeviceRequest(detail) => write!(f, "vulkan: request_device: {detail}"),
+            Self::Validation(detail) => write!(f, "vulkan: validação wgpu: {detail}"),
+            Self::MapFailed(detail) => write!(f, "vulkan: readback: {detail}"),
+        }
+    }
+}
+impl std::error::Error for VulkanError {}
+
+/// Compila as fontes de referência ([`REFERENCE_VERTEX_SLANG`] e
+/// [`REFERENCE_FRAGMENT_SLANG`]) para SPIR-V pelo pipeline Slang pinado de
+/// `engine-shaders` (`SLANGC`/PATH, identidade conferida), entry `main`,
+/// stages `vertex`/`fragment`. Devolve `(vertex_spirv, fragment_spirv)`
+/// prontos para [`render_bodies_vulkan`].
+///
+/// # Errors
+/// [`VulkanError::ShaderCompile`] com o diagnóstico `SHADER_*` do pipeline
+/// (toolchain ausente/divergente, falha de compilação, timeout).
+pub fn compile_reference_shaders(work_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), VulkanError> {
+    let vertex = engine_shaders::compile(REFERENCE_VERTEX_SLANG, "main", "vertex", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    let fragment = engine_shaders::compile(REFERENCE_FRAGMENT_SLANG, "main", "fragment", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    Ok((vertex.spirv, fragment.spirv))
+}
+
+/// Valida vista e corpos com as mesmas regras do raster CPU, mais os tetos
+/// próprios deste backend. Roda antes de tocar em qualquer driver: entrada
+/// inválida reprova igual com ou sem lavapipe instalado.
+fn validate_input(bodies: &[SnapshotBody], view: &OrthoView) -> Result<(), VulkanError> {
+    if view.width == 0
+        || view.height == 0
+        || view.width > MAX_VULKAN_DIMENSION
+        || view.height > MAX_VULKAN_DIMENSION
+        || u64::from(view.width) * u64::from(view.height) > MAX_VULKAN_PIXELS
+    {
+        return Err(VulkanError::InvalidDimensions {
+            width: view.width,
+            height: view.height,
+        });
+    }
+    if !view.pixels_per_meter.is_finite()
+        || view.pixels_per_meter <= 0.0
+        || !view.center[0].is_finite()
+        || !view.center[1].is_finite()
+    {
+        return Err(VulkanError::InvalidView);
+    }
+    if bodies.len() > MAX_VULKAN_BODIES {
+        return Err(VulkanError::TooManyBodies {
+            count: bodies.len(),
+        });
+    }
+    for (index, body) in bodies.iter().enumerate() {
+        let valid = body.position.iter().all(|v| v.is_finite())
+            && body.half_extents.iter().all(|v| v.is_finite() && *v >= 0.0);
+        if !valid {
+            return Err(VulkanError::InvalidBody { index });
+        }
+    }
+    Ok(())
+}
+
+fn rgba_f32(rgba: [u8; 4]) -> [f32; 4] {
+    [
+        f32::from(rgba[0]) / 255.0,
+        f32::from(rgba[1]) / 255.0,
+        f32::from(rgba[2]) / 255.0,
+        f32::from(rgba[3]) / 255.0,
+    ]
+}
+
+/// Vértices `[x_ndc, y_ndc, r, g, b, a]` dos corpos, na ordem de entrada:
+/// dois triângulos por corpo (retângulo AABB no plano XY, `z` ignorado),
+/// mesma projeção do raster CPU — `x` para a direita, `y` para cima,
+/// escala `pixels_per_meter`, centro do mundo no centro do frame. Função
+/// pura: é a fronteira testável sem driver. Pressupõe entrada já validada
+/// por [`validate_input`]; NDC fora de `[-1, 1]` é recortado pelo hardware
+/// (corpo fora da vista simplesmente não aparece, como no raster CPU).
+fn build_vertices(bodies: &[SnapshotBody], view: &OrthoView) -> Vec<[f32; 6]> {
+    let scale_x = view.pixels_per_meter * 2.0 / f64::from(view.width);
+    let scale_y = view.pixels_per_meter * 2.0 / f64::from(view.height);
+    let mut vertices = Vec::with_capacity(bodies.len() * 6);
+    for body in bodies {
+        let color = rgba_f32(match body.kind {
+            SnapshotBodyKind::Dynamic => DYNAMIC_RGBA,
+            SnapshotBodyKind::Static => STATIC_RGBA,
+        });
+        let min_x = ((body.position[0] - body.half_extents[0]) - view.center[0]) * scale_x;
+        let max_x = ((body.position[0] + body.half_extents[0]) - view.center[0]) * scale_x;
+        let min_y = ((body.position[1] - body.half_extents[1]) - view.center[1]) * scale_y;
+        let max_y = ((body.position[1] + body.half_extents[1]) - view.center[1]) * scale_y;
+        // Cantos em f32: a conversão é o único arredondamento além do
+        // rasterizador; bordas alinhadas a pixel inteiro (cena do gate)
+        // caem exatas.
+        let corners = [
+            (min_x as f32, min_y as f32),
+            (max_x as f32, min_y as f32),
+            (max_x as f32, max_y as f32),
+            (min_x as f32, max_y as f32),
+        ];
+        for index in [0usize, 1, 2, 0, 2, 3] {
+            let (x, y) = corners[index];
+            vertices.push([x, y, color[0], color[1], color[2], color[3]]);
+        }
+    }
+    vertices
+}
+
+/// Bytes por linha do staging de readback: `width*4` alinhado a 256, como
+/// exige `copy_texture_to_buffer` sem `UNRESTRICTED_BYTES_PER_ROW`.
+fn padded_bytes_per_row(width: u32) -> u32 {
+    let row = width * 4;
+    row.div_ceil(256) * 256
+}
+
+/// SPIR-V em palavras `u32` (little-endian), com rejeição estruturada de
+/// vazio, tamanho não múltiplo de 4 e magic divergente antes de entregar
+/// ao wgpu.
+fn spirv_words(bytes: &[u8], stage: &'static str) -> Result<Vec<u32>, VulkanError> {
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(VulkanError::InvalidSpirv {
+            stage,
+            detail: format!("{} bytes (esperado múltiplo de 4, não vazio)", bytes.len()),
+        });
+    }
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    if words.first() != Some(&0x0723_0203) {
+        return Err(VulkanError::InvalidSpirv {
+            stage,
+            detail: "magic SPIR-V divergente".to_owned(),
+        });
+    }
+    Ok(words)
+}
+
+/// Instância Vulkan + adapter fallback (software). A instância volta junto
+/// para viver tanto quanto o adapter/device derivados dela.
+fn request_fallback_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), VulkanError> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(descriptor);
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        force_fallback_adapter: true,
+        compatible_surface: None,
+        ..Default::default()
+    };
+    let adapter = pollster::block_on(instance.request_adapter(&options))
+        .map_err(|e| VulkanError::NoFallbackAdapter(e.to_string()))?;
+    Ok((instance, adapter))
+}
+
+/// Descrição legível do adapter fallback que [`render_bodies_vulkan`]
+/// usaria (nome, tipo, backend, driver) — evidência de qual lavapipe
+/// produziu um frame, sem renderizar nada.
+///
+/// # Errors
+/// [`VulkanError::NoFallbackAdapter`] se não houver adapter de software.
+pub fn describe_fallback_adapter() -> Result<String, VulkanError> {
+    let (_instance, adapter) = request_fallback_adapter()?;
+    let info = adapter.get_info();
+    Ok(format!(
+        "{} (tipo {:?}, backend {:?}, driver {} {})",
+        info.name, info.device_type, info.backend, info.driver, info.driver_info
+    ))
+}
+
+/// Teto de espera do readback: lavapipe renderiza a cena do gate em
+/// milissegundos; 30 s é folga para máquina de CI carregada sem travar o
+/// job para sempre num driver pendurado.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Atributos do vertex buffer: posição `Float32x2` na location 0 e cor
+/// `Float32x4` na location 1, casando com [`REFERENCE_VERTEX_SLANG`].
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 8,
+        shader_location: 1,
+    },
+];
+
+/// Renderiza os corpos offscreen via Vulkan (adapter fallback/lavapipe) e
+/// devolve o frame RGBA8 lido de volta. Mesma projeção, cores, fundo
+/// ([`BACKGROUND_RGBA`]) e ordem de pintura (entrada, sem depth) do
+/// raster CPU [`crate::rasterize_ortho`]; sem antialiasing (1 sample), a
+/// cobertura é a do centro do pixel, como no raster CPU.
+///
+/// `vertex_spirv`/`fragment_spirv` são SPIR-V binário com entry `main`
+/// (ver [`compile_reference_shaders`]); os layouts de vértice/varying são
+/// os das fontes de referência.
+///
+/// Determinismo: mesma entrada + mesmo driver = mesmos bytes. Entre
+/// drivers/versões, compare por SSIM (gate visual), não por hash.
+///
+/// # Errors
+/// [`VulkanError`] estruturado em entrada inválida (antes de tocar no
+/// driver), SPIR-V inválido, adapter fallback ausente, device recusado,
+/// validação wgpu ou readback falho; nenhum frame parcial é devolvido.
+pub fn render_bodies_vulkan(
+    bodies: &[SnapshotBody],
+    view: &OrthoView,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<Rgba8Frame, VulkanError> {
+    validate_input(bodies, view)?;
+    let vertex_words = spirv_words(vertex_spirv, "vertex")?;
+    let fragment_words = spirv_words(fragment_spirv, "fragment")?;
+    let vertices = build_vertices(bodies, view);
+
+    let (_instance, adapter) = request_fallback_adapter()?;
+    let device_descriptor = wgpu::DeviceDescriptor {
+        label: Some("engine-render vulkan lavapipe"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
+        .map_err(|e| VulkanError::DeviceRequest(e.to_string()))?;
+
+    // Erros do wgpu viram erro estruturado: o handler padrão panica, e
+    // error scope de validação captura o resto. O escopo é sempre
+    // desempilhado, inclusive nos caminhos de erro internos.
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&captured);
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        if let Ok(mut errors) = sink.lock() {
+            errors.push(error.to_string());
+        }
+    }));
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = render_with_device(
+        &device,
+        &queue,
+        view,
+        &vertices,
+        vertex_words,
+        fragment_words,
+    );
+    let scope_error = pollster::block_on(scope.pop());
+    let frame = result?;
+    if let Some(error) = scope_error {
+        return Err(VulkanError::Validation(error.to_string()));
+    }
+    if let Ok(errors) = captured.lock() {
+        if !errors.is_empty() {
+            return Err(VulkanError::Validation(errors.join("; ")));
+        }
+    }
+    Ok(frame)
+}
+
+/// Cria o shader module e confere a compilation info: SPIR-V rejeitado
+/// pelo Naga/wgpu é [`VulkanError::InvalidSpirv`] com a mensagem, não um
+/// pipeline inválido silencioso.
+fn shader_module(
+    device: &wgpu::Device,
+    words: Vec<u32>,
+    stage: &'static str,
+) -> Result<wgpu::ShaderModule, VulkanError> {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(stage),
+        source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
+    });
+    let info = pollster::block_on(module.get_compilation_info());
+    let errors: Vec<&str> = info
+        .messages
+        .iter()
+        .filter(|message| message.message_type == wgpu::CompilationMessageType::Error)
+        .map(|message| message.message.as_str())
+        .collect();
+    if errors.is_empty() {
+        Ok(module)
+    } else {
+        Err(VulkanError::InvalidSpirv {
+            stage,
+            detail: errors.join("; "),
+        })
+    }
+}
+
+/// Núcleo com device pronto: pipeline, textura offscreen, draw na ordem de
+/// entrada, cópia para staging com padding de 256 e readback mapeado.
+fn render_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &OrthoView,
+    vertices: &[[f32; 6]],
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+) -> Result<Rgba8Frame, VulkanError> {
+    let vertex_module = shader_module(device, vertex_words, "vertex")?;
+    let fragment_module = shader_module(device, fragment_words, "fragment")?;
+
+    let vertex_layouts = [Some(wgpu::VertexBufferLayout {
+        array_stride: 24,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRIBUTES,
+    })];
+    let targets = [Some(wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("engine-render vulkan corpos"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &vertex_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &vertex_layouts,
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("engine-render vulkan frame"),
+        size: wgpu::Extent3d {
+            width: view.width,
+            height: view.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let vertex_bytes: Vec<u8> = vertices
+        .iter()
+        .flat_map(|vertex| vertex.iter().flat_map(|value| value.to_le_bytes()))
+        .collect();
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("engine-render vulkan vertices"),
+        // Buffer de tamanho zero é inválido; cena vazia mantém 1 vértice
+        // de folga e desenha 0 vértices (só o fundo).
+        size: u64::try_from(vertex_bytes.len().max(24)).unwrap_or(u64::MAX),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !vertex_bytes.is_empty() {
+        queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
+    }
+
+    let padded_row = padded_bytes_per_row(view.width);
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("engine-render vulkan staging"),
+        size: u64::from(padded_row) * u64::from(view.height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let background = rgba_f32(BACKGROUND_RGBA);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("engine-render vulkan encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("engine-render vulkan pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &texture_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(background[0]),
+                        g: f64::from(background[1]),
+                        b: f64::from(background[2]),
+                        a: f64::from(background[3]),
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        let vertex_count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+        pass.draw(0..vertex_count, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(view.height),
+            },
+        },
+        wgpu::Extent3d {
+            width: view.width,
+            height: view.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        })
+        .map_err(|e| VulkanError::MapFailed(format!("poll: {e}")))?;
+    receiver
+        .recv_timeout(READBACK_TIMEOUT)
+        .map_err(|e| VulkanError::MapFailed(format!("map_async sem resposta: {e}")))?
+        .map_err(|e| VulkanError::MapFailed(e.to_string()))?;
+
+    let row_bytes = (view.width as usize) * 4;
+    let mut pixels = Vec::with_capacity(row_bytes * (view.height as usize));
+    {
+        let mapped = staging
+            .get_mapped_range(..)
+            .map_err(|e| VulkanError::MapFailed(e.to_string()))?;
+        for row in 0..view.height as usize {
+            let start = row * (padded_row as usize);
+            let Some(slice) = mapped.get(start..start + row_bytes) else {
+                return Err(VulkanError::MapFailed(
+                    "range mapeado menor que o frame".to_owned(),
+                ));
+            };
+            pixels.extend_from_slice(slice);
+        }
+    }
+    staging.unmap();
+    Ok(Rgba8Frame {
+        width: view.width,
+        height: view.height,
+        pixels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_vertices, padded_bytes_per_row, render_bodies_vulkan, spirv_words, validate_input,
+        VulkanError, MAX_VULKAN_DIMENSION,
+    };
+    use crate::raster::{OrthoView, SnapshotBody, SnapshotBodyKind, DYNAMIC_RGBA, STATIC_RGBA};
+
+    fn view() -> OrthoView {
+        OrthoView {
+            width: 128,
+            height: 96,
+            pixels_per_meter: 32.0,
+            center: [0.0, 0.5],
+        }
+    }
+
+    fn ground() -> SnapshotBody {
+        SnapshotBody {
+            position: [0.0, -0.5, 0.0],
+            half_extents: [5.0, 0.5, 0.5],
+            kind: SnapshotBodyKind::Static,
+        }
+    }
+
+    fn crate_body() -> SnapshotBody {
+        SnapshotBody {
+            position: [1.0, 0.5, 0.0],
+            half_extents: [0.5, 0.5, 0.5],
+            kind: SnapshotBodyKind::Dynamic,
+        }
+    }
+
+    #[test]
+    fn vertices_project_corners_colors_and_order() {
+        let vertices = build_vertices(&[ground(), crate_body()], &view());
+        assert_eq!(vertices.len(), 12);
+        // Chão primeiro (ordem de entrada = ordem de pintura), cor estática.
+        let static_color = [
+            f32::from(STATIC_RGBA[0]) / 255.0,
+            f32::from(STATIC_RGBA[1]) / 255.0,
+            f32::from(STATIC_RGBA[2]) / 255.0,
+            1.0,
+        ];
+        assert_eq!(vertices[0][2..], static_color);
+        // Chão: x em [-5,5] estoura a vista (NDC além de ±1, recorte do
+        // hardware), y em [-1,0] com centro 0.5 e 32px/m em 96px:
+        // min_y = -1.5*64/96 = -1, max_y = -0.5*64/96 = -1/3.
+        assert_eq!(vertices[0][1], -1.0);
+        assert!((vertices[2][1] - (-1.0 / 3.0)).abs() < 1e-6);
+        // Caixa dinâmica depois, cor dinâmica; x em [0.5,1.5]:
+        // min_x = 0.5*64/128 = 0.25, max_x = 1.5*64/128 = 0.75.
+        let dynamic_color = [
+            f32::from(DYNAMIC_RGBA[0]) / 255.0,
+            f32::from(DYNAMIC_RGBA[1]) / 255.0,
+            f32::from(DYNAMIC_RGBA[2]) / 255.0,
+            1.0,
+        ];
+        assert_eq!(vertices[6][2..], dynamic_color);
+        assert_eq!(vertices[6][0], 0.25);
+        assert_eq!(vertices[7][0], 0.75);
+        // y da caixa em [0,1]: min_y=-1/3, max_y=1/3 (y para cima).
+        assert!((vertices[6][1] - (-1.0 / 3.0)).abs() < 1e-6);
+        assert!((vertices[8][1] - (1.0 / 3.0)).abs() < 1e-6);
+        // Cena vazia: nenhum vértice (só fundo).
+        assert!(build_vertices(&[], &view()).is_empty());
+    }
+
+    #[test]
+    fn input_validation_mirrors_cpu_raster_plus_caps() {
+        assert!(validate_input(&[ground(), crate_body()], &view()).is_ok());
+        let mut bad = view();
+        bad.width = 0;
+        assert!(matches!(
+            validate_input(&[], &bad),
+            Err(VulkanError::InvalidDimensions { .. })
+        ));
+        bad = view();
+        bad.width = MAX_VULKAN_DIMENSION + 1;
+        assert!(matches!(
+            validate_input(&[], &bad),
+            Err(VulkanError::InvalidDimensions { .. })
+        ));
+        bad = view();
+        bad.pixels_per_meter = f64::NAN;
+        assert_eq!(validate_input(&[], &bad), Err(VulkanError::InvalidView));
+        let mut body = crate_body();
+        body.half_extents[1] = -0.5;
+        assert_eq!(
+            validate_input(&[ground(), body], &view()),
+            Err(VulkanError::InvalidBody { index: 1 })
+        );
+    }
+
+    #[test]
+    fn spirv_words_rejects_garbage_before_driver() {
+        assert!(matches!(
+            spirv_words(&[], "vertex"),
+            Err(VulkanError::InvalidSpirv {
+                stage: "vertex",
+                ..
+            })
+        ));
+        assert!(spirv_words(&[0x03, 0x02, 0x23], "vertex").is_err());
+        assert!(spirv_words(&[0, 0, 0, 0], "fragment").is_err());
+        assert_eq!(
+            spirv_words(&[0x03, 0x02, 0x23, 0x07], "vertex"),
+            Ok(vec![0x0723_0203])
+        );
+        // A rejeição acontece antes de procurar adapter: sem lavapipe na
+        // máquina, SPIR-V inválido continua sendo InvalidSpirv.
+        let result = render_bodies_vulkan(&[crate_body()], &view(), &[1, 2, 3], &[0; 4]);
+        assert!(matches!(
+            result,
+            Err(VulkanError::InvalidSpirv {
+                stage: "vertex",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn padded_row_aligns_to_256() {
+        assert_eq!(padded_bytes_per_row(128), 512);
+        assert_eq!(padded_bytes_per_row(64), 256);
+        assert_eq!(padded_bytes_per_row(65), 512);
+        assert_eq!(padded_bytes_per_row(1), 256);
+        assert_eq!(padded_bytes_per_row(4096), 16384);
+    }
+}

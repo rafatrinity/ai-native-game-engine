@@ -4,12 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Gate visual CPU, raster ortográfico determinístico e PNG próprio; GPU/Vulkan RT e PBR são alvo futuro."
+description = "Gate visual CPU, raster ortográfico determinístico e PNG próprio; backend Vulkan headless (lavapipe) atrás da feature `vulkan`, RT/PBR são alvo futuro."
+
+[features]
+# Backend Vulkan headless offscreen (fatia 1 da #11). Desligada por
+# padrão: o build/CPU gate não puxa wgpu nem engine-shaders, e a
+# cobertura padrão não muda. Ligar exige driver Vulkan (lavapipe no CI).
+vulkan = ["dep:wgpu", "dep:engine-shaders", "dep:pollster"]
 
 [dependencies]
 engine-core = { path = "../core" }
 engine-ir = { path = "../ir" }
 engine-scene = { path = "../scene" }
+# Só com a feature `vulkan`: SPIR-V produzido pelo pipeline Slang
+# pinado (engine-shaders) consumido pelo backend wgpu/Vulkan.
+engine-shaders = { path = "../shaders", optional = true }
+wgpu = { version = "31", default-features = false, features = ["vulkan", "spirv"], optional = true }
+pollster = { version = "0.4", optional = true }
 
 [lints]
 workspace = true

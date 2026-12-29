@@ -28,14 +28,26 @@
 //! [`evaluate_windowed_cancellable`]) para o `regression_diff` impor
 //! deadline dentro do trabalho, sem o núcleo ler relógio e sem mudar
 //! resultado algum quando não cancela.
+//!
+//! Fatia 1 da #11: backend Vulkan headless offscreen atrás da feature
+//! `vulkan` (desligada por padrão) — mesmo snapshot/projeção/cores do
+//! raster CPU, adapter fallback (lavapipe, nível [`CiTier::Lavapipe`]),
+//! SPIR-V do pipeline Slang pinado. Sem a feature, nada muda no gate CPU.
 
 pub mod png;
 pub mod raster;
+/// Backend Vulkan headless (feature `vulkan`): ver o módulo.
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
     rasterize_ortho, rasterize_ortho_cancellable, OrthoView, RasterError, SnapshotBody,
     SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
+};
+#[cfg(feature = "vulkan")]
+pub use vulkan::{
+    compile_reference_shaders, describe_fallback_adapter, render_bodies_vulkan, VulkanError,
 };
 
 /// Nível de CI da evidência visual.
