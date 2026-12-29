@@ -1,6 +1,6 @@
 # AI-Native Cloud Game Engine
 
-> **Status:** Fase de arquitetura e contratos. Workspace Rust com fronteiras entre crates e gates mecânicos de CI; sem código de produção até o congelamento dos schemas e contratos base.
+> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 10 crates, fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 5 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`).
 
 Motor de jogos próprio de alta fidelidade gráfica (**ray tracing, física determinística, shaders via IR único e assets PBR/glTF**), projetado desde o início para a arquitetura final: **operado por agentes de IA na nuvem**, dirigido por interface web leve (inclusive no celular) e capaz de exportar **jogos nativos standalone** sem dependência de streaming no produto final.
 
@@ -15,8 +15,13 @@ Motor de jogos próprio de alta fidelidade gráfica (**ray tracing, física dete
 ## Mapa de Documentação
 
 - `docs/architecture/00-overview.md` — Arquitetura alvo e fronteiras de subsistemas.
-- `docs/architecture/01-ir-and-schemas.md` — IR v1 versionado e contrato MCP.
+- `docs/architecture/01-ir-and-schemas.md` — IR v1 versionado e schemas.
 - `docs/architecture/02-future-scale-and-readiness.md` — Projeção de maturidade e prevenção de retrabalho.
+- `docs/architecture/03-mcp-contract.md` — Contrato MCP v1: 9 ferramentas, 5 implementadas.
+- `docs/architecture/04-determinism-policy.md` — Política de determinismo.
+- `docs/architecture/05-artifact-contract.md` — Contrato de artefatos.
+- `docs/architecture/06-shaders-pipeline.md` — Pipeline de shaders Slang.
+- `docs/architecture/07-visual-gate.md` — Gate visual e golden frame do C1.
 - `docs/adr/` — Registros de Decisão Arquitetural (ADRs).
 - `docs/process/scrum-and-github-workflow.md` — Scrum, Milestones, Labels, Projects e DoD.
 

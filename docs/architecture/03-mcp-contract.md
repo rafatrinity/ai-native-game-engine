@@ -23,6 +23,13 @@ versão maior + ADR, como no IR.
 | `regression_diff` | `regression-diff.request` | `regression-diff.response` | Compara baseline (golden) × candidato: SSIM/LPIPS e state hash. |
 | `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
 
+Implementadas e expostas em `tools/list` (5): `project_validate`,
+`physics_step`, `scene_get`, `entity_list`, `scene_patch`.
+
+Declaradas no contrato e ainda não implementadas (4), fora de `tools/list` e com erro
+estruturado ao chamar: `shader_check`, `render_capture`,
+`regression_diff`, `export_build`.
+
 ## Atomicidade, idempotência e concorrência
 
 - **`scene_patch` é tudo-ou-nada:** todas as `operations` aplicam sobre a
