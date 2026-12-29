@@ -48,8 +48,9 @@ pub use raster::{
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
     compile_graph_shaders, compile_reference_shaders, default_render_graph,
-    describe_fallback_adapter, render_bodies_vulkan, render_graph_vulkan, validate_render_graph,
-    GraphFrames, GraphPass, GraphResource, PerspectiveView, VulkanError,
+    describe_fallback_adapter, render_bodies_vulkan, render_graph_vulkan,
+    render_graph_vulkan_with_passes, validate_render_graph, GraphFrames, GraphOperation, GraphPass,
+    GraphResource, PerspectiveView, VulkanError,
 };
 
 /// Nível de CI da evidência visual.

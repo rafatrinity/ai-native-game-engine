@@ -135,7 +135,9 @@ pub enum VulkanError {
     /// Readback falhou: poll estourou o teto, `map_async` recusou ou o
     /// range mapeado não pôde ser lido.
     MapFailed(String),
-    /// Render graph inválido (ciclo, leitura sem escritor, nome duplicado).
+    /// Render graph inválido (ciclo, leitura sem escritor, nome duplicado,
+    /// múltiplos escritores do mesmo recurso ou operação incompatível com
+    /// as declarações do pass).
     InvalidGraph(String),
 }
 
@@ -715,12 +717,28 @@ pub enum GraphResource {
     Depth,
 }
 
-/// Pass declarado do graph: lê/escreve recursos; dependência é derivada
-/// (quem lê depende de quem escreveu antes).
+/// Operação executável associada à declaração de um pass. O executor
+/// despacha por esta operação — nunca por nome nem por posição declarada —
+/// e o planner confere que `reads`/`writes` declarados são exatamente os
+/// da operação, para declaração e execução não divergirem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphOperation {
+    /// Rasteriza as caixas escrevendo Color+Depth com depth test.
+    /// Declaração exigida: `reads=[]`, `writes=[Color, Depth]`.
+    ColorDepth,
+    /// Copia os recursos lidos para staging de readback.
+    /// Declaração exigida: `reads=[Color, Depth]`, `writes=[]`.
+    Readback,
+}
+
+/// Pass declarado do graph: operação executável mais recursos lidos/
+/// escritos; dependência é derivada (quem lê depende de quem escreveu).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphPass {
-    /// Nome do pass.
+    /// Nome do pass (rótulo/diagnóstico; não decide execução).
     pub name: &'static str,
+    /// Operação que o executor roda para este pass.
+    pub operation: GraphOperation,
     /// Recursos lidos.
     pub reads: &'static [GraphResource],
     /// Recursos escritos.
@@ -728,26 +746,32 @@ pub struct GraphPass {
 }
 
 /// Graph padrão da fatia 2: pass `color_depth` escreve Color+Depth com
-/// depth test; pass `depth_readback` lê Depth (dependência explícita).
+/// depth test; pass `readback` lê Color+Depth (dependência explícita dos
+/// dois recursos que copia para staging).
 #[must_use]
 pub fn default_render_graph() -> [GraphPass; 2] {
     [
         GraphPass {
             name: "color_depth",
+            operation: GraphOperation::ColorDepth,
             reads: &[],
             writes: &[GraphResource::Color, GraphResource::Depth],
         },
         GraphPass {
-            name: "depth_readback",
-            reads: &[GraphResource::Depth],
+            name: "readback",
+            operation: GraphOperation::Readback,
+            reads: &[GraphResource::Color, GraphResource::Depth],
             writes: &[],
         },
     ]
 }
 
 /// Valida o graph e devolve ordem topológica de execução (índices).
-/// Reprova: nome duplicado/vazio, leitura sem escrita anterior de outro
-/// pass, ciclo de dependências. Determinístico (desempate por índice).
+/// Reprova: nome duplicado/vazio, recurso repetido em `reads`/`writes` do
+/// mesmo pass, **múltiplos escritores do mesmo recurso** (política
+/// single-writer desta fatia: cada recurso tem no máximo um pass escritor;
+/// escrita sequencial/composição é fatia futura), leitura sem escritor e
+/// ciclo de dependências. Determinístico (desempate por índice).
 ///
 /// # Errors
 /// [`VulkanError::InvalidGraph`] nomeando o problema.
@@ -762,6 +786,34 @@ pub fn validate_render_graph(passes: &[GraphPass]) -> Result<Vec<usize>, VulkanE
                 pass.name
             )));
         }
+        for (kind, resources) in [("reads", pass.reads), ("writes", pass.writes)] {
+            for (j, resource) in resources.iter().enumerate() {
+                if resources[..j].contains(resource) {
+                    return Err(VulkanError::InvalidGraph(format!(
+                        "pass {} repete {resource:?} em {kind}",
+                        pass.name
+                    )));
+                }
+            }
+        }
+    }
+    // Single-writer por recurso: sem isto, "quem lê depende de quem
+    // escreveu" é ambíguo e a ordem entre escritores decidiria o frame
+    // sem declaração que a justifique.
+    for resource in [GraphResource::Color, GraphResource::Depth] {
+        let writers: Vec<&str> = passes
+            .iter()
+            .filter(|pass| pass.writes.contains(&resource))
+            .map(|pass| pass.name)
+            .collect();
+        if writers.len() > 1 {
+            return Err(VulkanError::InvalidGraph(format!(
+                "recurso {resource:?} com múltiplos escritores ({}) — política single-writer desta fatia",
+                writers.join(", ")
+            )));
+        }
+    }
+    for (i, pass) in passes.iter().enumerate() {
         for resource in pass.reads {
             let written = passes
                 .iter()
@@ -805,6 +857,46 @@ pub fn validate_render_graph(passes: &[GraphPass]) -> Result<Vec<usize>, VulkanE
     Ok(order)
 }
 
+/// Conjunto de recursos declarado é exatamente o esperado (ordem livre;
+/// duplicados já foram reprovados pelo validador).
+fn resources_match(actual: &[GraphResource], expected: &[GraphResource]) -> bool {
+    actual.len() == expected.len() && expected.iter().all(|r| actual.contains(r))
+}
+
+/// Plano de execução do graph nesta fatia: passes **na ordem topológica
+/// devolvida por [`validate_render_graph`]** (a ordem declarada não
+/// executa nada), conferindo que há exatamente um pass de cada operação
+/// suportada e que `reads`/`writes` de cada pass são os da sua operação.
+/// É este plano — não uma pipeline hardcoded — que o executor consome.
+///
+/// # Errors
+/// [`VulkanError::InvalidGraph`] do validador ou de operação/contagem/
+/// declaração incompatível com o executor desta fatia.
+fn plan_graph_execution(passes: &[GraphPass]) -> Result<Vec<GraphPass>, VulkanError> {
+    let order = validate_render_graph(passes)?;
+    for operation in [GraphOperation::ColorDepth, GraphOperation::Readback] {
+        let count = passes.iter().filter(|p| p.operation == operation).count();
+        if count != 1 {
+            return Err(VulkanError::InvalidGraph(format!(
+                "executor desta fatia exige exatamente um pass {operation:?}, graph declara {count}"
+            )));
+        }
+    }
+    for pass in passes {
+        let (reads, writes): (&[GraphResource], &[GraphResource]) = match pass.operation {
+            GraphOperation::ColorDepth => (&[], &[GraphResource::Color, GraphResource::Depth]),
+            GraphOperation::Readback => (&[GraphResource::Color, GraphResource::Depth], &[]),
+        };
+        if !resources_match(pass.reads, reads) || !resources_match(pass.writes, writes) {
+            return Err(VulkanError::InvalidGraph(format!(
+                "pass {} operação {:?} incompatível com reads={:?} writes={:?} declarados",
+                pass.name, pass.operation, pass.reads, pass.writes
+            )));
+        }
+    }
+    Ok(order.into_iter().map(|i| passes[i].clone()).collect())
+}
+
 /// Frames do graph: cor e profundidade visualizada (cinza, perto=claro).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphFrames {
@@ -836,8 +928,11 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
-/// Base da câmera (right, up, forward) ou `None` se degenerada.
-fn camera_basis(view: &PerspectiveView) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+/// Base ortonormal da câmera: (right, up, forward).
+type CameraBasis = ([f64; 3], [f64; 3], [f64; 3]);
+
+/// Base da câmera ou `None` se degenerada.
+fn camera_basis(view: &PerspectiveView) -> Option<CameraBasis> {
     let forward = normalize(sub(view.target, view.eye))?;
     let right = normalize(cross(forward, view.up))?;
     let up = cross(right, forward);
@@ -847,7 +942,7 @@ fn camera_basis(view: &PerspectiveView) -> Option<([f64; 3], [f64; 3], [f64; 3])
 fn validate_perspective(
     bodies: &[SnapshotBody],
     view: &PerspectiveView,
-) -> Result<([f64; 3], [f64; 3], [f64; 3]), VulkanError> {
+) -> Result<CameraBasis, VulkanError> {
     if view.width == 0
         || view.height == 0
         || view.width > MAX_VULKAN_DIMENSION
@@ -928,7 +1023,7 @@ const BOX_FACES: [([usize; 4], f32); 6] = [
 fn build_graph_vertices(
     bodies: &[SnapshotBody],
     view: &PerspectiveView,
-    basis: ([f64; 3], [f64; 3], [f64; 3]),
+    basis: CameraBasis,
 ) -> Vec<[f32; 7]> {
     let (right, up, forward) = basis;
     let focal = 1.0 / (view.fov_y_degrees.to_radians() / 2.0).tan();
@@ -974,9 +1069,9 @@ pub fn compile_graph_shaders(work_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), Vulk
     Ok((vertex.spirv, fragment.spirv))
 }
 
-/// Executa o render graph padrão (Color+Depth, depois leitura de Depth)
-/// offscreen em lavapipe: caixas 3D sob perspectiva com depth test —
-/// oclusão independente da ordem de entrada dos corpos.
+/// Executa o render graph padrão ([`default_render_graph`]) offscreen em
+/// lavapipe: caixas 3D sob perspectiva com depth test — oclusão
+/// independente da ordem de entrada dos corpos.
 ///
 /// # Errors
 /// [`VulkanError`] estruturado; nenhum frame parcial.
@@ -986,13 +1081,48 @@ pub fn render_graph_vulkan(
     vertex_spirv: &[u8],
     fragment_spirv: &[u8],
 ) -> Result<GraphFrames, VulkanError> {
+    render_graph_vulkan_with_passes(
+        bodies,
+        view,
+        &default_render_graph(),
+        vertex_spirv,
+        fragment_spirv,
+    )
+}
+
+/// Como [`render_graph_vulkan`], executando o graph declarado em `passes`:
+/// o executor roda os passes **na ordem topológica de
+/// [`validate_render_graph`]** (declarar `readback` antes de `color_depth`
+/// executa igual), despachando pela [`GraphOperation`] de cada declaração
+/// — não há pipeline hardcoded divergente das declarações. Nesta fatia o
+/// graph precisa de exatamente um pass `ColorDepth` e um `Readback`, com
+/// `reads`/`writes` coerentes com a operação e single-writer por recurso;
+/// fora disso é [`VulkanError::InvalidGraph`] antes de tocar no driver.
+///
+/// # Errors
+/// [`VulkanError`] estruturado; nenhum frame parcial.
+pub fn render_graph_vulkan_with_passes(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+    passes: &[GraphPass],
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<GraphFrames, VulkanError> {
     let basis = validate_perspective(bodies, view)?;
-    validate_render_graph(&default_render_graph())?;
+    let ordered_passes = plan_graph_execution(passes)?;
     let vertex_words = spirv_words(vertex_spirv, "vertex")?;
     let fragment_words = spirv_words(fragment_spirv, "fragment")?;
     let vertices = build_graph_vertices(bodies, view, basis);
     run_with_device(|device, queue| {
-        render_graph_with_device(device, queue, view, &vertices, vertex_words, fragment_words)
+        render_graph_with_device(
+            device,
+            queue,
+            view,
+            &vertices,
+            &ordered_passes,
+            vertex_words,
+            fragment_words,
+        )
     })
 }
 
@@ -1086,11 +1216,16 @@ fn readback_buffer(
     Ok(out)
 }
 
+/// Executor do graph: consome `ordered_passes` (plano topológico de
+/// [`plan_graph_execution`]) na ordem recebida, despachando cada pass pela
+/// operação declarada. Recursos/texturas são criados uma vez; o que roda,
+/// e em que ordem, vem só das declarações.
 fn render_graph_with_device(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     view: &PerspectiveView,
     vertices: &[[f32; 7]],
+    ordered_passes: &[GraphPass],
     vertex_words: Vec<u32>,
     fragment_words: Vec<u32>,
 ) -> Result<GraphFrames, VulkanError> {
@@ -1193,66 +1328,78 @@ fn render_graph_with_device(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("graph encoder"),
     });
-    {
-        // Pass 1 do graph: color_depth (escreve Color + Depth).
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("color_depth"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(background[0]),
-                        g: f64::from(background[1]),
-                        b: f64::from(background[2]),
-                        a: f64::from(background[3]),
+    for pass_decl in ordered_passes {
+        match pass_decl.operation {
+            GraphOperation::ColorDepth => {
+                // Escreve exatamente os recursos declarados (planner
+                // conferiu writes=[Color, Depth]): attachments de cor e
+                // depth, draw com depth test.
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(pass_decl.name),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: f64::from(background[0]),
+                                g: f64::from(background[1]),
+                                b: f64::from(background[2]),
+                                a: f64::from(background[3]),
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.draw(0..u32::try_from(vertices.len()).unwrap_or(u32::MAX), 0..1);
-    }
-    // Pass 2 do graph: depth_readback (lê Depth; cópias p/ staging).
-    for (texture, buffer, aspect) in [
-        (&color_texture, &color_staging, wgpu::TextureAspect::All),
-        (
-            &depth_texture,
-            &depth_staging,
-            wgpu::TextureAspect::DepthOnly,
-        ),
-    ] {
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(view.height),
-                },
-            },
-            size,
-        );
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                pass.draw(0..u32::try_from(vertices.len()).unwrap_or(u32::MAX), 0..1);
+            }
+            GraphOperation::Readback => {
+                // Copia exatamente os recursos declarados em `reads`, na
+                // ordem declarada (planner conferiu reads=[Color, Depth]).
+                for resource in pass_decl.reads {
+                    let (texture, buffer, aspect) = match resource {
+                        GraphResource::Color => {
+                            (&color_texture, &color_staging, wgpu::TextureAspect::All)
+                        }
+                        GraphResource::Depth => (
+                            &depth_texture,
+                            &depth_staging,
+                            wgpu::TextureAspect::DepthOnly,
+                        ),
+                    };
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded_row),
+                                rows_per_image: Some(view.height),
+                            },
+                        },
+                        size,
+                    );
+                }
+            }
+        }
     }
     queue.submit([encoder.finish()]);
     let color_pixels = readback_buffer(device, &color_staging, view.width, view.height, 4)?;
@@ -1493,19 +1640,29 @@ mod tests {
     }
     #[test]
     fn graph_validation_orders_and_rejects() {
-        use super::{default_render_graph, validate_render_graph, GraphPass, GraphResource};
+        use super::{
+            default_render_graph, plan_graph_execution, validate_render_graph, GraphOperation,
+            GraphPass, GraphResource, VulkanError,
+        };
         assert_eq!(
             validate_render_graph(&default_render_graph()),
             Ok(vec![0, 1])
         );
-        // Ordem declarada invertida: topológica corrige.
+        // Ordem declarada invertida: topológica corrige, e o plano que o
+        // executor consome sai na ordem de execução, não na declarada.
         let g = default_render_graph();
-        assert_eq!(
-            validate_render_graph(&[g[1].clone(), g[0].clone()]),
-            Ok(vec![1, 0])
+        let reversed = [g[1].clone(), g[0].clone()];
+        assert_eq!(validate_render_graph(&reversed), Ok(vec![1, 0]));
+        let plan = plan_graph_execution(&reversed);
+        assert!(
+            matches!(&plan, Ok(passes) if passes.iter().map(|p| p.name).collect::<Vec<_>>() == ["color_depth", "readback"]
+                && passes[0].operation == GraphOperation::ColorDepth
+                && passes[1].operation == GraphOperation::Readback),
+            "plano fora da ordem topológica: {plan:?}"
         );
         let orphan = [GraphPass {
             name: "x",
+            operation: GraphOperation::Readback,
             reads: &[GraphResource::Depth],
             writes: &[],
         }];
@@ -1513,16 +1670,99 @@ mod tests {
         let cycle = [
             GraphPass {
                 name: "a",
+                operation: GraphOperation::ColorDepth,
                 reads: &[GraphResource::Color],
                 writes: &[GraphResource::Depth],
             },
             GraphPass {
                 name: "b",
+                operation: GraphOperation::Readback,
                 reads: &[GraphResource::Depth],
                 writes: &[GraphResource::Color],
             },
         ];
-        assert!(validate_render_graph(&cycle).is_err());
+        assert!(matches!(
+            validate_render_graph(&cycle),
+            Err(VulkanError::InvalidGraph(detail)) if detail.contains("ciclo")
+        ));
+        // Declaração incompatível com a operação não executa: readback que
+        // declara ler só Depth (mas copiará Color) é InvalidGraph no plano.
+        let mut incoherent = default_render_graph();
+        incoherent[1].reads = &[GraphResource::Depth];
+        assert!(matches!(
+            plan_graph_execution(&incoherent),
+            Err(VulkanError::InvalidGraph(detail)) if detail.contains("incompatível")
+        ));
+        // Dois readbacks: single-writer não reprova (não escrevem), mas o
+        // executor desta fatia exige exatamente um de cada operação.
+        let g = default_render_graph();
+        let duplicate_readback = [
+            g[0].clone(),
+            g[1].clone(),
+            GraphPass {
+                name: "readback2",
+                ..g[1].clone()
+            },
+        ];
+        assert!(validate_render_graph(&duplicate_readback).is_ok());
+        assert!(matches!(
+            plan_graph_execution(&duplicate_readback),
+            Err(VulkanError::InvalidGraph(detail)) if detail.contains("exatamente um")
+        ));
+    }
+
+    #[test]
+    fn graph_single_writer_per_resource() {
+        use super::{validate_render_graph, GraphOperation, GraphPass, GraphResource, VulkanError};
+        // Dois escritores de Depth (e, simetricamente, de Color) reprovam
+        // nomeando recurso, escritores e a política — mesmo com leitor
+        // válido e sem ciclo.
+        for (resource, only) in [
+            (GraphResource::Depth, &[GraphResource::Depth][..]),
+            (GraphResource::Color, &[GraphResource::Color][..]),
+        ] {
+            let graph = [
+                GraphPass {
+                    name: "writer_a",
+                    operation: GraphOperation::ColorDepth,
+                    reads: &[],
+                    writes: only,
+                },
+                GraphPass {
+                    name: "writer_b",
+                    operation: GraphOperation::ColorDepth,
+                    reads: &[],
+                    writes: only,
+                },
+                GraphPass {
+                    name: "reader",
+                    operation: GraphOperation::Readback,
+                    reads: only,
+                    writes: &[],
+                },
+            ];
+            assert!(
+                matches!(
+                    validate_render_graph(&graph),
+                    Err(VulkanError::InvalidGraph(detail))
+                        if detail.contains("single-writer")
+                            && detail.contains("writer_a")
+                            && detail.contains("writer_b")
+                ),
+                "múltiplos escritores de {resource:?} não reprovaram"
+            );
+        }
+        // Recurso repetido no mesmo pass também é declaração inválida.
+        let repeated = [GraphPass {
+            name: "dup",
+            operation: GraphOperation::ColorDepth,
+            reads: &[],
+            writes: &[GraphResource::Depth, GraphResource::Depth],
+        }];
+        assert!(matches!(
+            validate_render_graph(&repeated),
+            Err(VulkanError::InvalidGraph(detail)) if detail.contains("repete")
+        ));
     }
 
     #[test]
@@ -1538,7 +1778,11 @@ mod tests {
             near: 0.1,
             far: 100.0,
         };
-        let basis = validate_perspective(&[crate_body()], &view).expect("válida");
+        let basis = validate_perspective(&[crate_body()], &view);
+        assert!(basis.is_ok());
+        let Ok(basis) = basis else {
+            return;
+        };
         let verts = build_graph_vertices(&[crate_body()], &view, basis);
         assert_eq!(verts.len(), 36);
         assert!(verts.iter().all(|v| (0.0..=1.0).contains(&v[2])));
@@ -1546,5 +1790,94 @@ mod tests {
         let mut behind = crate_body();
         behind.position = [0.0, 0.0, 10.0];
         assert!(validate_perspective(&[behind], &view).is_err());
+    }
+
+    #[test]
+    fn box_crossing_near_plane_is_structured_error() {
+        use super::{render_graph_vulkan, validate_perspective, PerspectiveView, VulkanError};
+        let view = PerspectiveView {
+            width: 128,
+            height: 96,
+            eye: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_degrees: 60.0,
+            near: 0.1,
+            far: 100.0,
+        };
+        // Caixa cruzando o near plane: cantos da face z=5.3 estão a 0.7 da
+        // câmera (à frente do near=0.1), cantos da face z=6.3 estão atrás
+        // da câmera. Sem clipping nesta fatia: erro estruturado nomeando o
+        // corpo, nunca projeção invertida/clipada em silêncio.
+        let crossing = SnapshotBody {
+            position: [0.0, 0.0, 5.8],
+            half_extents: [0.5, 0.5, 0.5],
+            kind: SnapshotBodyKind::Dynamic,
+        };
+        assert_eq!(
+            validate_perspective(&[crossing], &view),
+            Err(VulkanError::InvalidBody { index: 0 })
+        );
+        // Mesmo erro pela API pública, antes de SPIR-V/driver (SPIR-V vazio
+        // aqui de propósito: a validação do corpo vem primeiro).
+        assert_eq!(
+            render_graph_vulkan(&[crossing], &view, &[], &[]),
+            Err(VulkanError::InvalidBody { index: 0 })
+        );
+        // Caixa inteira à frente do near (face próxima a 0.2) passa.
+        let just_in_front = SnapshotBody {
+            position: [0.0, 0.0, 5.3],
+            half_extents: [0.5, 0.5, 0.5],
+            kind: SnapshotBodyKind::Dynamic,
+        };
+        assert!(validate_perspective(&[just_in_front], &view).is_ok());
+    }
+
+    #[test]
+    fn depth_values_intermediate_distinct_and_coherent() {
+        use super::{build_graph_vertices, validate_perspective, PerspectiveView};
+        // near/far escolhidos para depth intermediário legível: com
+        // near=0.1/far=100 tudo cola em ~1 e o cinza satura perto de 0.
+        let view = PerspectiveView {
+            width: 128,
+            height: 96,
+            eye: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_degrees: 60.0,
+            near: 1.0,
+            far: 20.0,
+        };
+        let basis = validate_perspective(&[], &view);
+        assert!(basis.is_ok());
+        let Ok(basis) = basis else {
+            return;
+        };
+        // Mesma caixa a duas distâncias; face +z (primeira, 6 vértices) é a
+        // voltada para a câmera, com depth constante por vértice.
+        let front_depth = |center_z: f64| {
+            let body = SnapshotBody {
+                position: [0.0, 0.0, center_z],
+                half_extents: [0.7, 0.7, 0.7],
+                kind: SnapshotBodyKind::Dynamic,
+            };
+            let verts = build_graph_vertices(&[body], &view, basis);
+            assert!(verts[..6].iter().all(|v| v[2] == verts[0][2]));
+            verts[0][2]
+        };
+        let near_depth = front_depth(1.0); // face a 6-(1+0.7)=4.3 da câmera
+        let far_depth = front_depth(-4.0); // face a 6-(-4+0.7)=9.3
+                                           // Coerência com a fórmula perspectiva depth(z) =
+                                           // far/(far-near) * (1-near/z), calculada aqui de forma independente.
+        let expected = |z: f64| (20.0 / 19.0 * (1.0 - 1.0 / z)) as f32;
+        assert!((near_depth - expected(4.3)).abs() < 1e-6, "{near_depth}");
+        assert!((far_depth - expected(9.3)).abs() < 1e-6, "{far_depth}");
+        // Intermediários e distintos, perto com depth menor (convenção
+        // Less/clear=1.0), e o cinza de visualização também distingue.
+        assert!(0.0 < near_depth && near_depth < far_depth && far_depth < 1.0);
+        let gray = |d: f32| ((1.0 - d) * 255.0).round() as u8;
+        assert!(
+            0 < gray(far_depth) && gray(far_depth) < gray(near_depth) && gray(near_depth) < 255
+        );
     }
 }

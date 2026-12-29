@@ -73,9 +73,9 @@ fn lavapipe_required() -> bool {
 
 /// SPIR-V de referência compilado pelo slangc pinado num diretório de
 /// trabalho próprio do teste (testes rodam em paralelo no mesmo processo).
-fn reference_shaders(
-    label: &str,
-) -> Result<(PathBuf, Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+type ReferenceShaders = (PathBuf, Vec<u8>, Vec<u8>);
+
+fn reference_shaders(label: &str) -> Result<ReferenceShaders, Box<dyn std::error::Error>> {
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-lavapipe-{label}-{}",
         std::process::id()
@@ -367,7 +367,9 @@ fn vulkan_graph_depth_occlusion_order_independent() -> Result<(), Box<dyn std::e
         return Ok(());
     }
     use engine_render::vulkan::compile_graph_shaders;
-    use engine_render::{render_graph_vulkan, PerspectiveView};
+    use engine_render::{
+        default_render_graph, render_graph_vulkan, render_graph_vulkan_with_passes, PerspectiveView,
+    };
     let work = std::env::temp_dir().join(format!("engine-render-graph-{}", std::process::id()));
     std::fs::create_dir_all(&work)?;
     let (vs, fs) = compile_graph_shaders(&work)?;
@@ -396,6 +398,17 @@ fn vulkan_graph_depth_occlusion_order_independent() -> Result<(), Box<dyn std::e
     // Depth decide, não a ordem de entrada: frames byte a byte iguais.
     assert_eq!(a.color.pixels, b.color.pixels, "oclusão depende da ordem");
     assert_eq!(a.depth.pixels, b.depth.pixels);
+    // Executor consome a ordem topológica do validador, não a declarada:
+    // declarar readback antes de color_depth executa o mesmo graph e
+    // produz os mesmos frames.
+    let graph = default_render_graph();
+    let reversed = [graph[1].clone(), graph[0].clone()];
+    let c = render_graph_vulkan_with_passes(&[far_body, near_body], &view, &reversed, &vs, &fs)?;
+    assert_eq!(
+        a.color.pixels, c.color.pixels,
+        "ordem declarada vazou p/ execução"
+    );
+    assert_eq!(a.depth.pixels, c.depth.pixels);
     // Centro é o corpo próximo (dinâmico, face +z sem sombreamento).
     let center = ((48 * 128 + 64) * 4) as usize;
     assert_eq!(&a.color.pixels[center..center + 4], &DYNAMIC_RGBA);
@@ -413,5 +426,109 @@ fn vulkan_graph_depth_occlusion_order_independent() -> Result<(), Box<dyn std::e
     });
     std::fs::write(&path, &evidence)?;
     println!("graph color PNG {} bytes em {path}", evidence.len());
+    Ok(())
+}
+
+/// Single-writer por recurso e caixa cruzando o near plane: erros
+/// estruturados antes de SPIR-V/driver, por isso sem o gate de env do
+/// lavapipe (rodam em qualquer máquina com a feature ligada).
+#[test]
+fn graph_single_writer_and_near_plane_crossing_rejected() {
+    use engine_render::{
+        render_graph_vulkan, validate_render_graph, GraphOperation, GraphPass, GraphResource,
+        PerspectiveView, VulkanError,
+    };
+    let two_writers = [
+        GraphPass {
+            name: "writer_a",
+            operation: GraphOperation::ColorDepth,
+            reads: &[],
+            writes: &[GraphResource::Depth],
+        },
+        GraphPass {
+            name: "writer_b",
+            operation: GraphOperation::ColorDepth,
+            reads: &[],
+            writes: &[GraphResource::Depth],
+        },
+    ];
+    assert!(matches!(
+        validate_render_graph(&two_writers),
+        Err(VulkanError::InvalidGraph(detail))
+            if detail.contains("single-writer") && detail.contains("Depth")
+    ));
+
+    let view = PerspectiveView {
+        width: 128,
+        height: 96,
+        eye: [0.0, 0.0, 6.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_degrees: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    // Face z=5.3 à frente do near plane, face z=6.3 atrás da câmera:
+    // sem clipping nesta fatia, erro estruturado nomeando o corpo.
+    let crossing = SnapshotBody {
+        position: [0.0, 0.0, 5.8],
+        half_extents: [0.5, 0.5, 0.5],
+        kind: SnapshotBodyKind::Dynamic,
+    };
+    assert_eq!(
+        render_graph_vulkan(&[crossing], &view, &[], &[]),
+        Err(VulkanError::InvalidBody { index: 0 })
+    );
+}
+
+/// Depth intermediário em lavapipe: mesma caixa a duas distâncias produz
+/// cinza de depth distinto, intermediário (nem fundo 0 nem saturado 255),
+/// perto mais claro que longe e coerente com a fórmula perspectiva.
+#[test]
+fn vulkan_graph_depth_intermediate_values_two_distances() -> Result<(), Box<dyn std::error::Error>>
+{
+    if !lavapipe_required() {
+        return Ok(());
+    }
+    use engine_render::vulkan::compile_graph_shaders;
+    use engine_render::{render_graph_vulkan, PerspectiveView};
+    let work =
+        std::env::temp_dir().join(format!("engine-render-graph-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&work)?;
+    let (vs, fs) = compile_graph_shaders(&work)?;
+    // near=1/far=20: com near=0.1/far=100 o depth cola em ~1 e o cinza
+    // satura perto de 0, sem distinguir distâncias.
+    let view = PerspectiveView {
+        width: 128,
+        height: 96,
+        eye: [0.0, 0.0, 6.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y_degrees: 60.0,
+        near: 1.0,
+        far: 20.0,
+    };
+    let center_gray = |center_z: f64| -> Result<u8, Box<dyn std::error::Error>> {
+        let body = SnapshotBody {
+            position: [0.0, 0.0, center_z],
+            half_extents: [0.7, 0.7, 0.7],
+            kind: SnapshotBodyKind::Dynamic,
+        };
+        let frames = render_graph_vulkan(&[body], &view, &vs, &fs)?;
+        // Centro é a face +z da caixa nas duas distâncias.
+        assert_eq!(pixel_at(&frames.color, 64, 48), DYNAMIC_RGBA);
+        assert_eq!(pixel_at(&frames.depth, 0, 0), [0, 0, 0, 255], "fundo");
+        Ok(pixel_at(&frames.depth, 64, 48)[0])
+    };
+    let near_gray = center_gray(1.0)?; // face a 4.3 da câmera
+    let far_gray = center_gray(-4.0)?; // face a 9.3 da câmera
+                                       // Esperado pela fórmula: depth(z)=far/(far-near)*(1-near/z),
+                                       // cinza=(1-depth)*255 => z=4.3: ~49; z=9.3: ~15 (tolerância p/
+                                       // interpolação/rounding do rasterizador).
+    println!("depth cinza centro: perto {near_gray}, longe {far_gray}");
+    assert!((47..=51).contains(&near_gray), "perto: {near_gray}");
+    assert!((13..=17).contains(&far_gray), "longe: {far_gray}");
+    assert!(0 < far_gray && far_gray < near_gray && near_gray < 255);
+    let _ = std::fs::remove_dir_all(&work);
     Ok(())
 }
