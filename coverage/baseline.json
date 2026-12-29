@@ -1,14 +1,15 @@
 {
-  "total": 84.83,
+  "total": 90.72,
   "crates": {
-    "physics": 84.76,
-    "runtime": 92.42,
-    "shaders": 89.57,
-    "mcp": 84.11,
-    "core": 88.54,
-    "scene": 85.57,
-    "render": 96.5,
-    "ir": 74.51,
-    "script": 88.49
+    "core": 89.89,
+    "export": 90.9,
+    "ir": 74.63,
+    "mcp": 91.77,
+    "physics": 92.35,
+    "render": 96.96,
+    "runtime": 93.5,
+    "scene": 90.45,
+    "script": 89.91,
+    "shaders": 94.18
   }
 }
