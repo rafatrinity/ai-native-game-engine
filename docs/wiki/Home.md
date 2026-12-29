@@ -18,10 +18,11 @@
 > da Wiki — a próxima sincronização sobrescreve. (Foi assim que os diagramas
 > desta página sumiram uma vez; agora eles vivem em `docs/wiki/Home.md`.)
 
-Motor de jogos em **Rust** de alta fidelidade gráfica — **ray tracing, física
-determinística, shaders via IR único e assets PBR/glTF** — projetado para ser
-operado por **agentes de IA na nuvem**, dirigido por uma **interface web leve
-(inclusive no celular)** e capaz de exportar **jogos nativos standalone** sem
+Motor de jogos em **Rust** projetado para alta fidelidade gráfica. **Estado
+atual:** física determinística, shaders Slang via IR único, gate visual em CPU
+e operação por **agentes de IA via MCP local**. **Alvo futuro:** ray tracing
+(Vulkan RT), assets PBR/glTF, operação na nuvem dirigida por **interface web
+leve (inclusive no celular)** e exportação de **jogos nativos standalone** sem
 dependência de streaming no produto final.
 
 ---
@@ -51,7 +52,7 @@ IA e web) do **runtime final** (execução local nativa).
 1. **Base definitiva (sem retrabalho):** fronteiras entre IR declarativo, core, scripts, build workers e GPU workers nascem isoladas e versionadas.
 2. **Text-first e declarativa:** cenas, materiais, física e metadados vivem em JSON/TOML validados por schema e versionados em Git.
 3. **Criação vs. Runtime:** a nuvem existe apenas na autoria. O jogo exportado roda localmente com latência zero e sem custo contínuo de servidor.
-4. **Loop AI-Native verificável:** ferramentas estruturadas (MCP/gRPC) com telemetria determinística, passes de debug (`Albedo`, `Normal`, `Depth`, `Heatmap`) e regression gates.
+4. **Loop AI-Native verificável:** ferramentas estruturadas (MCP atual; gRPC é alvo futuro) com telemetria determinística, regression gates em CPU e passes de debug (`Albedo`, `Normal`, `Depth`, `Heatmap`) como alvo futuro.
 5. **CPU Build vs. GPU Render (alvo futuro):** compilação, shaders e compressão de texturas rodam em CPU barata; GPU workers com RT Cores são alvo futuro e entram sob demanda apenas para rendering e previews — hoje o gate visual roda em CPU.
 
 ---
@@ -62,7 +63,7 @@ IA e web) do **runtime final** (execução local nativa).
 flowchart TB
     subgraph Autoria ["Autoria na Nuvem"]
         UI["Interface Web Leve (Desktop / Celular)"]
-        AI["Agentes de IA (MCP / gRPC)"]
+        AI["Agentes de IA (MCP atual / gRPC alvo futuro)"]
         IR["IR v1 Declarativo (JSON / TOML + Schemas em Git)"]
         CPU["Build Workers (CPU)<br/>Compilação, Slang, Compressão"]
         GPU["GPU Workers — alvo futuro (RT Cores / Vulkan RT)<br/>Rendering, Previews e Passes de Debug"]
