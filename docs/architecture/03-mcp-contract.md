@@ -127,8 +127,23 @@ convenções que ele não expressa são estas, registradas na #91:
   temporário único fora do projeto (leitura não muta o projeto),
   removido ao final; deadline da compilação =
   `min(timeout_ms, 30 s, restante da chamada)`, repassado a
-  `compile_with_timeout` com identidade da toolchain conferida
-  (`SLANGC`/PATH, `SLANGC_SHA256` quando definido).
+  `compile_with_timeout` como orçamento global único (conferência de
+  identidade e compilação dividem o mesmo deadline absoluto; a
+  compilação recebe só o restante) com identidade da toolchain
+  conferida (`SLANGC`/PATH, `SLANGC_SHA256` quando definido). Saídas
+  do compilador têm tetos próprios (SPIR-V 16 MiB, reflexão 4 MiB)
+  com diagnóstico estruturado acima deles.
+- **Modelo de ameaça (mutação concorrente):** o servidor local é
+  single-writer sem lock entre processos (ver limites do servidor
+  local). Mutação concorrente do workspace durante uma chamada — outro
+  processo trocando arquivo ou criando symlink entre a validação do
+  caminho e a leitura/compilação (janela TOCTOU) — está **fora do
+  modelo de ameaça**: as garantias de contenção/sem-symlink valem para
+  o estado do projeto estável durante a chamada, como nas demais
+  leituras e na escrita do `scene_patch`. Quem roda outro processo
+  mutando o projeto em paralelo assume essa janela; fechá-la exigiria
+  lock inter-processo ou abertura por descritor com `openat2`, decisão
+  de arquitetura própria, não desta fatia.
 
 ## Construção única de mundo (issue #68, fatia 2)
 

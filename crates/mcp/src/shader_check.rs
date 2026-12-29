@@ -22,7 +22,13 @@
 //! projeto), removido ao final, com deadline
 //! `min(timeout_ms, 30 s, restante da chamada)` repassado a
 //! `engine_shaders::compile_with_timeout`, que resolve `SLANGC`/PATH e
-//! confere a identidade da toolchain pinada.
+//! confere a identidade da toolchain pinada sob o mesmo orçamento.
+//!
+//! Modelo de ameaça: servidor local single-writer, sem lock entre
+//! processos; mutação concorrente do workspace durante a chamada
+//! (trocar arquivo/symlink entre validação e leitura — janela TOCTOU)
+//! está fora do modelo, como nas demais leituras e no `scene_patch`
+//! (contrato em `docs/architecture/03-mcp-contract.md`).
 
 use std::fs;
 use std::io::Read;

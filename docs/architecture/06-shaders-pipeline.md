@@ -17,8 +17,11 @@ com validador em `engine-export`; não é coberta aqui.
   `sha256sum --check` no job de CI. Divergência é
   `SHADER_TOOLCHAIN_CHECKSUM`, nunca aviso ignorável.
 - O binário é localizado via `SLANGC` ou PATH. Ausência é
-  `SHADER_TOOLCHAIN_MISSING`; não há fallback silencioso para outra
-  versão ou compilador.
+  `SHADER_TOOLCHAIN_MISSING`, falta de permissão de execução é
+  `SHADER_TOOLCHAIN_NOT_EXECUTABLE` e outra falha ao executar é
+  `SHADER_TOOLCHAIN_SPAWN_FAILED` — diagnósticos distintos porque a
+  correção de cada um é distinta. Não há fallback silencioso para
+  outra versão ou compilador.
 
 ## Identidade do executável
 
@@ -40,10 +43,14 @@ conferência sem cache. `compile_with_toolchain` recebe executável e teto
 explícitos e não lê o ambiente (sem `SLANGC_SHA256`), mas compartilha o
 cache por caminho. `compile_with_timeout` (fatia 1 da #91) é a API
 mínima do consumidor MCP: toolchain do ambiente (`SLANGC`/PATH,
-`SLANGC_SHA256` valendo) com teto explícito aplicado à conferência de
-identidade e à compilação — o `shader_check` repassa
+`SLANGC_SHA256` valendo) com teto explícito — o `shader_check` repassa
 `min(timeout_ms, 30 s, restante da chamada)` sem resolver o executável
-por fora.
+por fora. Nas duas APIs de compilação o teto é **orçamento global
+único** (#92): um deadline absoluto monotônico nasce na entrada, a
+conferência de identidade consome dele e a compilação recebe só o
+restante recalculado — verify lento não ganha teto novo para compilar,
+e orçamento esgotado antes de uma etapa é `SHADER_COMPILE_TIMEOUT`
+sem executar a etapa.
 
 ## Compilação
 
@@ -79,6 +86,12 @@ por fora.
   deadlock de pipe, com orçamento de 1 MiB acumulados por stream:
   excedente continua sendo drenado e descartado, com marcador de
   truncamento anexado. O teto limita duração e volume em memória.
+- Saídas com tetos explícitos (#92): SPIR-V até `MAX_SPIRV_BYTES`
+  (16 MiB, `SHADER_SPIRV_TOO_LARGE` acima) e JSON de reflexão até
+  `MAX_REFLECTION_BYTES` (4 MiB, `SHADER_REFLECTION_TOO_LARGE` acima),
+  conferidos por tamanho antes da leitura e por leitura limitada a
+  teto + 1 byte — compilador que produz saída gigante é diagnóstico
+  estruturado, nunca alocação sem limite nem truncamento silencioso.
 - Saída: SPIR-V, `spirv_hash` (`sha256:<hex>`) e bindings refletidos
   ordenados por slot, cada um com `kind` do Slang e `base_shape`
   (`type.baseShape` da reflexão, quando emitido — é o que distingue
@@ -128,7 +141,11 @@ explícita de contrato.
 
 | Código | Significado |
 | --- | --- |
-| `SHADER_TOOLCHAIN_MISSING` | `slangc` não encontrado/não executável |
+| `SHADER_TOOLCHAIN_MISSING` | `slangc` não encontrado |
+| `SHADER_TOOLCHAIN_NOT_EXECUTABLE` | `slangc` presente sem permissão de leitura/execução |
+| `SHADER_TOOLCHAIN_SPAWN_FAILED` | outra falha ao executar o `slangc` |
+| `SHADER_SPIRV_TOO_LARGE` | SPIR-V acima de `MAX_SPIRV_BYTES` (16 MiB) |
+| `SHADER_REFLECTION_TOO_LARGE` | reflexão acima de `MAX_REFLECTION_BYTES` (4 MiB) |
 | `SHADER_TOOLCHAIN_VERSION` | `-version` não contém a versão pinada |
 | `SHADER_TOOLCHAIN_CHECKSUM` | SHA-256 do tarball ou do binário divergente |
 | `SHADER_INCLUDE_FORBIDDEN` | `#include` fora da raiz ou malformado |

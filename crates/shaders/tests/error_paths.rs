@@ -87,14 +87,14 @@ fn toolchain_at_error_paths_are_structured() {
         "diretório deveria ser SHADER_IO: {err:?}"
     );
 
-    // Arquivo presente mas não executável: spawn falha e o diagnóstico
-    // é toolchain não executável.
+    // Arquivo presente mas não executável: spawn falha com diagnóstico
+    // próprio (#92) — falta de permissão não é ausência.
     let not_exec = dir.join("slangc-sem-x");
     assert!(std::fs::write(&not_exec, b"#!/bin/sh\necho oi\n").is_ok());
     let err = verify_toolchain_at(&not_exec, None, Duration::from_secs(5));
     assert!(
-        matches!(&err, Err(e) if e.code == "SHADER_TOOLCHAIN_MISSING"),
-        "não executável deveria ser MISSING: {err:?}"
+        matches!(&err, Err(e) if e.code == "SHADER_TOOLCHAIN_NOT_EXECUTABLE"),
+        "não executável deveria ser NOT_EXECUTABLE: {err:?}"
     );
 
     // `-version` que dorme além do teto: timeout estruturado com o
