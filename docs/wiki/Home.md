@@ -1,6 +1,6 @@
 # AI-Native Cloud Game Engine — Wiki
 
-![status](https://img.shields.io/badge/status-M1_em_andamento-orange)
+![status](https://img.shields.io/badge/status-C0_e_C1_fechados-green)
 ![core](https://img.shields.io/badge/core-Rust-000000?logo=rust)
 ![IR](https://img.shields.io/badge/IR-v1_(JSON%2FTOML)-blue)
 ![shaders](https://img.shields.io/badge/shaders-Slang-6f42c1)
@@ -8,10 +8,11 @@
 ![AI](https://img.shields.io/badge/AI-MCP_%2F_gRPC-0e7490)
 
 > [!IMPORTANT]
-> **Status atual:** M0 concluído — schemas do IR v1 e contrato MCP v1
-> congelados, ADRs 0001–0009 e gates mecânicos de CI ativos. M1 em andamento:
-> `engine-ir` já implementado (parser, validação e migrações, zero I/O); as
-> demais crates do workspace ainda são fronteiras/stubs.
+> **Status atual:** C0 e C1 fechados — loop vertical só-MCP provado (#69)
+> e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com
+> 10 crates implementadas (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`), ADRs 0001–0011 e gates mecânicos de CI ativos.
+> Contrato MCP v1 com 9 ferramentas declaradas, 5 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`)
+> e 4 declaradas sem implementação (`shader_check`, `render_capture`, `regression_diff`, `export_build`).
 > **Fonte da verdade:** esta Wiki é sincronizada automaticamente a partir de
 > `docs/` na branch `main`. Não edite páginas diretamente pela interface web
 > da Wiki — a próxima sincronização sobrescreve. (Foi assim que os diagramas
@@ -90,7 +91,7 @@ dependências entre as crates estão em
 
 ```mermaid
 flowchart LR
-    M0["M0 ✓<br/>Governança, Arquitetura<br/>& Contratos (IR v1, MCP v1)"] --> M1["M1 (atual)<br/>Fundação do Motor &<br/>Simulação Headless"]
+    M0["M0 ✓<br/>Governança, Arquitetura<br/>& Contratos (IR v1, MCP v1)"] --> M1["M1<br/>Fundação do Motor &<br/>Simulação Headless"]
     M1 --> M2["M2<br/>Interface Nativa de IA<br/>(MCP, Hot-Reload, Gates)"]
     M2 --> M3["M3<br/>Pipeline Gráfico<br/>(Slang, Vulkan RT, PBR/glTF)"]
     M3 --> M4["M4<br/>Exportador Nativo<br/>Multiplataforma"]
@@ -110,8 +111,12 @@ Wiki:
 | [[Visão geral da arquitetura\|architecture-00-overview]] | `docs/architecture/00-overview.md` | Arquitetura alvo, camadas, diagramas e fronteiras entre crates |
 | [[IR e schemas\|architecture-01-ir-and-schemas]] | `docs/architecture/01-ir-and-schemas.md` | IR v1 versionado e validação |
 | [[Escala futura e prontidão\|architecture-02-future-scale-and-readiness]] | `docs/architecture/02-future-scale-and-readiness.md` | Projeção de maturidade e prevenção de retrabalho |
-| [[Contrato MCP\|architecture-03-mcp-contract]] | `docs/architecture/03-mcp-contract.md` | Contrato MCP v1: 7 ferramentas e erros estruturados |
-| ADRs (na barra lateral, prefixo `adr-`) | `docs/adr/` | Registros de Decisão Arquitetural 0001–0009 |
+| [[Contrato MCP\|architecture-03-mcp-contract]] | `docs/architecture/03-mcp-contract.md` | Contrato MCP v1: 9 ferramentas, 5 implementadas |
+| [[Determinismo\|architecture-04-determinism-policy]] | `docs/architecture/04-determinism-policy.md` | Política de determinismo |
+| [[Artefatos\|architecture-05-artifact-contract]] | `docs/architecture/05-artifact-contract.md` | Contrato de artefatos |
+| [[Shaders\|architecture-06-shaders-pipeline]] | `docs/architecture/06-shaders-pipeline.md` | Pipeline de shaders Slang |
+| [[Gate visual\|architecture-07-visual-gate]] | `docs/architecture/07-visual-gate.md` | Gate visual e golden frame do C1 |
+| ADRs (na barra lateral, prefixo `adr-`) | `docs/adr/` | Registros de Decisão Arquitetural 0001–0011 |
 | [[Processo Scrum e fluxo no GitHub\|process-scrum-and-github-workflow]] | `docs/process/scrum-and-github-workflow.md` | Scrum, Milestones, Labels, Projects e DoD |
 
 ---

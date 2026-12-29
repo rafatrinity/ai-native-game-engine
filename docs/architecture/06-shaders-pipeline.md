@@ -3,8 +3,8 @@
 Crate: `crates/shaders` (`engine-shaders`). Origem: fatia 1 da #10;
 hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27).
 A fatia 3 da #71 (isolamento de build de código gerado por IA e
-autenticidade de artefatos como gate do M5) fica para depois do C0 e
-não é coberta aqui.
+autenticidade de artefatos como gate do M5) foi entregue no ADR 0011
+com validador em `engine-export`; não é coberta aqui.
 
 ## Toolchain pinada
 

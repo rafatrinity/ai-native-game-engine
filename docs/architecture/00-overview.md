@@ -52,7 +52,7 @@ localmente, sem streaming e sem custo contínuo de servidor; streaming
 
 ## Fronteiras Permanentes (Crates)
 
-Workspace Rust atual — 8 crates. A seta `A --> B` significa **A depende de
+Workspace Rust atual — 10 crates. A seta `A --> B` significa **A depende de
 B**. A direção das dependências é imposta mecanicamente pelo gate
 `policy-and-scope` no CI: o núcleo (`ir`, `core`, `physics`, `scene`) não
 conhece nuvem, renderização nem MCP, e `runtime`/`export` não dependem de
@@ -71,12 +71,14 @@ flowchart TB
     end
 
     subgraph Apresentacao ["Apresentação"]
-        RENDER["engine-render<br/>crates/render<br/>Slang, PBR, Vulkan RT, passes de debug"]
+        RENDER["engine-render<br/>crates/render<br/>Gate visual CPU, raster e PNG"]
+        SHADERS["engine-shaders<br/>crates/shaders<br/>Slang pinado, checksum e reflexão"]
     end
 
     subgraph Entrega ["Entrega"]
         RUNTIME["engine-runtime<br/>crates/runtime<br/>Runtime nativo standalone"]
-        MCP["engine-mcp<br/>crates/mcp<br/>Servidor MCP/gRPC p/ agentes"]
+        MCP["engine-mcp<br/>crates/mcp<br/>Servidor MCP stdio p/ agentes"]
+        SCRIPT["engine-script<br/>crates/script<br/>Sandbox WASM Wasmtime"]
         EXPORT["engine-export<br/>crates/export<br/>Empacotamento standalone"]
     end
 
@@ -88,20 +90,24 @@ flowchart TB
     RENDER --> IR
     RENDER --> SCENE
     RUNTIME --> CORE
-    RUNTIME --> IR
     RUNTIME --> PHYSICS
     RUNTIME --> SCENE
-    RUNTIME --> RENDER
+    RUNTIME --> SCRIPT
+    MCP --> CORE
     MCP --> IR
-    MCP --> RUNTIME
+    MCP --> PHYSICS
+    MCP --> SCENE
     EXPORT --> IR
     EXPORT --> RUNTIME
 ```
 
-Estado: `engine-ir` implementado no M1 (parser JSON/TOML, validação contra
-os schemas congelados do IR v1, regras semânticas multi-cena e migrações
-forward-only). As demais crates existem como fronteiras declaradas no
-workspace (stubs), a serem implementadas milestone a milestone.
+Estado: as 10 crates têm implementação e testes. C0 fechado (#69): loop
+vertical só-MCP com leitura de cena, patch, simulação com paridade
+MCP×runtime e script WASM no runtime. C1 fechado (#70): colisão mínima
+dinâmico×estático, gate visual por janela/canal e golden PNG em CPU.
+Contrato MCP v1 com 9 ferramentas declaradas e 5 implementadas
+(`project_validate`, `physics_step`, `scene_get`, `entity_list`,
+`scene_patch`) e 4 declaradas sem implementação (`shader_check`, `render_capture`, `regression_diff`, `export_build`); ADRs 0001–0011.
 
 A política de fronteiras entre crates (arestas proibidas e isolamento do
 núcleo) tem fonte única em `architecture/crate-boundaries.json`, lida pelo
@@ -115,7 +121,6 @@ teste de arquitetura Rust e pelo verificador Python do CI
 flowchart LR
     subgraph Planejados ["Planejados — fronteiras reservadas"]
         ASSETS["engine-assets<br/>glTF 2.0, KTX2/BC7/ASTC,<br/>cache por hash e .pak — M3"]
-        SHADERS["engine-shaders<br/>Slang → SPIR-V/DXIL/MSL<br/>+ reflexão de bindings — M3"]
         AUDIO["engine-audio<br/>Áudio espacial — M6"]
         STREAM["engine-stream<br/>NVENC + WebRTC opcional<br/>(fora do runtime final) — M6"]
         CLI["engine-cli<br/>Entrada headless única<br/>(CI, agentes e humanos) — M1"]
@@ -129,9 +134,10 @@ flowchart LR
 - `crates/core` (`engine-core`): tipos base, matemática determinística e RNG com seed explícita.
 - `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização; colisão mínima dinâmico×estático AABB (#70), forma fora do hash canônico.
 - `crates/scene` (`engine-scene`): scene graph e componentes declarativos.
-- `crates/render` (`engine-render`): shaders/Slang, PBR, Vulkan RT (`VK_KHR_ray_tracing_pipeline`), passes de debug e denoiser.
+- `crates/render` (`engine-render`): gate visual CPU (SSIM por janela/canal, baseline v2), rasterização ortográfica determinística e PNG próprio para golden frame (#70). Vulkan RT/PBR são alvo futuro, ainda sem renderer GPU.
+- `crates/shaders` (`engine-shaders`): pipeline Slang com toolchain pinada e checksum verificado, compilação com timeout/include restrito e reflexão de bindings; Slang real exercitado no CI (#71).
 - `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP; script WASM opcional via `engine-script`, impulsos aplicados ao mundo candidato antes da integração, tick transacional (falha de hook/script/física descarta o candidato e restaura a instância do script por reinstanciação + replay dos ticks confirmados, com histórico limitado por teto de contextos/posições; rollback sem restauração integral garantida — falha de replay ou histórico truncado — marca o script inválido com erro explícito até attach/reload válido, nunca continuação silenciosa).
-- `crates/mcp` (`engine-mcp`): servidor MCP/gRPC para autoria por agentes na nuvem.
+- `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 5 ferramentas implementadas de 9 declaradas no contrato v1, sem depender de `engine-runtime` em produção.
 - `crates/export` (`engine-export`): pipeline IR → binário nativo standalone; validador local do template de crate gerado por IA (`validate_generated_crate`, ADR 0011) — sem `build.rs`/proc-macro, dependências só vendorizadas, sem `[patch]`/`links`, fail-closed. É pré-requisito do M5: nenhum build de código gerado roda em worker cloud sem esse template validado, isolamento forte (gVisor/microVM, sem rede/segredos, limites duros, FS descartável) e o gate de autenticidade/proveniência (identidade do produtor, integridade, vínculo fonte→artefato, assinatura verificada antes de aceitar; hash sozinho identifica, não autentica).
 - `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009) com binding `engine_v1` (tick/posições/impulsos) integrado ao `engine-runtime` (fatia 2 da #69). Ver [README](../../crates/script/README.md).
-- Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-shaders` (Slang → SPIR-V/DXIL/MSL), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).
+- Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).

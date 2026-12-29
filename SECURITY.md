@@ -8,8 +8,9 @@ detalhes de vulnerabilidade, credenciais ou dados sensíveis.
 
 ## Escopo e estado atual
 
-O projeto está em fase de arquitetura e contratos: workspace Rust com crates
-ainda sem código de produção, workflows de CI e documentação. Relatos sobre
+O projeto é pré-1.0, sem consumidores externos conhecidos: workspace Rust
+com 10 crates implementadas (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`) (C0/C1 fechados), workflows de CI e
+documentação. Relatos sobre
 os workflows (`.github/workflows/`), os gates de CI e a configuração do
 repositório são bem-vindos pelo canal privado acima.
 

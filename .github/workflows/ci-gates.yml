@@ -168,6 +168,7 @@ jobs:
       - name: Crate boundaries (single-source policy, issue 72)
         run: |
           python3 .github/scripts/architecture_policy.py
+          python3 .github/scripts/docs_facts.py
           python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
   rust-checks:
