@@ -337,16 +337,39 @@ pub(super) fn write_artifact(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(super::io_error(e)),
     }
-    let temp = parent.join(format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        NONCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(super::io_error)?;
+    // REV-003: temporário sempre com create_new (nunca trunca
+    // arquivo preexistente, que pode ser asset do projeto plantado
+    // no caminho previsível); em colisão, tenta nome único com
+    // contador atômico até o teto de tentativas. Só o temp criado
+    // por esta chamada é removido em falha.
+    let pid = std::process::id();
+    let mut created = None;
+    for attempt in 0..128_u64 {
+        let candidate = if attempt == 0 {
+            parent.join(format!(".{name}.tmp-{pid}"))
+        } else {
+            let unique = NONCE.fetch_add(1, Ordering::Relaxed);
+            parent.join(format!(".{name}.tmp-{pid}-{unique}"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(super::io_error(error)),
+        }
+    }
+    let (temp, mut file) = created.ok_or_else(|| {
+        super::io_error(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "sem nome temporário livre após 128 tentativas",
+        ))
+    })?;
     // Escrita em blocos com checkpoint de deadline entre eles;
     // checkpoint imediatamente antes do sync_all (deadline vencido
     // durante a escrita não sincroniza nem renomeia: o temporário é

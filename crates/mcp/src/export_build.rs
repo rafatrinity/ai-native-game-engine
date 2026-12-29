@@ -475,6 +475,47 @@ mod tests {
     }
 
     #[test]
+    fn export_never_truncates_preexisting_temp_files() {
+        // REV-003 (lado MCP): arquivo preexistente no caminho
+        // previsível do temporário do executável e do game.pak nunca
+        // é truncado; a escrita cria temp exclusivo (create_new) e
+        // tenta outro nome em colisão, preservando os originais byte
+        // a byte e concluindo o export.
+        let fixture = Fixture::new();
+        let player = fixture.fake_player();
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        let pid = std::process::id();
+        let pak_temp = dist.join(format!(".game.pak.tmp-{pid}"));
+        let exe_temp = dist.join(format!(".demo.tmp-{pid}"));
+        assert!(fs::write(&pak_temp, b"ORIGINAL-PAK-TEMP").is_ok());
+        assert!(fs::write(&exe_temp, b"ORIGINAL-EXE-TEMP").is_ok());
+        let deadline = Deadline::from_request(&json!({}));
+        let response = with_player_env(Some(&player), || {
+            export_build(
+                &fixture.request("unit-export-3001", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        });
+        assert!(response.is_ok(), "{response:?}");
+        assert_eq!(
+            fs::read(&pak_temp).unwrap_or_default(),
+            b"ORIGINAL-PAK-TEMP",
+            "temp do pak preservado byte a byte"
+        );
+        assert_eq!(
+            fs::read(&exe_temp).unwrap_or_default(),
+            b"ORIGINAL-EXE-TEMP",
+            "temp do executável preservado byte a byte"
+        );
+        assert_eq!(
+            fs::read(dist.join("demo")).unwrap_or_default(),
+            b"FAKE-PLAYER"
+        );
+        assert!(dist.join("game.pak").exists());
+    }
+
+    #[test]
     fn export_guards_fail_structured() {
         let fixture = Fixture::new();
         let player = fixture.fake_player();

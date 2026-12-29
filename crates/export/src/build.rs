@@ -269,6 +269,42 @@ pub fn pack_project(
     Ok((write_pak(&entries)?, packed_files))
 }
 
+/// Cria o temporário da escrita atômica sem nunca truncar arquivo
+/// preexistente (REV-003): `create_new(true)` em todas as tentativas;
+/// em colisão com o nome previsível `.{nome}.tmp-{pid}` (que pode ser
+/// um asset empacotado plantado nesse caminho), tenta nomes únicos
+/// com contador atômico do processo até o teto de tentativas. Só o
+/// arquivo criado por esta chamada é devolvido — e só ele é removido
+/// em caso de falha.
+fn create_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, fs::File), ExportError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for attempt in 0..128_u64 {
+        let temp = if attempt == 0 {
+            parent.join(format!(".{file_name}.tmp-{pid}"))
+        } else {
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            parent.join(format!(".{file_name}.tmp-{pid}-{unique}"))
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(ExportError::Io {
+        message: format!(
+            "Sem nome temporário livre para {file_name} em {} após 128 tentativas.",
+            parent.display()
+        ),
+    })
+}
+
 fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<(), ExportError> {
     let parent = path.parent().ok_or_else(|| ExportError::Io {
         message: format!("Saída sem diretório pai: {}", path.display()),
@@ -278,9 +314,8 @@ fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<(), Expor
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "artifact".to_owned());
-    let temp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let (temp, mut file) = create_temp_file(parent, &file_name)?;
     let result = (|| -> Result<(), ExportError> {
-        let mut file = fs::File::create(&temp).map_err(io)?;
         file.write_all(bytes).map_err(io)?;
         file.sync_all().map_err(io)?;
         drop(file);
@@ -725,6 +760,41 @@ mod tests {
             "asset original preservado"
         );
         assert!(!output.exists(), "executável não escrito");
+    }
+
+    #[test]
+    fn preexisting_temp_files_are_never_truncated() {
+        // REV-003: o temporário previsível `.{nome}.tmp-{pid}` aberto
+        // com truncamento destruía arquivo preexistente nesse caminho
+        // (inclusive asset empacotado). A escrita deve criar o temp
+        // com create_new e, em colisão, tentar outro nome — os
+        // arquivos plantados nos caminhos previsíveis do executável e
+        // do game.pak sobrevivem byte a byte e o export sucede.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        let pid = std::process::id();
+        let pak_temp = dist.join(format!(".game.pak.tmp-{pid}"));
+        let exe_temp = dist.join(format!(".demo.tmp-{pid}"));
+        assert!(fs::write(&pak_temp, b"ORIGINAL-PAK-TEMP").is_ok());
+        assert!(fs::write(&exe_temp, b"ORIGINAL-EXE-TEMP").is_ok());
+        let output = dist.join("demo");
+        let report = export_project(&fixture.root, &player, &output);
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(
+            fs::read(&pak_temp).unwrap_or_default(),
+            b"ORIGINAL-PAK-TEMP",
+            "temp do pak preservado byte a byte"
+        );
+        assert_eq!(
+            fs::read(&exe_temp).unwrap_or_default(),
+            b"ORIGINAL-EXE-TEMP",
+            "temp do executável preservado byte a byte"
+        );
+        assert_eq!(fs::read(&output).unwrap_or_default(), b"PLAYER-BYTES");
+        assert!(dist.join("game.pak").exists());
     }
 
     #[test]
