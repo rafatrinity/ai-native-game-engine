@@ -220,9 +220,14 @@ ele não expressa são estas:
   ferramenta pelo mesmo caminho das leituras (`SCENE_NOT_FOUND` e os
   códigos de projeto existentes), antes de qualquer escrita. Deadline
   efetivo `min(timeout_ms, 30 s, restante da chamada)`, checado
-  cooperativamente na carga, na coleta de corpos e ao redor de
-  raster/encode/escrita; o raster em si é uma unidade limitada pelo
-  teto de trabalho, não interrompível no meio.
+  cooperativamente na carga, na coleta de corpos e **dentro** do
+  raster e do encode via checkpoints de `engine-render`
+  (`rasterize_ortho_cancellable`/`encode_png_cancellable`, blocos de
+  linhas/corpos e de bytes; o núcleo não lê relógio). Deadline
+  vencido no meio é `INTERNAL_TIMEOUT` sem artefato. A escrita grava
+  em blocos com checkpoint entre eles; só o `sync_all` final e o
+  `rename` são unidades não-interrompíveis, com checkpoint
+  imediatamente antes do `rename`.
 - **Modelo de ameaça (mutação concorrente):** o mesmo do
   `shader_check`/`scene_patch`: servidor local single-writer sem lock
   entre processos; outro processo trocando diretório/arquivo por

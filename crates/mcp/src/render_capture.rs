@@ -37,9 +37,13 @@
 //! trabalho de raster de até [`MAX_RASTER_WORK`] pixel-corpos e PNG de
 //! até [`MAX_PNG_BYTES`] bytes, todos com erro estruturado estável. O
 //! deadline efetivo é `min(timeout_ms, 30 s, restante da chamada)`,
-//! checado cooperativamente na carga, na coleta de corpos e ao redor do
-//! raster/encode/escrita (o raster em si é uma unidade limitada pelo
-//! teto de trabalho, não interrompível no meio).
+//! checado cooperativamente na carga, na coleta de corpos e **dentro**
+//! do raster e do encode via checkpoints de `engine-render` (blocos de
+//! linhas/corpos e de bytes; o núcleo não lê relógio, quem decide é o
+//! checkpoint ligado ao deadline). A escrita grava em blocos com
+//! checkpoint entre eles; só o `sync_all` final e o `rename` são
+//! unidades não-interrompíveis (documentado), com checkpoint
+//! imediatamente antes do `rename` — deadline vencido não renomeia.
 //!
 //! Modelo de ameaça: servidor local single-writer, sem lock entre
 //! processos; mutação concorrente do workspace durante a chamada (trocar
@@ -54,7 +58,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_physics::sha256_prefixed;
-use engine_render::{encode_png, rasterize_ortho, OrthoView, SnapshotBody, SnapshotBodyKind};
+use engine_render::{
+    encode_png_cancellable, rasterize_ortho_cancellable, OrthoView, PngError, RasterError,
+    SnapshotBody, SnapshotBodyKind,
+};
 use serde_json::{json, Value};
 
 use super::{load_project, shape_half_extents, Clock, Deadline, ToolError, DEFAULT_TIMEOUT};
@@ -300,10 +307,21 @@ fn write_artifact(
         .create_new(true)
         .open(&temp)
         .map_err(super::io_error)?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(super::io_error);
+    // Escrita em blocos com checkpoint de deadline entre eles; o
+    // sync_all final é a unidade não-interrompível (documentada no
+    // módulo), seguida de checkpoint antes do rename abaixo.
+    let mut result: Result<(), ToolError> = Ok(());
+    for block in bytes.chunks(256 * 1024) {
+        if let Err(error) = deadline.check() {
+            result = Err(error);
+            break;
+        }
+        if let Err(error) = file.write_all(block) {
+            result = Err(super::io_error(error));
+            break;
+        }
+    }
+    let result = result.and_then(|()| file.sync_all().map_err(super::io_error));
     drop(file);
     let result = result.and_then(|()| {
         deadline.check()?;
@@ -361,6 +379,20 @@ fn check_png_size(len: usize) -> Result<(), ToolError> {
         .pointer("/resolution"));
     }
     Ok(())
+}
+
+/// Erro de timeout da chamada para cancelamento por checkpoint: reusa o
+/// `check` do deadline (que já venceu); se ele ainda não venceu por
+/// corrida de relógio, o timeout é reportado do mesmo jeito.
+fn deadline_error(deadline: &Deadline) -> ToolError {
+    match deadline.check() {
+        Err(error) => error,
+        Ok(()) => ToolError::new(
+            "INTERNAL_TIMEOUT",
+            "A chamada excedeu o deadline e foi cancelada durante a captura.",
+            Some("Reduza a resolução ou aumente timeout_ms."),
+        ),
+    }
 }
 
 pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
@@ -670,7 +702,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         }
         let bodies: Vec<SnapshotBody> = collected.into_iter().map(|c| c.body).collect();
         deadline.check()?;
-        let frame_image = rasterize_ortho(
+        let frame_image = match rasterize_ortho_cancellable(
             &bodies,
             OrthoView {
                 width,
@@ -678,14 +710,21 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 pixels_per_meter: f64::from(height) / VIEW_HEIGHT_METERS,
                 center: [camera_position[0], camera_position[1]],
             },
-        )
-        .map_err(|error| {
-            ToolError::new(
-                "RENDER_RASTER_FAILED",
-                error.to_string(),
-                Some("Reporte como bug do servidor MCP se a cena é válida."),
-            )
-        })?;
+            &mut || deadline.check().is_ok(),
+        ) {
+            Ok(frame) => frame,
+            // Cancelado pelo checkpoint = deadline vencido no meio do
+            // raster: o erro é o de timeout da chamada, não falha de
+            // raster.
+            Err(RasterError::Cancelled) => return Err(deadline_error(deadline)),
+            Err(error) => {
+                return Err(ToolError::new(
+                    "RENDER_RASTER_FAILED",
+                    error.to_string(),
+                    Some("Reporte como bug do servidor MCP se a cena é válida."),
+                ))
+            }
+        };
         deadline.check()?;
         if let Some(warning) = black_frame_diagnostic(&frame_image, &scene_path) {
             black_frame = true;
@@ -693,13 +732,17 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         } else {
             black_frame = false;
         }
-        let png = encode_png(&frame_image).map_err(|error| {
-            ToolError::new(
-                "RENDER_ENCODE_FAILED",
-                error.to_string(),
-                Some("Reporte como bug do servidor MCP se a cena é válida."),
-            )
-        })?;
+        let png = match encode_png_cancellable(&frame_image, &mut || deadline.check().is_ok()) {
+            Ok(png) => png,
+            Err(PngError::Cancelled) => return Err(deadline_error(deadline)),
+            Err(error) => {
+                return Err(ToolError::new(
+                    "RENDER_ENCODE_FAILED",
+                    error.to_string(),
+                    Some("Reporte como bug do servidor MCP se a cena é válida."),
+                ))
+            }
+        };
         check_png_size(png.len())?;
         deadline.check()?;
         let sha256 = sha256_prefixed(&png);
@@ -1024,6 +1067,33 @@ mod tests {
             error.map(|e| e.code.to_string()),
             Some("INTERNAL_TIMEOUT".to_owned())
         );
+    }
+
+    #[test]
+    fn deadline_expiring_during_long_raster_cancels_capture() {
+        // B1: calibra as checagens de uma captura pequena completa; com
+        // esse orçamento numa captura grande (prefixo idêntico até o
+        // raster), o deadline vence dentro do raster/encode via
+        // checkpoint — INTERNAL_TIMEOUT e nenhum artefato novo.
+        let fixture = Fixture::new();
+        let (calibration, successes) = Deadline::counting(None);
+        assert!(render_capture(&fixture.request(json!({})), &calibration).is_ok());
+        let complete_checks = successes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(complete_checks > 0);
+        let artifacts = fixture.root.join("artifacts/render");
+        let before = fs::read_dir(&artifacts).map_or(0, Iterator::count);
+
+        let (mid_raster, _) = Deadline::counting(Some(complete_checks));
+        let error = render_capture(
+            &fixture.request(json!({ "resolution": { "width": 2048, "height": 2048 } })),
+            &mid_raster,
+        )
+        .err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("INTERNAL_TIMEOUT".to_owned())
+        );
+        assert_eq!(fs::read_dir(&artifacts).map_or(0, Iterator::count), before);
     }
 
     #[test]

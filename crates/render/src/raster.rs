@@ -64,6 +64,9 @@ pub enum RasterError {
     },
     /// Escala ou centro não-finito, ou escala `<= 0`.
     InvalidView,
+    /// Checkpoint cooperativo pediu interrupção (deadline do chamador);
+    /// nenhum frame parcial é devolvido.
+    Cancelled,
     /// Corpo com posição/meia-extensão não-finita ou meia-extensão negativa.
     InvalidBody {
         /// Índice do corpo na entrada.
@@ -78,6 +81,7 @@ impl std::fmt::Display for RasterError {
                 write!(f, "raster: dimensões inválidas {width}x{height}")
             }
             Self::InvalidView => write!(f, "raster: vista inválida (escala/centro)"),
+            Self::Cancelled => write!(f, "raster: cancelado por checkpoint"),
             Self::InvalidBody { index } => write!(f, "raster: corpo {index} inválido"),
         }
     }
@@ -94,6 +98,24 @@ impl std::error::Error for RasterError {}
 pub fn rasterize_ortho(
     bodies: &[SnapshotBody],
     view: OrthoView,
+) -> Result<Rgba8Frame, RasterError> {
+    rasterize_ortho_cancellable(bodies, view, &mut || true)
+}
+
+/// Como [`rasterize_ortho`], mas consultando `checkpoint` cooperativamente
+/// durante o trabalho (preenchimento de fundo em blocos, validação e
+/// pintura por corpo/blocos de linhas): retornar `false` interrompe com
+/// [`RasterError::Cancelled`], sem frame parcial. É como o chamador impõe
+/// deadline sem o núcleo ler relógio — quem decide é o checkpoint. Sem
+/// cancelamento, a saída é byte a byte a de [`rasterize_ortho`].
+///
+/// # Errors
+/// [`RasterError`] em vista/corpo inválido, dimensão com overflow ou
+/// cancelamento pelo checkpoint.
+pub fn rasterize_ortho_cancellable(
+    bodies: &[SnapshotBody],
+    view: OrthoView,
+    checkpoint: &mut dyn FnMut() -> bool,
 ) -> Result<Rgba8Frame, RasterError> {
     // Mesmo teto do PNG (2^31-1 por eixo): frame maior nem codificaria, e
     // rejeitar aqui evita alocação hostil antes do checked_mul do buffer.
@@ -115,6 +137,9 @@ pub fn rasterize_ortho(
         return Err(RasterError::InvalidView);
     }
     for (index, body) in bodies.iter().enumerate() {
+        if index % 1024 == 0 && !checkpoint() {
+            return Err(RasterError::Cancelled);
+        }
         let valid = body.position.iter().all(|v| v.is_finite())
             && body.half_extents.iter().all(|v| v.is_finite() && *v >= 0.0);
         if !valid {
@@ -129,12 +154,20 @@ pub fn rasterize_ortho(
             height: view.height,
         })?;
     let mut pixels = vec![0u8; len];
-    for chunk in pixels.as_chunks_mut::<4>().0 {
-        chunk.copy_from_slice(&BACKGROUND_RGBA);
+    for block in pixels.chunks_mut(256 * 1024) {
+        if !checkpoint() {
+            return Err(RasterError::Cancelled);
+        }
+        for chunk in block.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&BACKGROUND_RGBA);
+        }
     }
     let (width, height) = (view.width as usize, view.height as usize);
     let scale = view.pixels_per_meter;
     for body in bodies {
+        if !checkpoint() {
+            return Err(RasterError::Cancelled);
+        }
         let color = match body.kind {
             SnapshotBodyKind::Dynamic => DYNAMIC_RGBA,
             SnapshotBodyKind::Static => STATIC_RGBA,
@@ -148,6 +181,9 @@ pub fn rasterize_ortho(
             body.position[1] + body.half_extents[1],
         );
         for row in 0..height {
+            if row % 16 == 0 && !checkpoint() {
+                return Err(RasterError::Cancelled);
+            }
             // Centro do pixel em coordenadas de mundo (y para cima).
             let world_y = view.center[1] + (height as f64 / 2.0 - row as f64 - 0.5) / scale;
             if world_y < min_y || world_y > max_y {
