@@ -210,6 +210,27 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         )
         .pointer("/output_path"));
     }
+    // REV-001: executável e pacote são arquivos distintos; se
+    // `output_path` é o próprio `game.pak` ao lado (raiz ou subdir),
+    // a escrita do executável sobrescreveria o pacote retornando
+    // sucesso. `is_valid_pak_path` já garante a forma normalizada
+    // (sem '.', '..' nem separadores repetidos), então a igualdade
+    // textual é a igualdade dos caminhos normalizados. Recusado
+    // aqui, antes de carregar o projeto e de qualquer escrita.
+    let pak_relative = match output_path.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{GAME_PAK_NAME}"),
+        None => GAME_PAK_NAME.to_owned(),
+    };
+    if output_path == pak_relative {
+        return Err(ToolError::new(
+            "EXPORT_OUTPUT_PATH_UNSAFE",
+            format!(
+                "output_path '{output_path}' colide com o {GAME_PAK_NAME} gravado ao lado do executável."
+            ),
+            Some("Use um nome de executável diferente de game.pak, como dist/<jogo>."),
+        )
+        .pointer("/output_path"));
+    }
     let loaded = load_project(project_path, deadline)?;
     deadline.check()?;
 
@@ -237,10 +258,6 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     }
     // A saída nunca sobrescreve documento/asset do próprio projeto
     // (output_path = "project.toml" destruiria o manifesto).
-    let pak_relative = match output_path.rsplit_once('/') {
-        Some((parent, _)) => format!("{parent}/{GAME_PAK_NAME}"),
-        None => GAME_PAK_NAME.to_owned(),
-    };
     if files.contains_key(output_path) || files.contains_key(&pak_relative) {
         return Err(ToolError::new(
             "EXPORT_OUTPUT_PATH_UNSAFE",
@@ -484,6 +501,21 @@ mod tests {
             fs::read_to_string(fixture.root.join("project.toml")).unwrap_or_default(),
             MANIFEST
         );
+        // REV-001: output_path igual ao game.pak ao lado (raiz e
+        // subdir) sobrescreveria o pacote com o executável retornando
+        // sucesso; é recusado antes de qualquer escrita.
+        for (key, output) in [
+            ("unit-export-1006", "game.pak"),
+            ("unit-export-1007", "dist/game.pak"),
+        ] {
+            assert_eq!(
+                run(fixture.request(key, "linux-x64", output)).as_deref(),
+                Some("EXPORT_OUTPUT_PATH_UNSAFE"),
+                "{output}"
+            );
+        }
+        assert!(!fixture.root.join("game.pak").exists());
+        assert!(!fixture.root.join("dist/game.pak").exists());
         // Segundo documento de física: mundo ambíguo.
         assert!(fs::write(fixture.root.join("outro.physics.json"), PHYSICS).is_ok());
         assert_eq!(

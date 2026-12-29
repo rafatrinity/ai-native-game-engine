@@ -79,6 +79,12 @@ pub enum ExportError {
         /// O que excedeu.
         what: String,
     },
+    /// Executável de saída com o mesmo caminho normalizado do
+    /// `game.pak` gravado ao lado dele (REV-001).
+    OutputPathUnsafe {
+        /// Caminho de saída recusado.
+        path: PathBuf,
+    },
 }
 
 impl ExportError {
@@ -92,6 +98,7 @@ impl ExportError {
             Self::PlayerNotFound { .. } => "EXPORT_PLAYER_NOT_FOUND",
             Self::Pak(error) => error.code(),
             Self::ProjectTooLarge { .. } => "EXPORT_PROJECT_TOO_LARGE",
+            Self::OutputPathUnsafe { .. } => "EXPORT_OUTPUT_PATH_UNSAFE",
         }
     }
 
@@ -116,6 +123,10 @@ impl ExportError {
             }
             Self::Pak(error) => error.message(),
             Self::ProjectTooLarge { what } => format!("Scan do projeto excedeu o teto de {what}."),
+            Self::OutputPathUnsafe { path } => format!(
+                "Caminho de saída '{}' colide com o {GAME_PAK_NAME} gravado ao lado do executável; use um nome de executável diferente de {GAME_PAK_NAME}.",
+                path.display()
+            ),
         }
     }
 }
@@ -280,17 +291,51 @@ fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<(), Expor
     result
 }
 
+/// Normalização lexical de caminho (sem tocar o filesystem, que pode
+/// ainda não conter a saída): descarta `.`, resolve `..` contra o
+/// segmento normal anterior e preserva `..` inicial/raiz. É a forma
+/// comparada na colisão executável × pacote (REV-001) — `./game.pak`,
+/// `dist/../game.pak` e `game.pak` são o mesmo caminho.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => normalized.push(".."),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Exporta o projeto de `project_dir` para `output_exe` (executável do
 /// jogo, cópia de `player_bin`) com `game.pak` ao lado.
 ///
 /// Valida o projeto pelo IR antes de empacotar; qualquer falha
 /// (manifesto/asset/player ausente, projeto inválido, teto) acontece
-/// antes da primeira escrita.
+/// antes da primeira escrita. Executável com o mesmo caminho
+/// normalizado do `game.pak` ao lado (raiz ou subdir) é
+/// `EXPORT_OUTPUT_PATH_UNSAFE` antes de qualquer leitura/escrita —
+/// sem isso a cópia do player sobrescreveria o pacote retornando
+/// sucesso (REV-001).
 pub fn export_project(
     project_dir: &Path,
     player_bin: &Path,
     output_exe: &Path,
 ) -> Result<ExportReport, ExportError> {
+    let pak_path = output_exe.with_file_name(GAME_PAK_NAME);
+    if normalize_lexically(output_exe) == normalize_lexically(&pak_path) {
+        return Err(ExportError::OutputPathUnsafe {
+            path: output_exe.to_path_buf(),
+        });
+    }
     let root = project_dir.canonicalize().map_err(io)?;
     let mut raw = BTreeMap::new();
     let mut budget = (0_usize, 0_u64);
@@ -341,7 +386,6 @@ pub fn export_project(
             path: player_bin.to_path_buf(),
         });
     }
-    let pak_path = output_exe.with_file_name(GAME_PAK_NAME);
     write_atomic(&pak_path, &pak_bytes, false)?;
     write_atomic(output_exe, &player_bytes, true)?;
     Ok(ExportReport {
@@ -440,6 +484,43 @@ mod tests {
         // Determinístico: exportar de novo produz o mesmo .pak.
         let again = export_project(&fixture.root, &player, &fixture.root.join("dist2/demo"));
         assert_eq!(again.map(|r| r.pak_sha256), Ok(report.pak_sha256));
+    }
+
+    #[test]
+    fn output_equal_to_game_pak_is_rejected_before_writing() {
+        // REV-001: executável com o mesmo caminho normalizado do
+        // game.pak ao lado (raiz, subdir e variantes lexicais)
+        // sobrescreveria o pacote retornando sucesso.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let outputs = [
+            fixture.root.join("game.pak"),
+            fixture.root.join("dist/game.pak"),
+            fixture.root.join("dist/../game.pak"),
+            PathBuf::from("./game.pak"),
+            PathBuf::from("../game.pak"),
+            PathBuf::from("/../game.pak"),
+        ];
+        for output in &outputs {
+            let error = export_project(&fixture.root, &player, output).err();
+            assert_eq!(
+                error.as_ref().map(ExportError::code),
+                Some("EXPORT_OUTPUT_PATH_UNSAFE"),
+                "{}",
+                output.display()
+            );
+            assert!(
+                error
+                    .map(|e| e.message())
+                    .is_some_and(|m| m.contains(GAME_PAK_NAME)),
+                "mensagem nomeia o game.pak: {}",
+                output.display()
+            );
+        }
+        assert!(!fixture.root.join("game.pak").exists(), "nada escrito");
+        assert!(!fixture.root.join("dist/game.pak").exists());
+        assert!(!fixture.root.join("dist").exists());
     }
 
     #[test]

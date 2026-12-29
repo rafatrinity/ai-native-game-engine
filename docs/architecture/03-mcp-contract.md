@@ -365,8 +365,12 @@ são estas:
   projeto (cópia do player standalone `engine-player`, modo 0755) e o
   `game.pak` é gravado ao lado dele, pela escrita contida/anti-symlink
   do `render_capture` (pacote primeiro, executável por último; o par
-  não é atômico). A resposta traz `artifact` (path/sha256/size do
-  executável), `build_ms` e diagnósticos, incluindo
+  não é atômico). `output_path` com o mesmo caminho normalizado do
+  `game.pak` ao lado (`game.pak` na raiz ou `dist/game.pak`, por
+  exemplo) é recusado com `EXPORT_OUTPUT_PATH_UNSAFE` antes de
+  qualquer escrita, nas duas implementações (`export_build` e
+  `engine-export::export_project`). A resposta traz `artifact`
+  (path/sha256/size do executável), `build_ms` e diagnósticos, incluindo
   `EXPORT_PAK_WRITTEN` com sha256/tamanho/arquivos do pacote.
 - **Player:** localizado por `ENGINE_PLAYER_BIN` ou como
   `engine-player` irmão do executável do servidor; ausente/vazio é
