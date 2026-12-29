@@ -1,0 +1,19 @@
+{
+  "crates": [
+    "../evil",
+    "core"
+  ],
+  "forbidden_edges": {
+    "../evil": [
+      "core"
+    ],
+    "core": []
+  },
+  "core_crates": [
+    "core"
+  ],
+  "isolation_banned": [
+    "tokio",
+    "aws"
+  ]
+}

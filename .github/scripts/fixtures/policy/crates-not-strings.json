@@ -1,0 +1,19 @@
+{
+  "crates": [
+    "ir",
+    7
+  ],
+  "forbidden_edges": {
+    "ir": [
+      "core"
+    ],
+    "core": []
+  },
+  "core_crates": [
+    "ir"
+  ],
+  "isolation_banned": [
+    "tokio",
+    "aws"
+  ]
+}

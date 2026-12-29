@@ -26,7 +26,12 @@ enum Json {
 
 fn parse_json(text: &str) -> Result<Json, String> {
     fn ws(chars: &[char], i: &mut usize) {
-        while chars.get(*i).is_some_and(|c| c.is_whitespace()) {
+        // Só o whitespace do JSON, como o `json` do Python: NBSP e
+        // afins fora de string são erro nos dois caminhos.
+        while chars
+            .get(*i)
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+        {
             *i += 1;
         }
     }
@@ -46,12 +51,31 @@ fn parse_json(text: &str) -> Result<Json, String> {
                             *i += 1;
                             match chars.get(*i) {
                                 Some(c @ ('"' | '\\' | '/')) => out.push(*c),
+                                Some('b') => out.push('\u{8}'),
+                                Some('f') => out.push('\u{c}'),
                                 Some('n') => out.push('\n'),
                                 Some('t') => out.push('\t'),
                                 Some('r') => out.push('\r'),
+                                Some('u') => {
+                                    let hex: String = chars.iter().skip(*i + 1).take(4).collect();
+                                    let code = u32::from_str_radix(&hex, 16)
+                                        .ok()
+                                        .filter(|_| hex.len() == 4)
+                                        .ok_or("escape \\u JSON inválido")?;
+                                    // Surrogate isolado/par: o Python
+                                    // também rejeita (string não codifica
+                                    // em UTF-8); aqui char::from_u32 recusa.
+                                    out.push(
+                                        char::from_u32(code).ok_or("escape \\u JSON inválido")?,
+                                    );
+                                    *i += 4;
+                                }
                                 other => return Err(format!("escape JSON inválido: {other:?}")),
                             }
                             *i += 1;
+                        }
+                        Some(c) if (*c as u32) < 0x20 => {
+                            return Err("controle bruto em string JSON".to_owned());
                         }
                         Some(c) => {
                             out.push(*c);
@@ -100,6 +124,9 @@ fn parse_json(text: &str) -> Result<Json, String> {
                         return Err("objeto JSON sem `:`".to_owned());
                     }
                     *i += 1;
+                    if entries.iter().any(|(k, _)| *k == key) {
+                        return Err(format!("chave JSON duplicada `{key}`"));
+                    }
                     entries.push((key, value(chars, i)?));
                     ws(chars, i);
                     match chars.get(*i) {
@@ -140,13 +167,40 @@ fn json_strings(value: &Json) -> Result<Vec<String>, String> {
     }
 }
 
-fn load_policy() -> Result<Policy, String> {
-    let path = workspace_root().join("architecture/crate-boundaries.json");
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
-    let Json::Obj(fields) = parse_json(&text)? else {
+/// Lista não vazia de strings sem duplicatas — espelho de
+/// `_string_list` no verificador Python.
+fn policy_string_list(value: &Json, field: &str) -> Result<Vec<String>, String> {
+    let items = json_strings(value)?;
+    if items.is_empty() {
+        return Err(format!("política: `{field}` deve ser lista não vazia"));
+    }
+    let unique: BTreeSet<&String> = items.iter().collect();
+    if unique.len() != items.len() {
+        return Err(format!("política: `{field}` com duplicatas"));
+    }
+    Ok(items)
+}
+
+/// Mesma validação estrutural de `validate_policy` no Python.
+/// Fixtures compartilhados em `.github/scripts/fixtures/policy/`
+/// provam a paridade: os dois aceitam `valid.json` e rejeitam o resto.
+fn parse_policy(text: &str) -> Result<Policy, String> {
+    let Json::Obj(fields) = parse_json(text)? else {
         return Err("política: raiz deve ser objeto".to_owned());
     };
+    let names: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+    if names
+        != BTreeSet::from([
+            "crates",
+            "forbidden_edges",
+            "core_crates",
+            "isolation_banned",
+        ])
+    {
+        return Err("política: raiz deve ter exatamente crates/forbidden_edges/\
+             core_crates/isolation_banned"
+            .to_owned());
+    }
     let get = |name: &str| {
         fields
             .iter()
@@ -154,28 +208,70 @@ fn load_policy() -> Result<Policy, String> {
             .map(|(_, v)| v)
             .ok_or_else(|| format!("política sem `{name}`"))
     };
-    let crates = json_strings(get("crates")?)?;
+    let crates = policy_string_list(get("crates")?, "crates")?;
+    let valid_crate_name = |name: &str| {
+        name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    if !crates.iter().all(|c| valid_crate_name(c)) {
+        return Err("política: nome de crate inválido em `crates`".to_owned());
+    }
     let Json::Obj(edges) = get("forbidden_edges")? else {
         return Err("política: `forbidden_edges` deve ser objeto".to_owned());
     };
     let mut forbidden_edges = BTreeMap::new();
     for (crate_name, targets) in edges {
-        forbidden_edges.insert(
-            crate_name.clone(),
-            json_strings(targets)?.into_iter().collect(),
-        );
+        let targets = json_strings(targets)?;
+        if targets.iter().any(|t| !crates.contains(t)) {
+            return Err(format!(
+                "política: alvos proibidos inválidos para `{crate_name}`"
+            ));
+        }
+        let unique: BTreeSet<&String> = targets.iter().collect();
+        if unique.len() != targets.len() {
+            return Err(format!(
+                "política: alvos proibidos duplicados para `{crate_name}`"
+            ));
+        }
+        if targets.contains(crate_name) {
+            return Err(format!("política: `{crate_name}` proíbe a si mesmo"));
+        }
+        forbidden_edges.insert(crate_name.clone(), targets.into_iter().collect());
     }
     if forbidden_edges.len() != crates.len()
         || crates.iter().any(|c| !forbidden_edges.contains_key(c))
     {
         return Err("política: `forbidden_edges` deve ter uma entrada por crate".to_owned());
     }
+    let core_crates = policy_string_list(get("core_crates")?, "core_crates")?;
+    if core_crates.iter().any(|c| !crates.contains(c)) {
+        return Err("política: `core_crates` deve ser subconjunto de `crates`".to_owned());
+    }
+    let isolation_banned = policy_string_list(get("isolation_banned")?, "isolation_banned")?;
+    if !isolation_banned.iter().all(|b| {
+        !b.is_empty()
+            && b.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    }) {
+        return Err("política: `isolation_banned` deve conter segmentos \
+             minúsculos [a-z0-9] (a comparação é por segmento)"
+            .to_owned());
+    }
     Ok(Policy {
         crates,
         forbidden_edges,
-        core_crates: json_strings(get("core_crates")?)?,
-        isolation_banned: json_strings(get("isolation_banned")?)?,
+        core_crates,
+        isolation_banned,
     })
+}
+
+fn load_policy() -> Result<Policy, String> {
+    let path = workspace_root().join("architecture/crate-boundaries.json");
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("não foi possível ler {}: {e}", path.display()))?;
+    parse_policy(&text)
 }
 
 /// Caminho completo de uma chave (tabela + chave) e seu valor bruto.
@@ -791,6 +887,40 @@ fn malformed_table_header_is_rejected() {
 /// Prova negativa da fonte única: a mesma política que o CI lê reprova uma
 /// aresta sintética proibida neste caminho (Rust), como o verificador
 /// Python reprova no dele (test_architecture_policy.py).
+/// Paridade Python×Rust: os mesmos fixtures adversariais são
+/// exercitados pelo unittest do verificador Python. Só `valid.json`
+/// pode ser aceito; todo o resto reprova nos dois caminhos.
+#[test]
+fn shared_policy_fixtures_match_the_python_verifier() -> Result<(), String> {
+    let dir = workspace_root().join(".github/scripts/fixtures/policy");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map_err(|e| format!("fixtures ilegíveis em {}: {e}", dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    names.sort();
+    assert!(
+        names.iter().any(|n| n == "valid.json") && names.len() > 10,
+        "fixtures compartilhados incompletos: {names:?}"
+    );
+    for name in &names {
+        let text = fs::read_to_string(dir.join(name))
+            .map_err(|e| format!("fixture {name} ilegível: {e}"))?;
+        let result = parse_policy(&text);
+        if name == "valid.json" {
+            assert!(
+                result.is_ok(),
+                "valid.json deveria passar: {:?}",
+                result.err()
+            );
+        } else {
+            assert!(result.is_err(), "{name} deveria reprovar, passou");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn policy_rejects_a_synthetic_forbidden_edge() -> Result<(), String> {
     let policy = load_policy()?;

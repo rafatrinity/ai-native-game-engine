@@ -12,44 +12,90 @@ Entrada malformada reprova (fail-closed), nunca passa em silêncio.
 """
 import argparse
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
 
 POLICY_REL = "architecture/crate-boundaries.json"
 DEP_SECTIONS = ("dependencies", "build-dependencies", "dev-dependencies")
+POLICY_FIELDS = {"crates", "forbidden_edges", "core_crates", "isolation_banned"}
+CRATE_NAME = re.compile(r"[a-z][a-z0-9-]*\Z")
+BANNED_SEGMENT = re.compile(r"[a-z0-9]+\Z")
 
 
 class PolicyError(Exception):
     pass
 
 
-def load_policy(root: Path) -> dict:
-    path = root / POLICY_REL
-    try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        raise PolicyError(f"política ilegível em {POLICY_REL}: {e}") from e
-    crates = policy.get("crates")
-    forbidden = policy.get("forbidden_edges")
-    core = policy.get("core_crates")
-    banned = policy.get("isolation_banned")
-    if not (isinstance(crates, list) and crates and all(isinstance(c, str) for c in crates)):
-        raise PolicyError("política: `crates` deve ser lista não vazia de strings")
-    if len(set(crates)) != len(crates):
-        raise PolicyError("política: `crates` com duplicatas")
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise PolicyError(f"política: chave JSON duplicada `{key}`")
+        obj[key] = value
+    return obj
+
+
+def _string_list(value, field: str) -> list:
+    if not (isinstance(value, list) and value
+            and all(isinstance(v, str) for v in value)):
+        raise PolicyError(f"política: `{field}` deve ser lista não vazia de strings")
+    if len(set(value)) != len(value):
+        raise PolicyError(f"política: `{field}` com duplicatas")
+    for v in value:
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise PolicyError(f"política: `{field}` com string inválida") from e
+    return value
+
+
+def validate_policy(policy) -> dict:
+    """Mesma validação estrutural do teste Rust (architecture.rs).
+
+    Fixtures compartilhados em fixtures/policy/ provam a paridade:
+    os dois caminhos aceitam `valid.json` e rejeitam todo o resto.
+    """
+    if not isinstance(policy, dict) or set(policy) != POLICY_FIELDS:
+        raise PolicyError(
+            "política: raiz deve ser objeto com exatamente "
+            "crates/forbidden_edges/core_crates/isolation_banned")
+    crates = _string_list(policy["crates"], "crates")
+    if not all(CRATE_NAME.match(c) for c in crates):
+        raise PolicyError("política: nome de crate inválido em `crates`")
+    forbidden = policy["forbidden_edges"]
     if not isinstance(forbidden, dict) or set(forbidden) != set(crates):
         raise PolicyError("política: `forbidden_edges` deve ter exatamente uma entrada por crate")
     for crate, targets in forbidden.items():
-        if not isinstance(targets, list) or not all(t in crates for t in targets):
+        if not isinstance(targets, list) or not all(
+                isinstance(t, str) and t in crates for t in targets):
             raise PolicyError(f"política: alvos proibidos inválidos para `{crate}`")
+        if len(set(targets)) != len(targets):
+            raise PolicyError(f"política: alvos proibidos duplicados para `{crate}`")
         if crate in targets:
             raise PolicyError(f"política: `{crate}` proíbe a si mesmo")
-    if not isinstance(core, list) or not set(core) <= set(crates):
+    core = _string_list(policy["core_crates"], "core_crates")
+    if not set(core) <= set(crates):
         raise PolicyError("política: `core_crates` deve ser subconjunto de `crates`")
-    if not (isinstance(banned, list) and banned and all(isinstance(b, str) for b in banned)):
-        raise PolicyError("política: `isolation_banned` deve ser lista não vazia de strings")
+    banned = _string_list(policy["isolation_banned"], "isolation_banned")
+    if not all(BANNED_SEGMENT.match(b) for b in banned):
+        raise PolicyError(
+            "política: `isolation_banned` deve conter segmentos "
+            "minúsculos [a-z0-9] (a comparação é por segmento)")
     return policy
+
+
+def load_policy(root: Path) -> dict:
+    path = root / POLICY_REL
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"),
+                            object_pairs_hook=_no_duplicate_keys)
+    except PolicyError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise PolicyError(f"política ilegível em {POLICY_REL}: {e}") from e
+    return validate_policy(policy)
 
 
 def read_toml(path: Path) -> dict:

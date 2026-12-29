@@ -74,6 +74,25 @@ class ArchitecturePolicyTest(unittest.TestCase):
             with self.assertRaises(ap.PolicyError):
                 ap.check(root)
 
+    def test_shared_policy_fixtures(self):
+        # Paridade Python×Rust: os mesmos fixtures são exercitados pelo
+        # teste Rust crates/core/tests/architecture.rs. Só valid.json
+        # pode ser aceito; todo o resto reprova nos dois caminhos.
+        fixtures = Path(__file__).parent / "fixtures" / "policy"
+        names = sorted(p.name for p in fixtures.glob("*.json"))
+        self.assertIn("valid.json", names)
+        self.assertGreater(len(names), 10)
+        for name in names:
+            with self.subTest(fixture=name), tempfile.TemporaryDirectory() as tmp:
+                root = make_root(tmp, {})
+                (root / "architecture" / "crate-boundaries.json").write_bytes(
+                    (fixtures / name).read_bytes())
+                if name == "valid.json":
+                    ap.load_policy(root)
+                else:
+                    with self.assertRaises(ap.PolicyError):
+                        ap.load_policy(root)
+
 
 if __name__ == "__main__":
     unittest.main()
