@@ -90,8 +90,14 @@ pub struct Binding {
     pub name: String,
     /// Slot de descriptor (sempre no descriptor set 0; ver módulo).
     pub slot: u64,
-    /// Tipo refletido (kind do Slang).
+    /// Tipo refletido (kind do Slang, ex.: `constantBuffer`, `resource`,
+    /// `samplerState`).
     pub kind: String,
+    /// Forma do recurso (`type.baseShape` da reflexão, ex.: `texture2D`,
+    /// `structuredBuffer`, `accelerationStructure`) quando o Slang a
+    /// emite — é o que distingue textura de storage buffer dentro do kind
+    /// genérico `resource`. `None` quando ausente na reflexão.
+    pub base_shape: Option<String>,
 }
 
 /// Resultado de uma compilação.
@@ -659,11 +665,24 @@ fn verify_cached(
 /// # Errors
 /// Mesmos códigos de [`verify_toolchain_at`].
 pub fn verify_toolchain() -> Result<ToolchainIdentity, ShaderDiagnostic> {
+    verify_toolchain_with_timeout(COMPILE_TIMEOUT)
+}
+
+/// Como [`verify_toolchain`], com teto explícito para a conferência de
+/// identidade (o `-version`); quem chama com deadline menor que
+/// [`COMPILE_TIMEOUT`] não fica preso ao teto padrão só para conferir a
+/// toolchain (fatia 1 da #91).
+///
+/// # Errors
+/// Mesmos códigos de [`verify_toolchain_at`].
+pub fn verify_toolchain_with_timeout(
+    timeout: Duration,
+) -> Result<ToolchainIdentity, ShaderDiagnostic> {
     let expected = std::env::var("SLANGC_SHA256")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    verify_cached(&resolve_slangc(), expected.as_deref(), COMPILE_TIMEOUT)
+    verify_cached(&resolve_slangc(), expected.as_deref(), timeout)
 }
 
 /// Diretório único de uma compilação; removido ao sair de escopo.
@@ -946,15 +965,26 @@ pub fn compile(
     stage: &str,
     work_dir: &Path,
 ) -> Result<CompiledShader, ShaderDiagnostic> {
-    let identity = verify_toolchain()?;
-    compile_verified(
-        source,
-        entry,
-        stage,
-        work_dir,
-        &identity.path,
-        COMPILE_TIMEOUT,
-    )
+    compile_with_timeout(source, entry, stage, work_dir, COMPILE_TIMEOUT)
+}
+
+/// Como [`compile`], mas com teto explícito aplicado tanto à conferência
+/// de identidade quanto à compilação: é a API mínima que o `shader_check`
+/// do MCP (composition root, fatia 1 da #91) usa para repassar o deadline
+/// da chamada (`min(timeout_ms, 30 s)`) sem resolver `SLANGC`/PATH por
+/// fora nem afrouxar a identidade (`SLANGC_SHA256` continua valendo).
+///
+/// # Errors
+/// Mesmos códigos de [`compile`].
+pub fn compile_with_timeout(
+    source: &str,
+    entry: &str,
+    stage: &str,
+    work_dir: &Path,
+    timeout: Duration,
+) -> Result<CompiledShader, ShaderDiagnostic> {
+    let identity = verify_toolchain_with_timeout(timeout)?;
+    compile_verified(source, entry, stage, work_dir, &identity.path, timeout)
 }
 
 /// Como [`compile`], mas com executável e teto explícitos (sem ler o
@@ -1017,10 +1047,22 @@ pub fn parse_reflection(json: &str) -> Result<Vec<Binding>, ShaderDiagnostic> {
             .and_then(|k| k.as_str())
             .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "parâmetro sem type.kind"))?
             .to_owned();
+        // `baseShape` presente mas não-string é reflexão inesperada, não
+        // ausência: recusar em vez de fingir que a forma é desconhecida.
+        let base_shape = match param.pointer("/type/baseShape") {
+            None => None,
+            Some(shape) => Some(
+                shape
+                    .as_str()
+                    .ok_or_else(|| diag("SHADER_REFLECTION_INVALID", "type.baseShape não textual"))?
+                    .to_owned(),
+            ),
+        };
         bindings.push(Binding {
             name: name.to_owned(),
             slot,
             kind,
+            base_shape,
         });
     }
     bindings.sort_by_key(|b| b.slot);
@@ -1083,11 +1125,30 @@ mod tests {
     }
 
     #[test]
+    fn reflection_base_shape_parsed_and_non_textual_refused() {
+        // #91: kind `resource` só distingue textura de storage buffer pelo
+        // `baseShape`; ele precisa atravessar a reflexão intacto.
+        let json = r#"{"parameters":[
+            {"name":"tex","binding":{"index":1},"type":{"kind":"resource","baseShape":"texture2D"}},
+            {"name":"params","binding":{"index":0},"type":{"kind":"constantBuffer"}}]}"#;
+        let bindings = parse_reflection(json);
+        assert!(bindings.is_ok());
+        if let Ok(bindings) = bindings {
+            assert_eq!(bindings[0].base_shape, None);
+            assert_eq!(bindings[1].base_shape.as_deref(), Some("texture2D"));
+        }
+        let invalid = r#"{"parameters":[{"name":"tex","binding":{"index":0},"type":{"kind":"resource","baseShape":2}}]}"#;
+        let err = parse_reflection(invalid);
+        assert!(matches!(err, Err(e) if e.code == "SHADER_REFLECTION_INVALID"));
+    }
+
+    #[test]
     fn binding_validation_names_mismatch() {
         let bindings = vec![Binding {
             name: "params".into(),
             slot: 0,
             kind: "constantBuffer".into(),
+            base_shape: None,
         }];
         let expected: BTreeSet<String> = ["params".into()].into_iter().collect();
         assert!(validate_bindings(&bindings, &expected).is_ok());

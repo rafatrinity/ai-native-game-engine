@@ -38,7 +38,12 @@ divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
 `verify_toolchain_at(path, expected_sha256, timeout)` faz a mesma
 conferência sem cache. `compile_with_toolchain` recebe executável e teto
 explícitos e não lê o ambiente (sem `SLANGC_SHA256`), mas compartilha o
-cache por caminho.
+cache por caminho. `compile_with_timeout` (fatia 1 da #91) é a API
+mínima do consumidor MCP: toolchain do ambiente (`SLANGC`/PATH,
+`SLANGC_SHA256` valendo) com teto explícito aplicado à conferência de
+identidade e à compilação — o `shader_check` repassa
+`min(timeout_ms, 30 s, restante da chamada)` sem resolver o executável
+por fora.
 
 ## Compilação
 
@@ -75,8 +80,13 @@ cache por caminho.
   excedente continua sendo drenado e descartado, com marcador de
   truncamento anexado. O teto limita duração e volume em memória.
 - Saída: SPIR-V, `spirv_hash` (`sha256:<hex>`) e bindings refletidos
-  ordenados por slot. Falha do compilador é `SHADER_COMPILE_FAILED` com
-  o stderr dele.
+  ordenados por slot, cada um com `kind` do Slang e `base_shape`
+  (`type.baseShape` da reflexão, quando emitido — é o que distingue
+  textura de storage buffer dentro do kind genérico `resource`; o
+  `shader_check` mapeia kind+forma para o enum do contrato MCP e
+  diagnostica o que estiver fora do mapa). `baseShape` presente mas não
+  textual é `SHADER_REFLECTION_INVALID`. Falha do compilador é
+  `SHADER_COMPILE_FAILED` com o stderr dele.
 
 ## `#include` restrito
 

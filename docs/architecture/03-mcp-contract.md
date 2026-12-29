@@ -23,12 +23,11 @@ versão maior + ADR, como no IR.
 | `regression_diff` | `regression-diff.request` | `regression-diff.response` | Compara baseline (golden) × candidato: SSIM/LPIPS e state hash. |
 | `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
 
-Implementadas e expostas em `tools/list` (5): `project_validate`,
-`physics_step`, `scene_get`, `entity_list`, `scene_patch`.
+Implementadas e expostas em `tools/list` (6): `project_validate`,
+`physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`.
 
-Declaradas no contrato e ainda não implementadas (4), fora de `tools/list` e com erro
-estruturado ao chamar: `shader_check`, `render_capture`,
-`regression_diff`, `export_build`.
+Declaradas no contrato e ainda não implementadas (3), fora de `tools/list` e com erro
+estruturado ao chamar: `render_capture`, `regression_diff`, `export_build`.
 
 ## Atomicidade, idempotência e concorrência
 
@@ -82,6 +81,54 @@ Entidades saem ordenadas por id, independente da ordem no arquivo.
   teto, a chamada falha com `SCENE_RESPONSE_TOO_LARGE` — o agente usa
   `entity_list` para o resumo ou divide a cena. Não há paginação nesta
   fatia.
+
+## Compilação de shader (`shader_check`, issue #91 fatia 1)
+
+Leitura que compila um `.slang` do projeto para SPIR-V pelo pipeline
+pinado de `engine-shaders` (o MCP é composition root e depende dele; o
+núcleo continua sem conhecer shaders) e devolve `valid`, `bindings`,
+`compiled_hashes.spirv` e `diagnostics`. O schema v1 não mudou; as
+convenções que ele não expressa são estas, registradas na #91:
+
+- **Entry/stage fixos:** entry point `main`, stage `fragment` (único
+  suportado hoje). Shader sem esse entry falha como diagnóstico de
+  compilação.
+- **`defines` não-vazios** retornam `valid: false` +
+  `SHADER_DEFINES_UNSUPPORTED`, sem compilar — nunca ignorados em
+  silêncio (compilaria um shader diferente do pedido). `defines: {}` é
+  aceito.
+- **Targets:** `spirv` compila; `dxil`/`msl` retornam um diagnóstico
+  `SHADER_TARGET_UNSUPPORTED` por target (com `details.target`). Só
+  targets não suportados ⇒ `valid: false` sem compilar; `spirv` + não
+  suportado ⇒ compila (hash/bindings presentes) mas `valid: false`,
+  porque nem todo target pedido foi produzido.
+- **Bindings:** `set: 0` sempre (descriptor set único, decisão da #71) e
+  `binding` é o slot refletido. O kind do Slang mapeia para o enum do
+  schema: `constantBuffer` → `uniform_buffer`, `samplerState` →
+  `sampler`, `resource` pela forma refletida (`baseShape` de textura →
+  `texture`; `structuredBuffer`/`byteAddressBuffer` → `storage_buffer`;
+  `accelerationStructure` → `acceleration_structure`). Kind/forma fora
+  do mapa é `SHADER_BINDING_KIND_UNSUPPORTED` com `valid: false` e o
+  binding omitido — kind nunca é inventado.
+- **Erro de ferramenta × diagnóstico:** projeto inválido e caminho
+  inseguro/inexistente são erro estruturado da chamada
+  (`SHADER_PATH_UNSAFE`/`SHADER_NOT_FOUND` e os códigos de projeto
+  existentes); conteúdo, toolchain, defines e targets são diagnósticos
+  na resposta com `valid: false` — inclusive toolchain ausente
+  (`SHADER_TOOLCHAIN_MISSING`), fonte acima do teto de 2 MiB
+  (`SHADER_SOURCE_TOO_LARGE`) e fonte não-UTF-8
+  (`SHADER_SOURCE_INVALID`).
+- **`#include`:** a compilação roda isolada em diretório temporário;
+  includes de arquivos do projeto não são copiados nesta fatia e falham
+  como diagnóstico de compilação/include proibido do pipeline — shader
+  autocontido é o caso suportado.
+- **Segurança e deadline:** `shader_path` relativo dentro do projeto,
+  sem `..` e sem symlink em nenhum componente; compilação em diretório
+  temporário único fora do projeto (leitura não muta o projeto),
+  removido ao final; deadline da compilação =
+  `min(timeout_ms, 30 s, restante da chamada)`, repassado a
+  `compile_with_timeout` com identidade da toolchain conferida
+  (`SLANGC`/PATH, `SLANGC_SHA256` quando definido).
 
 ## Construção única de mundo (issue #68, fatia 2)
 
@@ -163,6 +210,9 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
   `PHYSICS_SHAPE_MESH_UNSUPPORTED`), nunca descarte silencioso.
   Material físico e camada de colisão seguem sem efeito, também com
   warning.
+- `shader_check`: fonte `.slang` de até 2 MiB, caminho contido no
+  projeto sem symlink, deadline de compilação
+  `min(timeout_ms, 30 s, restante)` (ver seção própria acima).
 - Log JSON por chamada de ferramenta em `stderr` (ferramenta, duração,
   ok/erro, id de correlação, sem payload); `stdout` carrega só JSON-RPC.
 
