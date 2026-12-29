@@ -1,0 +1,543 @@
+//! `export_build`: empacota o projeto em `game.pak` + binário do jogo.
+//!
+//! Fatia linux-x64: os demais targets do contrato v1
+//! (`windows-x64`, `macos-arm64`, `steamdeck`) devolvem diagnóstico
+//! estruturado `EXPORT_TARGET_UNSUPPORTED`, nunca um artefato falso.
+//! O pacote é o `.pak` v1 determinístico de `engine_ir::pak`
+//! (manifesto path/size/sha256 + payload): `project.toml`,
+//! `*.scene.json`, `*.physics.json`, `*.material.json` e os `.wasm`
+//! referenciados pelas cenas. Asset referenciado ausente falha antes
+//! de qualquer escrita. O executável do jogo é a cópia do player
+//! standalone (`engine-player`), localizado por `ENGINE_PLAYER_BIN`
+//! ou como irmão do executável atual; ausente é
+//! `EXPORT_PLAYER_NOT_FOUND`. `output_path` é o caminho do executável
+//! relativo à raiz do projeto e o `game.pak` é gravado ao lado dele,
+//! pela mesma escrita contida/anti-symlink do `render_capture`.
+//!
+//! Idempotência e deadline são os compartilhados: o registro de
+//! `scene_patch::with_idempotency` (mesma chave+payload devolve a
+//! resposta original sem reexportar; payload diferente é
+//! `INTERNAL_IDEMPOTENCY_KEY_REUSE`) e checkpoints do `Deadline` no
+//! scan, na leitura de assets e entre blocos de escrita. O perfil
+//! (`release`/`debug`) não recompila nada nesta fatia: ele seleciona
+//! qual build do player foi fornecida; a resposta registra isso em
+//! diagnóstico `info` em vez de fingir uma compilação.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+
+use engine_ir::pak::{is_valid_pak_path, referenced_assets, sha256_prefixed, write_pak};
+use engine_ir::{DocumentKind, Severity};
+use serde_json::{json, Value};
+
+use super::render_capture::{write_artifact, ArtifactDestination};
+use super::{io_error, load_project, Clock, Deadline, ToolError};
+
+/// Nome fixo do pacote ao lado do executável do jogo.
+const GAME_PAK_NAME: &str = "game.pak";
+/// Nome do binário do player procurado ao lado do executável atual.
+const PLAYER_BIN_NAME: &str = "engine-player";
+/// Variável que aponta o player explicitamente.
+const PLAYER_ENV: &str = "ENGINE_PLAYER_BIN";
+/// Teto de bytes de um asset referenciado lido do disco (`.wasm`).
+const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+/// Teto de bytes do binário do player copiado.
+const MAX_PLAYER_BYTES: u64 = 512 * 1024 * 1024;
+
+const EXPORT_DESTINATION: ArtifactDestination<'static> = ArtifactDestination {
+    code: "EXPORT_OUTPUT_PATH_UNSAFE",
+    pointer: "/output_path",
+    suggestion: "Use um output_path relativo dentro do projeto, sem symlink nos diretórios pais.",
+    executable: true,
+};
+const PAK_DESTINATION: ArtifactDestination<'static> = ArtifactDestination {
+    executable: false,
+    ..EXPORT_DESTINATION
+};
+
+fn text<'a>(request: &'a Value, field: &str) -> Result<&'a str, ToolError> {
+    request.get(field).and_then(Value::as_str).ok_or_else(|| {
+        ToolError::new(
+            "EXPORT_INVALID_REQUEST",
+            format!("{field} ausente ou não é texto."),
+            Some("Envie a request conforme export-build.request.schema.json."),
+        )
+        .pointer(format!("/{field}"))
+    })
+}
+
+fn diagnostic_value(diagnostic: &engine_ir::Diagnostic) -> Value {
+    json!({
+        "code": diagnostic.code,
+        "severity": match diagnostic.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        },
+        "file": diagnostic.file,
+        "line": diagnostic.line,
+        "json_pointer": diagnostic.json_pointer,
+        "message": diagnostic.message,
+        "suggestion": diagnostic.suggestion,
+        "retryable": diagnostic.retryable
+    })
+}
+
+fn info_diagnostic(code: &str, file: Option<&str>, message: String) -> Value {
+    json!({
+        "code": code,
+        "severity": "info",
+        "file": file,
+        "line": null,
+        "json_pointer": null,
+        "message": message,
+        "suggestion": null,
+        "retryable": false
+    })
+}
+
+/// Lê um arquivo regular com teto de bytes (leitura limitada de
+/// verdade: no máximo teto+1 entra em memória).
+fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, ToolError> {
+    let file = fs::File::open(path).map_err(io_error)?;
+    let mut content = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut content)
+        .map_err(io_error)?;
+    if content.len() as u64 > cap {
+        return Err(ToolError::new(
+            "EXPORT_TOO_LARGE",
+            format!("Arquivo {} excede o teto de {cap} bytes.", path.display()),
+            Some("Reduza o asset/player ou divida o projeto."),
+        ));
+    }
+    Ok(content)
+}
+
+/// Asset referenciado lido contido na raiz do projeto: path inseguro,
+/// symlink, não-regular ou ausente é `EXPORT_ASSET_MISSING` nomeando o
+/// path — referência quebrada nunca vira omissão no pacote.
+fn read_referenced_asset(root: &std::path::Path, relative: &str) -> Result<Vec<u8>, ToolError> {
+    let missing = || {
+        ToolError::new(
+            "EXPORT_ASSET_MISSING",
+            format!("Asset referenciado ausente no projeto: '{relative}'."),
+            Some("Adicione o arquivo ao projeto ou corrija a referência na cena/manifesto."),
+        )
+        .file(relative.to_owned())
+    };
+    if !is_valid_pak_path(relative) {
+        return Err(ToolError::new(
+            "EXPORT_PAK_INVALID_PATH",
+            format!("Asset referenciado com path inválido para o .pak: '{relative}'."),
+            Some("Use path relativo sem '..' e só com letras, dígitos, '.', '_', '-' e '/'."),
+        )
+        .file(relative.to_owned()));
+    }
+    let path = root.join(relative);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| missing())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(missing());
+    }
+    let canonical = path.canonicalize().map_err(|_| missing())?;
+    if !canonical.starts_with(root) {
+        return Err(missing());
+    }
+    read_capped(&canonical, MAX_ASSET_BYTES)
+}
+
+/// Localiza o player: `ENGINE_PLAYER_BIN` quando definida (e então ela
+/// precisa existir — erro nomeia a variável), senão `engine-player`
+/// irmão do executável atual. Ausente é erro estruturado acionável,
+/// nunca um executável substituto.
+fn locate_player() -> Result<PathBuf, ToolError> {
+    if let Some(value) = std::env::var_os(PLAYER_ENV) {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(ToolError::new(
+            "EXPORT_PLAYER_NOT_FOUND",
+            format!(
+                "{PLAYER_ENV} aponta para um player inexistente: {}.",
+                path.display()
+            ),
+            Some("Corrija ENGINE_PLAYER_BIN ou remova a variável para usar o engine-player irmão do servidor."),
+        ));
+    }
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(PLAYER_BIN_NAME)));
+    match sibling {
+        Some(path) if path.is_file() => Ok(path),
+        _ => Err(ToolError::new(
+            "EXPORT_PLAYER_NOT_FOUND",
+            "Binário do player (engine-player) não encontrado ao lado do servidor MCP.",
+            Some("Compile o player (cargo build -p engine-export --bin engine-player) ao lado do servidor ou defina ENGINE_PLAYER_BIN."),
+        )),
+    }
+}
+
+pub(super) fn export_build(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
+    let key = text(request, "idempotency_key")?;
+    super::scene_patch::with_idempotency(key, request, deadline, || execute(request, deadline))
+}
+
+fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
+    let started = Clock::now();
+    deadline.check()?;
+    let target = text(request, "target")?;
+    if target != "linux-x64" || !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(ToolError::new(
+            "EXPORT_TARGET_UNSUPPORTED",
+            format!(
+                "Target '{target}' não suportado nesta fatia; só linux-x64 exporta o player standalone."
+            ),
+            Some("Use target linux-x64; os demais targets entram em fatia futura com player próprio."),
+        )
+        .pointer("/target"));
+    }
+    let profile = text(request, "profile")?;
+    let project_path = text(request, "project_path")?;
+    let output_path = text(request, "output_path")?;
+    if !is_valid_pak_path(output_path) {
+        return Err(ToolError::new(
+            "EXPORT_OUTPUT_PATH_UNSAFE",
+            format!("output_path inválido: '{output_path}' (relativo ao projeto, sem '..')."),
+            Some("Use um caminho como dist/<jogo> dentro do projeto."),
+        )
+        .pointer("/output_path"));
+    }
+    let loaded = load_project(project_path, deadline)?;
+    deadline.check()?;
+
+    // Coleta: documentos empacotáveis já varridos + assets
+    // referenciados (cenas/chunks/materiais/scripts). Referência
+    // ausente falha aqui, antes da validação genérica e de escrever.
+    let mut files: BTreeMap<String, Vec<u8>> = loaded
+        .raw
+        .iter()
+        .filter(|(path, _)| {
+            path.as_str() == "project.toml"
+                || matches!(
+                    DocumentKind::from_path(path),
+                    Some(DocumentKind::Scene | DocumentKind::Material | DocumentKind::Physics)
+                )
+        })
+        .map(|(path, content)| (path.clone(), content.clone()))
+        .collect();
+    for referenced in referenced_assets(&loaded.project) {
+        deadline.check()?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(referenced) {
+            let content = read_referenced_asset(&loaded.root, entry.key())?;
+            entry.insert(content);
+        }
+    }
+    // A saída nunca sobrescreve documento/asset do próprio projeto
+    // (output_path = "project.toml" destruiria o manifesto).
+    let pak_relative = match output_path.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{GAME_PAK_NAME}"),
+        None => GAME_PAK_NAME.to_owned(),
+    };
+    if files.contains_key(output_path) || files.contains_key(&pak_relative) {
+        return Err(ToolError::new(
+            "EXPORT_OUTPUT_PATH_UNSAFE",
+            format!("output_path '{output_path}' colide com arquivo do projeto empacotado."),
+            Some("Use um caminho de saída fora dos documentos/assets, como dist/<jogo>."),
+        )
+        .pointer("/output_path"));
+    }
+    // Mais de um documento de física não tem seleção de mundo (mesma
+    // regra do physics_step e do player): falha no export, não no jogo.
+    let physics_documents = files
+        .keys()
+        .filter(|path| DocumentKind::from_path(path) == Some(DocumentKind::Physics))
+        .count();
+    if physics_documents > 1 {
+        return Err(ToolError::new(
+            "EXPORT_AMBIGUOUS_WORLD",
+            "O projeto contém mais de um documento de física; não há seleção de mundo definida.",
+            Some("Mantenha um único documento .physics.json nesta fatia."),
+        ));
+    }
+    if let Some(diagnostic) = loaded
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == Severity::Error)
+    {
+        let mut error = ToolError::new(
+            &diagnostic.code,
+            &diagnostic.message,
+            diagnostic.suggestion.as_deref(),
+        );
+        error.file = diagnostic.file.clone().map(String::into_boxed_str);
+        error.line = diagnostic.line;
+        error.json_pointer = diagnostic.json_pointer.clone().map(String::into_boxed_str);
+        return Err(error);
+    }
+    deadline.check()?;
+    let packed_files: Vec<String> = files.keys().cloned().collect();
+    let entries: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+    let pak_bytes = write_pak(&entries).map_err(|error| {
+        ToolError::new(
+            error.code(),
+            error.message(),
+            Some("Reduza o projeto ou corrija os paths referenciados."),
+        )
+    })?;
+
+    let player_path = locate_player()?;
+    deadline.check()?;
+    let player_bytes = read_capped(&player_path, MAX_PLAYER_BYTES)?;
+    if player_bytes.is_empty() {
+        return Err(ToolError::new(
+            "EXPORT_PLAYER_NOT_FOUND",
+            format!("Binário do player vazio: {}.", player_path.display()),
+            Some("Recompile o player ou corrija ENGINE_PLAYER_BIN."),
+        ));
+    }
+
+    // Pacote primeiro, executável por último: uma falha no meio não
+    // deixa um executável novo apontando para pacote velho. O par não
+    // é atômico; repetir a chamada (nova chave) sobrescreve os dois.
+    write_artifact(
+        &loaded.root,
+        &pak_relative,
+        &pak_bytes,
+        deadline,
+        &PAK_DESTINATION,
+    )?;
+    write_artifact(
+        &loaded.root,
+        output_path,
+        &player_bytes,
+        deadline,
+        &EXPORT_DESTINATION,
+    )?;
+    deadline.check()?;
+
+    let mut diagnostics: Vec<Value> = loaded
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity != Severity::Error)
+        .map(diagnostic_value)
+        .collect();
+    diagnostics.push(info_diagnostic(
+        "EXPORT_PAK_WRITTEN",
+        Some(&pak_relative),
+        format!(
+            "game.pak determinístico com {} arquivo(s) ({}), {} bytes, {}.",
+            packed_files.len(),
+            packed_files.join(", "),
+            pak_bytes.len(),
+            sha256_prefixed(&pak_bytes)
+        ),
+    ));
+    diagnostics.push(info_diagnostic(
+        "EXPORT_PROFILE_PREBUILT_PLAYER",
+        None,
+        format!(
+            "Perfil '{profile}' não recompila nesta fatia: o executável é a cópia do player fornecido ({}).",
+            player_path.display()
+        ),
+    ));
+    Ok(json!({
+        "artifact": {
+            "path": output_path,
+            "sha256": sha256_prefixed(&player_bytes),
+            "size_bytes": player_bytes.len()
+        },
+        "build_ms": started.elapsed().as_secs_f64() * 1000.0,
+        "diagnostics": diagnostics
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    /// Serializa a manipulação de `ENGINE_PLAYER_BIN` entre os testes
+    /// deste módulo (o processo de teste é compartilhado).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\ndefault_seed = 42\n";
+    const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,2.0,0.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
+    const PHYSICS: &str = r#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-9.81,0.0]},"tick":{"rate_hz":60}}"#;
+
+    struct Fixture {
+        dir: String,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = format!(".mcp-export-test-{}-{nonce}", std::process::id());
+            let root = PathBuf::from(&dir);
+            assert!(fs::create_dir_all(root.join("scenes")).is_ok());
+            assert!(fs::write(root.join("project.toml"), MANIFEST).is_ok());
+            assert!(fs::write(root.join("scenes/main.scene.json"), SCENE).is_ok());
+            assert!(fs::write(root.join("world.physics.json"), PHYSICS).is_ok());
+            Self { dir, root }
+        }
+
+        fn request(&self, key: &str, target: &str, output: &str) -> Value {
+            json!({
+                "contract_version": 1,
+                "project_path": self.dir,
+                "target": target,
+                "profile": "debug",
+                "output_path": output,
+                "idempotency_key": key,
+            })
+        }
+
+        fn fake_player(&self) -> PathBuf {
+            let player = self.root.join("fake-player");
+            assert!(fs::write(&player, b"FAKE-PLAYER").is_ok());
+            player.canonicalize().unwrap_or(player)
+        }
+    }
+
+    fn with_player_env<T>(value: Option<&std::path::Path>, run: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match value {
+            Some(path) => std::env::set_var(PLAYER_ENV, path),
+            None => std::env::remove_var(PLAYER_ENV),
+        }
+        let result = run();
+        std::env::remove_var(PLAYER_ENV);
+        result
+    }
+
+    #[test]
+    fn export_success_writes_pak_and_player_copy() {
+        let fixture = Fixture::new();
+        let player = fixture.fake_player();
+        let deadline = Deadline::from_request(&json!({}));
+        let response = with_player_env(Some(&player), || {
+            export_build(
+                &fixture.request("unit-export-0001", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        });
+        assert!(response.is_ok(), "{response:?}");
+        let response = response.unwrap_or(Value::Null);
+        assert_eq!(response["artifact"]["path"], "dist/demo");
+        assert_eq!(response["artifact"]["size_bytes"], 11);
+        assert_eq!(
+            fs::read(fixture.root.join("dist/demo")).unwrap_or_default(),
+            b"FAKE-PLAYER"
+        );
+        let pak = fs::read(fixture.root.join("dist/game.pak")).unwrap_or_default();
+        let read = engine_ir::pak::read_pak(&pak);
+        assert!(read.is_ok(), "{read:?}");
+        let paths: Vec<&str> = read
+            .as_ref()
+            .map(|p| p.entries().iter().map(|e| e.path.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            paths,
+            [
+                "project.toml",
+                "scenes/main.scene.json",
+                "world.physics.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn export_guards_fail_structured() {
+        let fixture = Fixture::new();
+        let player = fixture.fake_player();
+        let deadline = Deadline::from_request(&json!({}));
+        let run = |request: Value| {
+            with_player_env(Some(&player), || export_build(&request, &deadline))
+                .err()
+                .map(|e| e.code.to_string())
+        };
+        assert_eq!(
+            run(fixture.request("unit-export-1001", "macos-arm64", "dist/demo")).as_deref(),
+            Some("EXPORT_TARGET_UNSUPPORTED")
+        );
+        assert_eq!(
+            run(fixture.request("unit-export-1002", "linux-x64", "../demo")).as_deref(),
+            Some("EXPORT_OUTPUT_PATH_UNSAFE")
+        );
+        // Saída sobre o manifesto é recusada sem destruí-lo.
+        assert_eq!(
+            run(fixture.request("unit-export-1003", "linux-x64", "project.toml")).as_deref(),
+            Some("EXPORT_OUTPUT_PATH_UNSAFE")
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("project.toml")).unwrap_or_default(),
+            MANIFEST
+        );
+        // Segundo documento de física: mundo ambíguo.
+        assert!(fs::write(fixture.root.join("outro.physics.json"), PHYSICS).is_ok());
+        assert_eq!(
+            run(fixture.request("unit-export-1004", "linux-x64", "dist/demo")).as_deref(),
+            Some("EXPORT_AMBIGUOUS_WORLD")
+        );
+        assert!(fs::remove_file(fixture.root.join("outro.physics.json")).is_ok());
+        // Projeto inválido (entry_scene inexistente).
+        let manifest = MANIFEST.replace(
+            "entry_scene = \"main_hall\"",
+            "entry_scene = \"nao_existe\"",
+        );
+        assert!(fs::write(fixture.root.join("project.toml"), manifest).is_ok());
+        assert!(run(fixture.request("unit-export-1005", "linux-x64", "dist/demo")).is_some());
+    }
+
+    #[test]
+    fn export_missing_player_and_asset_fail_structured() {
+        let fixture = Fixture::new();
+        let deadline = Deadline::from_request(&json!({}));
+        // ENGINE_PLAYER_BIN apontando para o vazio.
+        let missing = fixture.root.join("sem-player");
+        let error = with_player_env(Some(&missing), || {
+            export_build(
+                &fixture.request("unit-export-2001", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        })
+        .err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("EXPORT_PLAYER_NOT_FOUND")
+        );
+        // Script referenciado ausente.
+        let scene = SCENE.replace(
+            r#"{"type":"rigid_body""#,
+            r#"{"type":"script","module":"logic/hero.wasm"},{"type":"rigid_body""#,
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let player = fixture.fake_player();
+        let error = with_player_env(Some(&player), || {
+            export_build(
+                &fixture.request("unit-export-2002", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        })
+        .err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("EXPORT_ASSET_MISSING")
+        );
+        assert_eq!(
+            error.and_then(|e| e.file.map(|f| f.to_string())).as_deref(),
+            Some("logic/hero.wasm")
+        );
+    }
+}

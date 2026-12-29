@@ -42,7 +42,7 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_wrong_implemented_tool_count_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "8 implementadas", "7 implementadas")
+            ROOT, mutated("README.md", "9 implementadas", "7 implementadas")
         )
         self.assertTrue(
             any("ferramentas MCP implementadas declara 7" in e for e in errors), errors
@@ -53,8 +53,8 @@ class DocsFactsTest(unittest.TestCase):
             ROOT,
             mutated(
                 "docs/architecture/03-mcp-contract.md",
-                "`render_capture`, `regression_diff`.\n\nDeclaradas no contrato",
-                "`render_capture`, `regression_diff`, `export_build`.\n\nDeclaradas no contrato",
+                "`render_capture`, `regression_diff`, `export_build`.",
+                "`render_capture`, `regression_diff`.",
             ),
         )
         self.assertTrue(any("export_build" in e for e in errors), errors)
@@ -89,7 +89,7 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_same_count_wrong_tool_identity_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "`regression_diff`)", "`export_build`)")
+            ROOT, mutated("README.md", "`export_build`)", "`regression_diff`)")
         )
         self.assertTrue(any("identidade" in e and "export_build" in e for e in errors), errors)
 

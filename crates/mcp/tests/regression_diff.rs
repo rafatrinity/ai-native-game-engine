@@ -1,5 +1,5 @@
 //! `regression_diff` por stdio com processo real (Fase 1, fatia 3 da
-//! #91): `tools/list` anuncia a ferramenta com o schema v1 (8/9); a
+//! #91): `tools/list` anuncia a ferramenta com o schema v1 (9/9); a
 //! união baseline × candidato aprova o idêntico, reprova a troca
 //! equiluminante pelo SSIM por canal e marca ausente como `error`;
 //! candidato default é `artifacts/render`; traversal e zero testes
@@ -155,10 +155,10 @@ fn stdio_lists_and_diffs_baseline_against_candidate() {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    assert_eq!(tools.len(), 8, "8/9 ferramentas implementadas");
+    assert_eq!(tools.len(), 9, "9/9 ferramentas implementadas");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"regression_diff"), "tools/list: {names:?}");
-    assert!(!names.contains(&"export_build"), "tools/list: {names:?}");
+    assert!(names.contains(&"export_build"), "tools/list: {names:?}");
     let tool = tools.iter().find(|t| t["name"] == "regression_diff");
     assert!(
         tool.is_some_and(|t| t["inputSchema"]["properties"]["baseline_ref"].is_object()),

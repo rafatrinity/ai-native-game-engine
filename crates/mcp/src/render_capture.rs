@@ -212,19 +212,51 @@ struct CollectedBody {
     body: SnapshotBody,
 }
 
-fn artifact_path_unsafe(detail: &str) -> ToolError {
+/// Mesmo erro de destino inseguro com código/pointer do chamador
+/// (`render_capture` e `export_build` compartilham a escrita contida).
+pub(super) fn artifact_path_unsafe_as(
+    code: &str,
+    pointer: &str,
+    suggestion: &str,
+    detail: &str,
+) -> ToolError {
     ToolError::new(
-        "RENDER_ARTIFACT_PATH_UNSAFE",
+        code,
         format!("Destino do artefato inseguro ({detail})."),
-        Some("Remova symlink/arquivo de artifacts/render ou aponte o projeto para dentro do workspace."),
+        Some(suggestion),
     )
-    .pointer("/project_path")
+    .pointer(pointer)
 }
 
 /// Garante os diretórios pais de `relative` dentro da raiz, recusando
 /// symlink ou não-diretório em qualquer componente, e devolve o pai
 /// canonicalizado contido na raiz.
-fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolError> {
+pub(super) struct ArtifactDestination<'a> {
+    pub code: &'a str,
+    pub pointer: &'a str,
+    pub suggestion: &'a str,
+    pub executable: bool,
+}
+
+impl ArtifactDestination<'_> {
+    fn unsafe_error(&self, detail: &str) -> ToolError {
+        artifact_path_unsafe_as(self.code, self.pointer, self.suggestion, detail)
+    }
+}
+
+const RENDER_DESTINATION: ArtifactDestination<'static> = ArtifactDestination {
+    code: "RENDER_ARTIFACT_PATH_UNSAFE",
+    pointer: "/project_path",
+    suggestion:
+        "Remova symlink/arquivo de artifacts/render ou aponte o projeto para dentro do workspace.",
+    executable: false,
+};
+
+fn ensure_artifact_parent(
+    root: &Path,
+    relative: &str,
+    destination: &ArtifactDestination<'_>,
+) -> Result<PathBuf, ToolError> {
     let rel = Path::new(relative);
     if rel.as_os_str().is_empty()
         || relative.contains('\\')
@@ -236,11 +268,11 @@ fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolEr
             )
         })
     {
-        return Err(artifact_path_unsafe("relativo sem '..'"));
+        return Err(destination.unsafe_error("relativo sem '..'"));
     }
     let parent = rel
         .parent()
-        .ok_or_else(|| artifact_path_unsafe("sem diretório pai"))?;
+        .ok_or_else(|| destination.unsafe_error("sem diretório pai"))?;
     let mut cursor = root.to_path_buf();
     for component in parent.components() {
         let Component::Normal(part) = component else {
@@ -249,10 +281,10 @@ fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolEr
         cursor.push(part);
         match fs::symlink_metadata(&cursor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(artifact_path_unsafe("componente symlink"));
+                return Err(destination.unsafe_error("componente symlink"));
             }
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(artifact_path_unsafe("componente não é diretório")),
+            Ok(_) => return Err(destination.unsafe_error("componente não é diretório")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match fs::create_dir(&cursor) {
                     Ok(()) => {}
@@ -261,7 +293,7 @@ fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolEr
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         let metadata = fs::symlink_metadata(&cursor).map_err(super::io_error)?;
                         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                            return Err(artifact_path_unsafe("componente symlink"));
+                            return Err(destination.unsafe_error("componente symlink"));
                         }
                     }
                     Err(e) => return Err(super::io_error(e)),
@@ -272,7 +304,7 @@ fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolEr
     }
     let canonical = cursor.canonicalize().map_err(super::io_error)?;
     if !canonical.starts_with(root) {
-        return Err(artifact_path_unsafe("resolve para fora do projeto"));
+        return Err(destination.unsafe_error("resolve para fora do projeto"));
     }
     Ok(canonical)
 }
@@ -280,25 +312,26 @@ fn ensure_artifact_parent(root: &Path, relative: &str) -> Result<PathBuf, ToolEr
 /// Grava o artefato via temporário no mesmo diretório + `rename`,
 /// revalidando a contenção imediatamente antes do `rename` (mesma
 /// postura da escrita do `scene_patch`).
-fn write_artifact(
+pub(super) fn write_artifact(
     root: &Path,
     relative: &str,
     bytes: &[u8],
     deadline: &Deadline,
+    destination: &ArtifactDestination<'_>,
 ) -> Result<(), ToolError> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
-    let parent = ensure_artifact_parent(root, relative)?;
+    let parent = ensure_artifact_parent(root, relative, destination)?;
     let name = Path::new(relative)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .ok_or_else(|| artifact_path_unsafe("sem arquivo"))?;
+        .ok_or_else(|| destination.unsafe_error("sem arquivo"))?;
     let target = parent.join(&name);
     // Alvo existente só pode ser arquivo regular (captura repetida do
     // mesmo conteúdo); symlink/FIFO/dispositivo é recusado, nunca
     // seguido pelo rename.
     match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(artifact_path_unsafe("alvo não é arquivo regular"));
+            return Err(destination.unsafe_error("alvo não é arquivo regular"));
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -337,17 +370,23 @@ fn write_artifact(
     let result = result.and_then(|()| {
         deadline.check()?;
         // TOCTOU: se o destino virou symlink/fora da raiz, não renomeia.
-        let rechecked = ensure_artifact_parent(root, relative)?;
+        let rechecked = ensure_artifact_parent(root, relative, destination)?;
         if rechecked != parent {
-            return Err(artifact_path_unsafe("destino mudou durante a gravação"));
+            return Err(destination.unsafe_error("destino mudou durante a gravação"));
         }
         match fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(artifact_path_unsafe("alvo não é arquivo regular"));
+                return Err(destination.unsafe_error("alvo não é arquivo regular"));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(super::io_error(e)),
+        }
+        #[cfg(unix)]
+        if destination.executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))
+                .map_err(super::io_error)?;
         }
         fs::rename(&temp, &target).map_err(super::io_error)
     });
@@ -769,9 +808,9 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         // nunca aprova a captura antiga. Na ordem inversa, o alias
         // antigo sobreviveria a uma captura que falhou no meio.
         let alias = format!("artifacts/render/{scene_id}-color.png");
-        write_artifact(&loaded.root, &alias, &png, deadline)?;
+        write_artifact(&loaded.root, &alias, &png, deadline, &RENDER_DESTINATION)?;
         deadline.check()?;
-        write_artifact(&loaded.root, &relative, &png, deadline)?;
+        write_artifact(&loaded.root, &relative, &png, deadline, &RENDER_DESTINATION)?;
         deadline.check()?;
         images.push(json!({
             "pass": "color",
@@ -1001,7 +1040,8 @@ mod tests {
             "artifacts/../../escape.png",
             "/tmp/escape.png",
         ] {
-            let error = write_artifact(&root, relative, b"png", &deadline).err();
+            let error =
+                write_artifact(&root, relative, b"png", &deadline, &RENDER_DESTINATION).err();
             assert_eq!(
                 error.as_ref().map(|e| e.code.as_ref()),
                 Some("RENDER_ARTIFACT_PATH_UNSAFE"),
@@ -1130,7 +1170,14 @@ mod tests {
         let root = fixture.root.canonicalize().unwrap_or_default();
         let bytes = vec![0_u8; 256 * 1024 + 1];
         let (deadline, successes) = Deadline::counting(Some(2));
-        let error = write_artifact(&root, "artifacts/render/late.png", &bytes, &deadline).err();
+        let error = write_artifact(
+            &root,
+            "artifacts/render/late.png",
+            &bytes,
+            &deadline,
+            &RENDER_DESTINATION,
+        )
+        .err();
         assert_eq!(
             error.map(|e| e.code.to_string()),
             Some("INTERNAL_TIMEOUT".to_owned())
@@ -1367,7 +1414,14 @@ mod tests {
 
         // Alvo existente como diretório é recusado sem rename.
         assert!(fs::create_dir_all(fixture.root.join("artifacts/render/target.png")).is_ok());
-        let error = write_artifact(&root, "artifacts/render/target.png", b"png", &deadline).err();
+        let error = write_artifact(
+            &root,
+            "artifacts/render/target.png",
+            b"png",
+            &deadline,
+            &RENDER_DESTINATION,
+        )
+        .err();
         assert_eq!(
             error.map(|e| e.code.to_string()),
             Some("RENDER_ARTIFACT_PATH_UNSAFE".to_owned())
@@ -1379,6 +1433,7 @@ mod tests {
             "artifacts/render/late.png",
             b"png",
             &Deadline::expired(),
+            &RENDER_DESTINATION,
         )
         .err();
         assert_eq!(

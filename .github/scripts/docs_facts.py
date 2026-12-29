@@ -794,10 +794,12 @@ def derive_facts(root: Path) -> dict:
     if not dispatch:
         raise FactError("dispatch_tool não encontrado em crates/mcp/src/lib.rs")
     # Braço do dispatch cujo corpo devolve *_NOT_IMPLEMENTED: um ou
-    # mais nomes em alternância (desde a fatia 3 da #91 resta uma só
-    # ferramenta declarada sem implementação). O corpo é o trecho até
-    # o próximo braço; nenhum braço assim continua ilegível
-    # (fail-closed), nunca "zero não implementadas" presumido.
+    # mais nomes em alternância. O corpo é o trecho até o próximo
+    # braço. Desde o export_build (issue #13) nenhum braço assim
+    # existe e zero não implementadas é o fato — mas ele só é aceito
+    # porque implemented == contract é conferido logo abaixo
+    # (fail-closed: ferramenta do contrato fora de list_tools sem
+    # braço *_NOT_IMPLEMENTED reprova na divergência de conjuntos).
     arms = list(
         re.finditer(r'((?:"[a-z_]+")(?:\s*\|\s*"[a-z_]+")*)\s*=>', dispatch.group(0))
     )
@@ -807,8 +809,6 @@ def derive_facts(root: Path) -> dict:
         if "_NOT_IMPLEMENTED" in dispatch.group(0)[arm.end() : end]:
             not_implemented = re.findall(r'"([a-z_]+)"', arm.group(1))
             break
-    if not not_implemented:
-        raise FactError("ferramentas declaradas sem implementação ilegíveis no dispatch")
 
     schema_dir = root / "schemas/mcp/v1"
     if not schema_dir.is_dir():
@@ -896,10 +896,11 @@ def check_docs(root: Path, overrides: dict[str, str] | None = None) -> list[str]
 
 
     # Identidade, não só contagem: conjuntos declarados == fontes reais.
-    def expect_set(doc: str, pattern: str, expected: set, fact: str):
+    def expect_set(doc: str, pattern: str, expected: set, fact: str, required: bool = True):
         match = re.search(pattern, texts[doc], re.S)
         if not match:
-            errors.append(f"{DOCS[doc]}: identidade ausente ({fact})")
+            if required:
+                errors.append(f"{DOCS[doc]}: identidade ausente ({fact})")
             return
         declared = set(re.findall(r"`([a-z][a-z0-9_-]*)`", match.group(1)))
         if declared != expected:
@@ -917,13 +918,15 @@ def check_docs(root: Path, overrides: dict[str, str] | None = None) -> list[str]
             set(facts["implemented"]),
             "ferramentas implementadas",
         )
+        # Com zero não implementadas (9/9 desde a issue #13) a frase
+        # com lista não existe nos docs; se existir nomeando alguma
+        # ferramenta, a identidade diverge do conjunto vazio e reprova.
         expect_set(
             doc,
-            # Singular ou plural: resta uma ferramenta sem
-            # implementação desde a fatia 3 da #91 ("1 declarada").
             r"\d+ declaradas? sem implementação\s*\(([^)]*)\)",
             set(facts["not_implemented"]),
             "ferramentas declaradas sem implementação",
+            required=bool(facts["not_implemented"]),
         )
 
     # Estado C0/C1: afirmação de fechamento exige evidência versionada,

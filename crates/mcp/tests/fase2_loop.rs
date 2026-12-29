@@ -1,7 +1,7 @@
 //! Fase 2 da #95 (plano da #89): validação vertical ponta a ponta.
 //!
 //! Um agente dirige o binário real `engine-mcp` por stdio JSON-RPC e
-//! exercita as 8 ferramentas implementadas em sequência dependente no
+//! exercita as 9 ferramentas implementadas em sequência dependente no
 //! mesmo projeto de referência: `project_validate`, `entity_list`,
 //! `scene_get`, `scene_patch` (com `base_ir_hash`/`expected_revision`
 //! vindos da resposta de `scene_get`), `physics_step` determinístico,
@@ -224,7 +224,7 @@ fn fase2_agent_loop_only_through_mcp_stdio() {
     assert!(initialize.is_some());
     assert!(client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})));
 
-    // 8/9 tools anunciadas; export_build ainda não existe.
+    // 9/9 tools anunciadas, incluindo export_build.
     let tools = client.request("tools/list", json!({}));
     assert!(tools.is_some());
     let Some(tools) = tools else {
@@ -236,7 +236,7 @@ fn fase2_agent_loop_only_through_mcp_stdio() {
         .flatten()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 8, "{names:?}");
+    assert_eq!(names.len(), 9, "{names:?}");
     for expected in [
         "project_validate",
         "entity_list",
@@ -246,10 +246,10 @@ fn fase2_agent_loop_only_through_mcp_stdio() {
         "shader_check",
         "render_capture",
         "regression_diff",
+        "export_build",
     ] {
         assert!(names.contains(&expected), "{names:?}");
     }
-    assert!(!names.contains(&"export_build"), "{names:?}");
 
     // Validar e descobrir o projeto só pelo MCP.
     let validate = client.call("project_validate", base());

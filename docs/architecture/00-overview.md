@@ -101,16 +101,19 @@ flowchart TB
     MCP --> SHADERS
     MCP --> RENDER
     EXPORT --> IR
+    EXPORT --> PHYSICS
     EXPORT --> RUNTIME
+    EXPORT --> SCENE
 ```
 
 Estado: as 10 crates têm implementação e testes. C0 fechado (#69): loop
 vertical só-MCP com leitura de cena, patch, simulação com paridade
 MCP×runtime e script WASM no runtime. C1 fechado (#70): colisão mínima
 dinâmico×estático, gate visual por janela/canal e golden PNG em CPU.
-Contrato MCP v1 com 9 ferramentas declaradas e 8 implementadas
+Contrato MCP v1 com 9 ferramentas declaradas e 9 implementadas
 (`project_validate`, `physics_step`, `scene_get`, `entity_list`,
-`scene_patch`, `shader_check`, `render_capture`, `regression_diff`) e 1 declarada sem implementação (`export_build`); ADRs 0001–0011.
+`scene_patch`, `shader_check`, `render_capture`, `regression_diff`,
+`export_build`) e nenhuma declarada sem implementação; ADRs 0001–0011.
 
 A política de fronteiras entre crates (arestas proibidas e isolamento do
 núcleo) tem fonte única em `architecture/crate-boundaries.json`, lida pelo
@@ -151,14 +154,14 @@ flowchart LR
     class ASSETS,SHADERS,AUDIO,STREAM,CLI planned
 ```
 
-- `crates/ir` (`engine-ir`): parser, validador e migrações do IR (sem GPU, zero I/O). ✓ implementado
+- `crates/ir` (`engine-ir`): parser, validador e migrações do IR (sem GPU, zero I/O) e o formato `.pak` v1 determinístico do jogo exportado (manifesto path/size/sha256 + payload, writer/reader puros com verificação de integridade; mora no IR por ser contrato e porque a aresta `mcp -> export` é proibida). ✓ implementado
 - `crates/core` (`engine-core`): tipos base, matemática determinística e RNG com seed explícita.
 - `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização; colisão mínima dinâmico×estático AABB (#70), forma fora do hash canônico.
 - `crates/scene` (`engine-scene`): scene graph e componentes declarativos.
 - `crates/render` (`engine-render`): gate visual CPU (SSIM por janela/canal, baseline v2), rasterização ortográfica determinística e PNG próprio para golden frame (#70); backend Vulkan headless offscreen atrás da feature `vulkan` (adapter fallback/lavapipe, SPIR-V Slang pinado, fatia 1 da #11). Vulkan RT/PBR e GPU física são alvo futuro.
 - `crates/shaders` (`engine-shaders`): pipeline Slang com toolchain pinada e checksum verificado, compilação com timeout/include restrito e reflexão de bindings; Slang real exercitado no CI (#71).
 - `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP; script WASM opcional via `engine-script`, impulsos aplicados ao mundo candidato antes da integração, tick transacional (falha de hook/script/física descarta o candidato e restaura a instância do script por reinstanciação + replay dos ticks confirmados, com histórico limitado por teto de contextos/posições; rollback sem restauração integral garantida — falha de replay ou histórico truncado — marca o script inválido com erro explícito até attach/reload válido, nunca continuação silenciosa).
-- `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 8 ferramentas implementadas de 9 declaradas no contrato v1, composition root que depende de `engine-shaders` para o `shader_check` e de `engine-render` para o `render_capture`/`regression_diff` (#91), sem depender de `engine-runtime` em produção.
-- `crates/export` (`engine-export`): pipeline IR → binário nativo standalone; validador local do template de crate gerado por IA (`validate_generated_crate`, ADR 0011) — sem `build.rs`/proc-macro, dependências só vendorizadas, sem `[patch]`/`links`, fail-closed. É pré-requisito do M5: nenhum build de código gerado roda em worker cloud sem esse template validado, isolamento forte (gVisor/microVM, sem rede/segredos, limites duros, FS descartável) e o gate de autenticidade/proveniência (identidade do produtor, integridade, vínculo fonte→artefato, assinatura verificada antes de aceitar; hash sozinho identifica, não autentica).
+- `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 9 ferramentas implementadas de 9 declaradas no contrato v1, composition root que depende de `engine-shaders` para o `shader_check` e de `engine-render` para o `render_capture`/`regression_diff` (#91), sem depender de `engine-runtime` nem de `engine-export` em produção — o `export_build` escreve o `.pak` pelo formato de `engine-ir` e copia o player standalone localizado por `ENGINE_PLAYER_BIN` ou irmão do executável.
+- `crates/export` (`engine-export`): pipeline IR → binário nativo standalone — empacota o projeto (`project.toml`, cenas/física/materiais e `.wasm` referenciados; asset ausente é falha) em `game.pak` determinístico e copia o player como executável do jogo; o binário `engine-player` lê o `game.pak` ao lado do executável, verifica hashes, roda ticks do runtime (com script WASM empacotado) e imprime o hash final, sem rede/MCP/workspace. Também o validador local do template de crate gerado por IA (`validate_generated_crate`, ADR 0011) — sem `build.rs`/proc-macro, dependências só vendorizadas, sem `[patch]`/`links`, fail-closed. É pré-requisito do M5: nenhum build de código gerado roda em worker cloud sem esse template validado, isolamento forte (gVisor/microVM, sem rede/segredos, limites duros, FS descartável) e o gate de autenticidade/proveniência (identidade do produtor, integridade, vínculo fonte→artefato, assinatura verificada antes de aceitar; hash sozinho identifica, não autentica).
 - `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009) com binding `engine_v1` (tick/posições/impulsos) integrado ao `engine-runtime` (fatia 2 da #69). Ver [README](../../crates/script/README.md).
 - Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).
