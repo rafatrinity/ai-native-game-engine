@@ -14,15 +14,11 @@
 //! é o job de CI `shaders-real-slangc`) e cópia da baseline versionada
 //! para `golden/` do projeto. Depois do setup, tudo é `tools/call`.
 //!
-//! Atrito caracterizado no fim do teste: o artefato de captura é
-//! endereçado por conteúdo (`<scene>-color-<hash16>.png`) e o
-//! `regression_diff` casa por `<test_id>.png`; após mudança visual, a
-//! captura nova tem nome novo (baseline ausente, sem métrica SSIM da
-//! mudança) e o artefato antigo continua em `artifacts/render/`
-//! aprovando contra a baseline — sem tool para limpar artefatos, o
-//! agente precisa de filesystem fora do MCP para um gate visual
-//! significativo sobre cena mudada. Ver
-//! `docs/architecture/fase2-execucao-registrada.md`.
+//! Fim do teste (#97): após mudança visual e nova captura, o gate
+//! reprova por SSIM no automático e no `tests` explícito no nome
+//! antigo — o alias estável `<scene>-color.png` + pareamento por cena
+//! impedem o falso verde caracterizado na evidência original da
+//! Fase 2 (`docs/architecture/fase2-execucao-registrada.md`).
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -415,10 +411,9 @@ fn fase2_agent_loop_only_through_mcp_stdio() {
     assert_eq!(diff["results"][0]["ssim"], 1.0, "{diff}");
 
     // Mudança visual: mover o hero e capturar de novo. O gate reprova
-    // (nunca aprova em silêncio), mas pelo atrito de nome: a captura
-    // nova é outro test_id sem baseline e o artefato antigo continua
-    // aprovando — caracterização registrada na #95, não comportamento
-    // desejado.
+    // por SSIM (#97): alias estável atualizado + pareamento por cena
+    // impedem o artefato antigo de mascarar a cena mudada, no
+    // automático e no tests explícito no nome antigo.
     let scene = client.call("scene_get", scene_args(json!({})));
     assert!(scene.is_some());
     let Some(scene) = scene else {
@@ -454,46 +449,41 @@ fn fase2_agent_loop_only_through_mcp_stdio() {
         "cena mudada, artefato endereçado por conteúdo muda de nome"
     );
 
-    let diff = client.call(
-        "regression_diff",
-        json!({
+    for extra in [
+        json!({}),
+        json!({ "tests": [BASELINE_PNG.trim_end_matches(".png")] }),
+    ] {
+        let mut args = json!({
             "contract_version": 1,
             "project_path": "proj",
             "baseline_ref": "golden"
-        }),
-    );
-    assert!(diff.is_some());
-    let Some(diff) = diff else {
-        return;
-    };
-    assert_eq!(diff["passed"], false, "{diff}");
-    let results = diff["results"].as_array().cloned().unwrap_or_default();
-    assert_eq!(results.len(), 2, "{diff}");
-    let stale = results
-        .iter()
-        .find(|result| result["status"] == "passed")
-        .cloned()
-        .unwrap_or(Value::Null);
-    assert_eq!(
-        stale["test_id"],
-        BASELINE_PNG.trim_end_matches(".png"),
-        "artefato antigo continua aprovando: {diff}"
-    );
-    let missing = results
-        .iter()
-        .find(|result| result["status"] == "error")
-        .cloned()
-        .unwrap_or(Value::Null);
-    assert_eq!(
-        missing["diagnostics"][0]["code"], "REGRESSION_BASELINE_MISSING",
-        "{diff}"
-    );
+        });
+        if let (Some(base), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        let diff = client.call("regression_diff", args);
+        assert!(diff.is_some());
+        let Some(diff) = diff else {
+            return;
+        };
+        assert_eq!(diff["passed"], false, "{diff}");
+        let results = diff["results"].as_array().cloned().unwrap_or_default();
+        assert_eq!(results.len(), 1, "{diff}");
+        assert_eq!(results[0]["test_id"], "main_hall-color", "{diff}");
+        assert_eq!(results[0]["status"], "failed", "{diff}");
+        assert_eq!(
+            results[0]["diagnostics"][0]["code"], "REGRESSION_SSIM_BELOW_THRESHOLD",
+            "{diff}"
+        );
+    }
 
     let stderr = client.finish();
     assert!(stderr.is_some());
     if let Some(stderr) = stderr {
         let calls = stderr.matches("\"event\":\"mcp_tool_call\"").count();
-        assert_eq!(calls, 15, "{stderr}");
+        assert_eq!(calls, 16, "{stderr}");
         assert!(!stderr.contains("\"ok\":false"), "{stderr}");
     }
 }

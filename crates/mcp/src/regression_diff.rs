@@ -13,7 +13,15 @@
 //! que não é diretório é erro de ferramenta estável. Cada teste é o
 //! arquivo `<test_id>.png` nos dois diretórios (sem recursão; outros
 //! arquivos são ignorados); `tests` ausente/vazio é a união ordenada
-//! dos stems `.png` dos dois lados. PNG cujo stem não é `stableId`
+//! dos stems `.png` dos dois lados. Pareamento por cena (#97): stem
+//! `<scene>-color-<hash16>` (artefato endereçado por conteúdo do
+//! `render_capture`) canonicaliza para o teste `<scene>-color` quando
+//! o alias estável `<scene>-color.png` existe num dos lados — o
+//! candidato comparado é sempre o alias (captura mais recente da
+//! cena) e o baseline é o alias ou, sem ele, o arquivo por conteúdo
+//! nomeado. Assim artefato antigo nunca aprova cena mudada: a
+//! mudança reprova por SSIM, no explícito e no automático. Sem alias
+//! em nenhum lado, o pareamento é o `<test_id>.png` literal. PNG cujo stem não é `stableId`
 //! não pode virar resultado: vira diagnóstico de erro agregado e
 //! reprova a chamada (fail-closed, nunca descarte silencioso).
 //!
@@ -189,6 +197,90 @@ impl Side {
             format!("{}/{test_id}.png", self.display_prefix)
         }
     }
+}
+
+/// Plano de um teste já pareado: id reportado e arquivo de cada lado
+/// (podem diferir no pareamento por cena, #97).
+struct TestPlan {
+    id: String,
+    baseline_id: String,
+    candidate_id: String,
+}
+
+/// Alias estável de cena de um stem endereçado por conteúdo
+/// (`<scene>-color-<hash16>` → `<scene>-color`); `None` fora do padrão.
+fn scene_alias(stem: &str) -> Option<String> {
+    let (head, hash) = stem.rsplit_once('-')?;
+    if hash.len() == 16
+        && hash
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && head.ends_with("-color")
+        && head.len() > "-color".len()
+    {
+        Some(head.to_owned())
+    } else {
+        None
+    }
+}
+
+fn side_has_png(side: &Side, stem: &str) -> bool {
+    side.dir
+        .as_ref()
+        .is_some_and(|dir| fs::symlink_metadata(dir.join(format!("{stem}.png"))).is_ok())
+}
+
+/// Pareia um id pedido/descoberto com os arquivos dos dois lados.
+/// Com alias presente num dos lados, o candidato é o alias (captura
+/// mais recente) — nunca o artefato antigo nomeado.
+fn plan_test(baseline: &Side, candidate: &Side, test_id: &str) -> TestPlan {
+    if let Some(alias) = scene_alias(test_id) {
+        let baseline_alias = side_has_png(baseline, &alias);
+        let candidate_alias = side_has_png(candidate, &alias);
+        if baseline_alias || candidate_alias {
+            return TestPlan {
+                baseline_id: if baseline_alias {
+                    alias.clone()
+                } else {
+                    test_id.to_owned()
+                },
+                candidate_id: if candidate_alias {
+                    alias.clone()
+                } else {
+                    test_id.to_owned()
+                },
+                id: alias,
+            };
+        }
+    }
+    TestPlan {
+        id: test_id.to_owned(),
+        baseline_id: test_id.to_owned(),
+        candidate_id: test_id.to_owned(),
+    }
+}
+
+/// Deduplica planos pelo id reportado (alias + artefatos por conteúdo
+/// da mesma cena viram um teste), preferindo o plano cujo candidato é
+/// o alias estável.
+fn dedupe_plans(plans: Vec<TestPlan>) -> Vec<TestPlan> {
+    let mut out: Vec<TestPlan> = Vec::new();
+    for plan in plans {
+        match out.iter_mut().find(|existing| existing.id == plan.id) {
+            Some(existing) => {
+                // Funde os lados: alias no candidato, arquivo por
+                // conteúdo no baseline (e vice-versa).
+                if existing.candidate_id != existing.id && plan.candidate_id == plan.id {
+                    existing.candidate_id = plan.candidate_id;
+                }
+                if existing.baseline_id == existing.id && plan.baseline_id != plan.id {
+                    existing.baseline_id = plan.baseline_id;
+                }
+            }
+            None => out.push(plan),
+        }
+    }
+    out
 }
 
 /// Resolve um ref (diretório relativo) dentro da raiz do projeto
@@ -598,27 +690,38 @@ fn thresholds_details() -> Value {
 fn run_test(
     baseline: &Side,
     candidate: &Side,
-    test_id: &str,
+    plan: &TestPlan,
     deadline: &Deadline,
 ) -> Result<Value, ToolError> {
-    let baseline_load = load_side(baseline, test_id, deadline)?;
+    let test_id = plan.id.as_str();
+    let baseline_load = load_side(baseline, &plan.baseline_id, deadline)?;
     deadline.check()?;
-    let candidate_load = load_side(candidate, test_id, deadline)?;
+    let candidate_load = load_side(candidate, &plan.candidate_id, deadline)?;
     deadline.check()?;
     let (baseline_frame, candidate_frame) = match (baseline_load, candidate_load) {
         (SideLoad::Frame(b), SideLoad::Frame(c)) => (b, c),
         (baseline_load, candidate_load) => {
             let mut diagnostics = Vec::new();
-            for (side, load, code) in [
-                (baseline, baseline_load, "REGRESSION_BASELINE_MISSING"),
-                (candidate, candidate_load, "REGRESSION_CANDIDATE_MISSING"),
+            for (side, load, code, side_id) in [
+                (
+                    baseline,
+                    baseline_load,
+                    "REGRESSION_BASELINE_MISSING",
+                    plan.baseline_id.as_str(),
+                ),
+                (
+                    candidate,
+                    candidate_load,
+                    "REGRESSION_CANDIDATE_MISSING",
+                    plan.candidate_id.as_str(),
+                ),
             ] {
                 match load {
                     SideLoad::Frame(_) => {}
                     SideLoad::Missing => diagnostics.push(diagnostic(
                         code,
                         "error",
-                        Some(&side.file_display(test_id)),
+                        Some(&side.file_display(side_id)),
                         None,
                         format!("PNG {} de '{test_id}' ausente.", side.name),
                         "Gere o arquivo <test_id>.png nos dois diretórios ou ajuste tests/refs.",
@@ -640,7 +743,7 @@ fn run_test(
             vec![diagnostic(
                 "REGRESSION_DIMENSION_MISMATCH",
                 "error",
-                Some(&candidate.file_display(test_id)),
+                Some(&candidate.file_display(&plan.candidate_id)),
                 None,
                 format!(
                     "Dimensões divergentes em '{test_id}': baseline {}x{} × candidato {}x{}.",
@@ -668,7 +771,7 @@ fn run_test(
             vec![diagnostic(
                 "REGRESSION_GATE_PASSED",
                 "info",
-                Some(&candidate.file_display(test_id)),
+                Some(&candidate.file_display(&plan.candidate_id)),
                 None,
                 format!("Gate visual C1 aprovado para '{test_id}'."),
                 "Nenhuma ação necessária.",
@@ -703,7 +806,7 @@ fn run_test(
                         vec![diagnostic(
                             "REGRESSION_DIMENSION_MISMATCH",
                             "error",
-                            Some(&candidate.file_display(test_id)),
+                            Some(&candidate.file_display(&plan.candidate_id)),
                             None,
                             format!(
                                 "Gate recusou '{test_id}' por {} (valor {}, limiar {}).",
@@ -728,7 +831,7 @@ fn run_test(
                 vec![diagnostic(
                     code,
                     "error",
-                    Some(&candidate.file_display(test_id)),
+                    Some(&candidate.file_display(&plan.candidate_id)),
                     None,
                     format!(
                         "Gate visual C1 reprovou '{test_id}': {} = {} abaixo do limiar {}.",
@@ -845,8 +948,13 @@ pub(super) fn regression_diff(request: &Value, deadline: &Deadline) -> Result<Va
     deadline.check()?;
 
     let mut diagnostics: Vec<Value> = Vec::new();
-    let tests = match explicit {
-        Some(tests) => tests,
+    let plans = match explicit {
+        Some(tests) => dedupe_plans(
+            tests
+                .iter()
+                .map(|id| plan_test(&baseline, &candidate, id))
+                .collect(),
+        ),
         None => {
             let (baseline_stems, baseline_invalid) = list_png_stems(&baseline, deadline)?;
             let (candidate_stems, candidate_invalid) = list_png_stems(&candidate, deadline)?;
@@ -889,27 +997,36 @@ pub(super) fn regression_diff(request: &Value, deadline: &Deadline) -> Result<Va
                 ));
             }
             let union: Vec<String> = baseline_stems.union(&candidate_stems).cloned().collect();
-            if union.len() > MAX_TESTS {
+            let plans = dedupe_plans(
+                union
+                    .iter()
+                    .map(|id| plan_test(&baseline, &candidate, id))
+                    .collect(),
+            );
+            if plans.len() > MAX_TESTS {
                 return Err(ToolError::new(
                     "REGRESSION_TOO_MANY_TESTS",
                     format!(
                         "União de {} testes excede o teto de {MAX_TESTS} por chamada.",
-                        union.len()
+                        plans.len()
                     ),
                     Some("Divida os testes em chamadas menores (campo tests)."),
                 )
                 .pointer("/tests"));
             }
-            union
+            plans
         }
     };
 
     // Trabalho total limitado antes de decodificar qualquer PNG.
     let (mut total_pixels, mut total_bytes) = (0u64, 0u64);
-    for test_id in &tests {
+    for plan in &plans {
         deadline.check()?;
-        for side in [&baseline, &candidate] {
-            let (bytes, pixels) = probe_side(side, test_id);
+        for (side, side_id) in [
+            (&baseline, plan.baseline_id.as_str()),
+            (&candidate, plan.candidate_id.as_str()),
+        ] {
+            let (bytes, pixels) = probe_side(side, side_id);
             total_bytes = total_bytes.saturating_add(bytes);
             total_pixels = total_pixels.saturating_add(pixels);
         }
@@ -917,9 +1034,9 @@ pub(super) fn regression_diff(request: &Value, deadline: &Deadline) -> Result<Va
     check_work_totals(total_pixels, total_bytes)?;
 
     let mut results = Vec::new();
-    for test_id in &tests {
+    for plan in &plans {
         deadline.check()?;
-        results.push(run_test(&baseline, &candidate, test_id, deadline)?);
+        results.push(run_test(&baseline, &candidate, plan, deadline)?);
     }
     if results.is_empty() {
         diagnostics.push(diagnostic(
@@ -1445,5 +1562,40 @@ mod tests {
         }
         assert!(fs::write(fixture.root.join("project.toml"), "schema_version = 1\n").is_ok());
         assert!(fixture.diff(json!({})).is_err());
+    }
+
+    #[test]
+    fn stale_content_artifact_never_masks_changed_scene() {
+        // #97: baseline por conteúdo, candidato com artefato antigo +
+        // alias estável da captura nova (cena mudada). Explícito no
+        // nome antigo e união automática reprovam por SSIM — nunca
+        // passed do artefato antigo, nunca error de baseline ausente.
+        let fixture = Fixture::new();
+        let old = solid(64, 64, [120, 130, 140, 255]);
+        let new = solid(64, 64, [200, 40, 40, 255]);
+        let old_id = "main_hall-color-0123456789abcdef";
+        fixture.write_png("golden", old_id, &old);
+        fixture.write_png("candidate", old_id, &old);
+        fixture.write_png("candidate", "main_hall-color", &new);
+        for extra in [json!({ "tests": [old_id] }), json!({})] {
+            let value = fixture.diff(extra).unwrap_or(Value::Null);
+            assert_eq!(value["passed"], false, "{value}");
+            let results = value["results"].as_array().cloned().unwrap_or_default();
+            assert_eq!(results.len(), 1, "{value}");
+            let result = result_of(&value, "main_hall-color");
+            assert_eq!(result["status"], "failed", "{value}");
+            assert_eq!(
+                codes(&result["diagnostics"]),
+                ["REGRESSION_SSIM_BELOW_THRESHOLD"],
+                "{value}"
+            );
+        }
+        // Alias idêntico ao baseline aprova.
+        fixture.write_png("candidate", "main_hall-color", &old);
+        let value = fixture
+            .diff(json!({ "tests": [old_id] }))
+            .unwrap_or(Value::Null);
+        assert_eq!(value["passed"], true, "{value}");
+        assert_eq!(result_of(&value, "main_hall-color")["ssim"], 1.0);
     }
 }

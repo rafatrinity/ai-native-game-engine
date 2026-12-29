@@ -196,7 +196,10 @@ ele não expressa são estas:
   os 16 primeiros hex do sha256 dos bytes do PNG — caminho
   determinístico e endereçado por conteúdo: mesma cena+resolução ⇒
   mesmo PNG, mesmo caminho, mesmo `sha256` na resposta (com `path`
-  relativo, `width`/`height`). A escrita é atômica (temporário no
+  relativo, `width`/`height`). Cada captura também atualiza
+  atomicamente o alias estável `artifacts/render/<scene_id>-color.png`
+  com os mesmos bytes (issue #97), depois do artefato por conteúdo —
+  é ele que o `regression_diff` pareia por cena. A escrita é atômica (temporário no
   mesmo diretório + `rename`), recusando symlink em qualquer
   componente do destino e alvo existente que não seja arquivo regular
   (`RENDER_ARTIFACT_PATH_UNSAFE`), com contenção revalidada
@@ -267,6 +270,17 @@ são estas:
   pode virar resultado: diagnóstico de erro agregado
   `REGRESSION_TEST_ID_INVALID` (contagem e exemplos) e `passed:
   false` — nunca descarte silencioso.
+- **Pareamento por cena (issue #97):** stem
+  `<scene>-color-<hash16>` (artefato endereçado por conteúdo do
+  `render_capture`) canonicaliza para o teste `<scene>-color` quando
+  o alias estável `<scene>-color.png` existe num dos lados. O
+  candidato comparado é sempre o alias (captura mais recente da
+  cena); o baseline é o alias ou, sem ele, o arquivo por conteúdo
+  nomeado. União automática deduplica alias + artefatos da mesma
+  cena num único teste. Artefato antigo nunca aprova cena mudada: a
+  mudança reprova por SSIM (`failed`), no `tests` explícito no nome
+  antigo e no automático. Sem alias em nenhum lado, pareamento
+  literal `<test_id>.png` (diretórios legados/genéricos).
 - **Gate fixo do C1:** limiares do baseline v2
   (`min_mean_luma=0,01`, `min_ssim=0,98`,
   `min_worst_block_ssim=0,98`) aplicados a candidato × baseline;

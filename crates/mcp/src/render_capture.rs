@@ -28,7 +28,11 @@
 //! Artefato: PNG em `artifacts/render/<scene_id>-color-<hash16>.png`
 //! dentro do projeto, onde `hash16` são os 16 primeiros hex do sha256 dos
 //! bytes do PNG — caminho determinístico e endereçado por conteúdo (mesma
-//! cena+resolução ⇒ mesmo PNG, mesmo caminho, mesmo hash). A escrita é
+//! cena+resolução ⇒ mesmo PNG, mesmo caminho, mesmo hash), que é o
+//! caminho devolvido na resposta. Cada captura também atualiza
+//! atomicamente o alias estável `artifacts/render/<scene_id>-color.png`
+//! com os mesmos bytes (#97): é ele que o `regression_diff` pareia por
+//! cena, para artefato antigo nunca mascarar cena mudada. A escrita é
 //! atômica (temporário no mesmo diretório + `rename`) recusando symlink
 //! em qualquer componente do destino e alvo que não seja arquivo regular.
 //!
@@ -758,6 +762,12 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         let relative = format!("artifacts/render/{scene_id}-color-{short}.png");
         write_artifact(&loaded.root, &relative, &png, deadline)?;
         deadline.check()?;
+        // Alias estável da cena (#97), depois do artefato por conteúdo:
+        // se o deadline vencer entre os dois, o alias antigo continua
+        // apontando a captura anterior completa, nunca bytes parciais.
+        let alias = format!("artifacts/render/{scene_id}-color.png");
+        write_artifact(&loaded.root, &alias, &png, deadline)?;
+        deadline.check()?;
         images.push(json!({
             "pass": "color",
             "path": relative,
@@ -862,6 +872,10 @@ mod tests {
             sha256_prefixed(&bytes),
             image["sha256"].as_str().unwrap_or_default()
         );
+        // Alias estável da cena (#97) com os mesmos bytes.
+        let alias_bytes =
+            fs::read(fixture.root.join("artifacts/render/main_hall-color.png")).unwrap_or_default();
+        assert_eq!(alias_bytes, bytes);
         let decoded = engine_render::decode_png(&bytes);
         assert!(decoded.is_ok());
         if let Ok(frame) = decoded {
