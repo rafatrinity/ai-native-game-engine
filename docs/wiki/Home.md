@@ -4,8 +4,8 @@
 ![core](https://img.shields.io/badge/core-Rust-000000?logo=rust)
 ![IR](https://img.shields.io/badge/IR-v1_(JSON%2FTOML)-blue)
 ![shaders](https://img.shields.io/badge/shaders-Slang-6f42c1)
-![render](https://img.shields.io/badge/render-Vulkan_RT-ac162c?logo=vulkan)
-![AI](https://img.shields.io/badge/AI-MCP_%2F_gRPC-0e7490)
+![render](https://img.shields.io/badge/render-CPU_(Vulkan_RT_alvo_futuro)-ac162c?logo=vulkan)
+![AI](https://img.shields.io/badge/AI-MCP_(gRPC_alvo_futuro)-0e7490)
 
 > [!IMPORTANT]
 > **Status atual:** C0 e C1 fechados — loop vertical só-MCP provado (#69)
@@ -36,10 +36,10 @@ IA e web) do **runtime final** (execução local nativa).
 | **Core do Motor** | Rust | Base nativa com fronteiras isoladas e versionadas entre subsistemas |
 | **Representação Intermediária** | IR v1 (JSON / TOML) | Descrição declarativa de cenas, materiais, física e metadados validados por schema |
 | **Shaders** | Slang | Pipeline de shaders via IR único |
-| **Renderização** | Vulkan RT | Ray tracing em GPUs com RT Cores sob demanda |
+| **Renderização** | CPU (gate visual, raster ortográfico, PNG) — Vulkan RT é alvo futuro | Hoje: gate visual e golden PNG em CPU; ray tracing em GPUs com RT Cores é o alvo futuro |
 | **Física** | Física determinística | Simulação reproduzível e telemetria determinística |
 | **Assets** | PBR / glTF | Pipeline de materiais fisicamente baseados e ativos padronizados |
-| **Orquestração AI-Native** | MCP / gRPC | Exposição de ferramentas estruturadas para agentes de IA na nuvem |
+| **Orquestração AI-Native** | MCP (atual) / gRPC (alvo futuro) | Exposição de ferramentas estruturadas para agentes de IA; hoje MCP stdio local |
 | **Validação Visual e Testes** | Passes de debug + Regression gates | Inspeção via `Albedo`, `Normal`, `Depth` e `Heatmap` |
 | **Interface de Direção** | Web leve (Desktop / Celular) | Controle de criação acessível remotamente |
 | **Distribuição** | Exportação nativa standalone | Execução local com latência zero e sem custo contínuo de servidor |
@@ -52,7 +52,7 @@ IA e web) do **runtime final** (execução local nativa).
 2. **Text-first e declarativa:** cenas, materiais, física e metadados vivem em JSON/TOML validados por schema e versionados em Git.
 3. **Criação vs. Runtime:** a nuvem existe apenas na autoria. O jogo exportado roda localmente com latência zero e sem custo contínuo de servidor.
 4. **Loop AI-Native verificável:** ferramentas estruturadas (MCP/gRPC) com telemetria determinística, passes de debug (`Albedo`, `Normal`, `Depth`, `Heatmap`) e regression gates.
-5. **CPU Build vs. GPU Render:** compilação, shaders e compressão de texturas rodam em CPU barata; GPUs com RT Cores entram sob demanda apenas para rendering e previews.
+5. **CPU Build vs. GPU Render (alvo futuro):** compilação, shaders e compressão de texturas rodam em CPU barata; GPU workers com RT Cores são alvo futuro e entram sob demanda apenas para rendering e previews — hoje o gate visual roda em CPU.
 
 ---
 
@@ -65,7 +65,7 @@ flowchart TB
         AI["Agentes de IA (MCP / gRPC)"]
         IR["IR v1 Declarativo (JSON / TOML + Schemas em Git)"]
         CPU["Build Workers (CPU)<br/>Compilação, Slang, Compressão"]
-        GPU["GPU Workers (RT Cores / Vulkan RT)<br/>Rendering, Previews e Passes de Debug"]
+        GPU["GPU Workers — alvo futuro (RT Cores / Vulkan RT)<br/>Rendering, Previews e Passes de Debug"]
 
         UI --> AI
         AI <--> IR
@@ -91,7 +91,7 @@ dependências entre as crates estão em
 
 ```mermaid
 flowchart LR
-    M0["M0 ✓<br/>Governança, Arquitetura<br/>& Contratos (IR v1, MCP v1)"] --> M1["M1<br/>Fundação do Motor &<br/>Simulação Headless"]
+    M0["M0 ✓<br/>Governança, Arquitetura<br/>& Contratos (IR v1, MCP v1)"] --> M1["M1 ✓<br/>Fundação do Motor &<br/>Simulação Headless"]
     M1 --> M2["M2<br/>Interface Nativa de IA<br/>(MCP, Hot-Reload, Gates)"]
     M2 --> M3["M3<br/>Pipeline Gráfico<br/>(Slang, Vulkan RT, PBR/glTF)"]
     M3 --> M4["M4<br/>Exportador Nativo<br/>Multiplataforma"]

@@ -1,15 +1,15 @@
 {
   "crates": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
   "forbidden_edges": {
-    "ir": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script"],
-    "core": ["physics", "scene", "render", "runtime", "mcp", "export", "script"],
-    "physics": ["scene", "render", "runtime", "mcp", "export", "script"],
-    "scene": ["physics", "render", "runtime", "mcp", "export", "script"],
+    "ir": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
+    "core": ["physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
+    "physics": ["scene", "render", "runtime", "mcp", "export", "script", "shaders"],
+    "scene": ["physics", "render", "runtime", "mcp", "export", "script", "shaders"],
     "render": ["physics", "runtime", "mcp", "export", "script"],
-    "runtime": ["mcp", "export"],
-    "mcp": ["export"],
-    "export": ["mcp"],
-    "script": ["physics", "scene", "render", "runtime", "mcp", "export"],
+    "runtime": ["mcp", "export", "shaders"],
+    "mcp": ["export", "shaders"],
+    "export": ["mcp", "shaders"],
+    "script": ["physics", "scene", "render", "runtime", "mcp", "export", "shaders"],
     "shaders": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script"]
   },
   "core_crates": ["ir", "core", "physics", "scene"],

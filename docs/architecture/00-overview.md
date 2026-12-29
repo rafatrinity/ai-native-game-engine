@@ -115,6 +115,16 @@ teste de arquitetura Rust e pelo verificador Python do CI
 (`.github/scripts/architecture_policy.py`); editar um caminho sem o outro
 é impossível sem editar o mesmo arquivo (issue #72).
 
+Exceção explícita dessa política (issue #88): `shaders` é alvo proibido
+para `ir`, `core`, `physics`, `scene`, `runtime`, `mcp`, `export` e
+`script` — nenhum deles pode depender de `engine-shaders`. A única
+exceção é `render`, que **pode** depender de `engine-shaders` no futuro,
+quando o renderer GPU consumir o SPIR-V produzido pelo pipeline Slang;
+hoje essa dependência ainda não existe (o gate visual é CPU). A exceção
+vive aqui, e não como comentário no JSON (que não aceita comentários nem
+tem campo de notas/exceções no schema validado): na política, ela é a
+ausência deliberada de `shaders` nos `forbidden_edges` de `render`.
+
 ### Módulos planejados (ainda fora do workspace)
 
 ```mermaid

@@ -790,7 +790,7 @@ fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
     expected.sort();
     assert_eq!(
         members, expected,
-        "`[workspace] members` deve listar exatamente os 9 crates esperados"
+        "`[workspace] members` deve listar exatamente os 10 crates esperados"
     );
     Ok(())
 }
@@ -1090,7 +1090,8 @@ fn shared_policy_fixtures_match_the_python_verifier() -> Result<(), String> {
 
 /// Paridade Python×Rust sobre manifests: os mesmos fixtures são
 /// exercitados pelo unittest do verificador Python, como se fossem o
-/// manifest do crate `core` (proibido de depender de engine-runtime e
+/// manifest do crate `core` (proibido de depender de engine-runtime,
+/// engine-shaders e
 /// de nomes com segmento proibido). O prefixo do nome diz o veredito:
 /// `isolation-*`/`workspace-isolation-*` reprovam por isolamento,
 /// `edge-*`/`workspace-edge-*` por fronteira, `clean-*`/

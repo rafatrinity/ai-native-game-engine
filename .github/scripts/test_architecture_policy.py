@@ -8,12 +8,13 @@ from pathlib import Path
 import architecture_policy as ap
 
 POLICY = {
-    "crates": ["ir", "core", "mcp", "runtime"],
+    "crates": ["ir", "core", "mcp", "runtime", "shaders"],
     "forbidden_edges": {
-        "ir": ["core", "mcp", "runtime"],
-        "core": ["mcp", "runtime"],
-        "mcp": [],
-        "runtime": ["mcp"],
+        "ir": ["core", "mcp", "runtime", "shaders"],
+        "core": ["mcp", "runtime", "shaders"],
+        "mcp": ["shaders"],
+        "runtime": ["mcp", "shaders"],
+        "shaders": ["core", "mcp", "runtime"],
     },
     "core_crates": ["ir", "core"],
     "isolation_banned": ["tokio", "aws"],
@@ -77,7 +78,8 @@ class ArchitecturePolicyTest(unittest.TestCase):
     def test_shared_manifest_fixtures(self):
         # Paridade Python×Rust sobre manifests: os mesmos fixtures são
         # exercitados pelo teste Rust crates/core/tests/architecture.rs
-        # (crate `core`, proibido de depender de engine-runtime e de
+        # (crate `core`, proibido de depender de engine-runtime,
+        # engine-shaders e de
         # nomes com segmento `tokio`). O prefixo do nome diz o veredito:
         # isolation-*/workspace-isolation-* reprovam por isolamento,
         # edge-*/workspace-edge-* por fronteira, clean-*/workspace-clean-*
