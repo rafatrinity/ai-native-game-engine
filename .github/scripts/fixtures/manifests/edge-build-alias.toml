@@ -1,0 +1,2 @@
+[build-dependencies]
+rt = { package = "engine-runtime", path = "../runtime" }

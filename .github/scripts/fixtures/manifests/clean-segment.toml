@@ -1,0 +1,3 @@
+[dependencies]
+hypervisor-tools = "1"
+serde = "1"

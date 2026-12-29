@@ -1,0 +1,2 @@
+[dependencies]
+TOKIO = { package = "serde", version = "1" }

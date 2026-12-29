@@ -27,7 +27,15 @@ jobs:
       - name: Install Rust toolchain and LLVM tools
         run: rustup toolchain install 1.101.0 --profile minimal --component llvm-tools-preview
 
+      - name: Cache cargo-llvm-cov binary
+        id: cache-llvm-cov
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: cargo-llvm-cov-0.9.4-${{ runner.os }}-rust-1.101.0
+
       - name: Install cargo-llvm-cov
+        if: steps.cache-llvm-cov.outputs.cache-hit != 'true'
         run: cargo install cargo-llvm-cov --version 0.9.4 --locked
 
       - name: Generate coverage JSON

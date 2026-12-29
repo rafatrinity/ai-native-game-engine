@@ -1,0 +1,4 @@
+[dependencies]
+net = { package = "tokio", version = "1" }
+[dependencies]
+net = { package = "serde", version = "1" }
