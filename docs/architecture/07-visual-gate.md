@@ -1,8 +1,10 @@
 # Gate visual (engine-render)
 
 Regression gates visuais CPU: black-frame, NaN e SSIM. Nível de CI da
-evidência: **CPU** (`CiTier::Cpu` na `Evidence`); lavapipe/GPU são níveis
-declarados, ainda sem produtor.
+evidência do gate: **CPU** (`CiTier::Cpu` na `Evidence`). O nível
+lavapipe (`CiTier::Lavapipe`) ganhou produtor na fatia 1 da #11 (backend
+Vulkan headless, abaixo); GPU física continua nível declarado sem
+produtor.
 
 ## SSIM por janela e canal (fatia 1 da #70)
 
@@ -93,3 +95,48 @@ cena declarada acima (ou a nova cena, documentada aqui); (3) atualizar o
 sha256 e a descrição neste arquivo no mesmo PR; (4) revisão adversarial
 confere o diff visual (antes/depois) antes do merge. Golden divergindo no
 CI é regressão até prova revisada em contrário.
+
+## Backend Vulkan headless em lavapipe (fatia 1 da #11)
+
+Estado atual: `crates/render/src/vulkan.rs`, atrás da feature `vulkan`
+(desligada por padrão — build e cobertura padrão não puxam wgpu).
+`render_bodies_vulkan(bodies, view, vertex_spirv, fragment_spirv)`
+renderiza o mesmo snapshot do raster CPU (mesma projeção ortográfica XY,
+cores, fundo e ordem de pintura, sem depth) numa textura `Rgba8Unorm`
+offscreen via wgpu/Vulkan e lê o frame de volta. Alvo futuro continua
+sendo RT/PBR e GPU física; esta fatia é só o raster mínimo que prova a
+cadeia Slang → SPIR-V → Vulkan → frame → gate.
+
+- **Adapter fallback forçado** (`force_fallback_adapter`): o produtor é o
+  driver de software (lavapipe/Mesa), não a GPU da máquina. Sem adapter
+  fallback, erro estruturado `VulkanError::NoFallbackAdapter` — nunca
+  fallback silencioso para GPU física. Forçar fallback não basta como
+  prova: o `adapter.get_info()` do adapter efetivamente selecionado é
+  validado antes de `request_device`/renderização (backend Vulkan,
+  `device_type` CPU, nome/driver contendo `lavapipe` ou `llvmpipe` — o
+  Mesa reporta o device como `llvmpipe (LLVM ...)`); divergência é
+  `VulkanError::UnexpectedAdapter` nomeando o adapter recebido, sem
+  frame. O teste lavapipe assevera essa identidade.
+- **Shaders**: fontes de referência em `REFERENCE_VERTEX_SLANG`/
+  `REFERENCE_FRAGMENT_SLANG` (posição NDC + cor por vértice), compiladas
+  pelo pipeline Slang pinado de `engine-shaders`, entry `main`, stages
+  `vertex`/`fragment` separados. O SPIR-V entra no wgpu pelo caminho
+  validado (`ShaderSource::SpirV`/Naga), sem `unsafe`.
+- **Determinismo por driver**: mesma entrada no mesmo driver produz PNG
+  byte a byte igual (cobrado no teste, duas renderizações). Entre
+  drivers/versões de Mesa a igualdade de bytes **não** é prometida —
+  por isso a comparação com o raster CPU é pelo gate SSIM (médio e pior
+  bloco `>= 0.98`, baseline v2), não por hash dourado. Hash de PNG
+  lavapipe é evidência de uma execução, não baseline.
+- **Prova**: `crates/render/tests/vulkan_lavapipe.rs`, só com
+  `VULKAN_LAVAPIPE_REQUIRED=1` (padrão `SLANGC_REAL_REQUIRED`; sem o env
+  é no-op declarado, sem a feature o arquivo sai da compilação). Cena:
+  chão estático `[0,-0.5,0]`/`[5,0.5,0.5]` + caixa dinâmica
+  `[1,0.5,0]`/`[0.5,0.5,0.5]`, vista do golden C1 (128×96, 32 px/m,
+  centro `[0,0.5]`). Job `vulkan-lavapipe` do CI instala
+  `mesa-vulkan-drivers` + slangc pinado (mesmo padrão do job
+  `shaders-real-slangc`) e publica device/driver no summary; o job ainda
+  não é required no ruleset (decisão do dono).
+- **Limites**: até 4096 px/eixo, 4096×4096 pixels, 1.000.000 de corpos;
+  entrada inválida reprova com erro estruturado antes de tocar no
+  driver, com as mesmas regras de vista/corpo do raster CPU.

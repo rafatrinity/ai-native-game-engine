@@ -71,7 +71,7 @@ flowchart TB
     end
 
     subgraph Apresentacao ["Apresentação"]
-        RENDER["engine-render<br/>crates/render<br/>Gate visual CPU, raster e PNG"]
+        RENDER["engine-render<br/>crates/render<br/>Gate visual CPU, raster, PNG e Vulkan lavapipe (feature)"]
         SHADERS["engine-shaders<br/>crates/shaders<br/>Slang pinado, checksum e reflexão"]
     end
 
@@ -89,6 +89,7 @@ flowchart TB
     RENDER --> CORE
     RENDER --> IR
     RENDER --> SCENE
+    RENDER --> SHADERS
     RUNTIME --> CORE
     RUNTIME --> PHYSICS
     RUNTIME --> SCENE
@@ -120,9 +121,10 @@ teste de arquitetura Rust e pelo verificador Python do CI
 Exceções explícitas dessa política: `shaders` é alvo proibido para
 `ir`, `core`, `physics`, `scene`, `runtime`, `export` e `script` —
 nenhum deles pode depender de `engine-shaders` (issue #88). Duas
-exceções: `render`, que **pode** depender de `engine-shaders` no futuro,
-quando o renderer GPU consumir o SPIR-V produzido pelo pipeline Slang
-(hoje essa dependência ainda não existe; o gate visual é CPU), e `mcp`,
+exceções: `render`, que depende de `engine-shaders` atrás da feature
+`vulkan` (desligada por padrão) desde a fatia 1 da #11 — o backend
+Vulkan headless consome o SPIR-V produzido pelo pipeline Slang; sem a
+feature, o gate visual continua só CPU —, e `mcp`,
 composition root das ferramentas, que depende de `engine-shaders` desde
 a fatia 1 da #91 para o `shader_check` compilar Slang pelo pipeline
 pinado. As exceções vivem aqui, e não como comentário no JSON (que não
@@ -153,7 +155,7 @@ flowchart LR
 - `crates/core` (`engine-core`): tipos base, matemática determinística e RNG com seed explícita.
 - `crates/physics` (`engine-physics`): física headless determinística, isolada de nuvem e renderização; colisão mínima dinâmico×estático AABB (#70), forma fora do hash canônico.
 - `crates/scene` (`engine-scene`): scene graph e componentes declarativos.
-- `crates/render` (`engine-render`): gate visual CPU (SSIM por janela/canal, baseline v2), rasterização ortográfica determinística e PNG próprio para golden frame (#70). Vulkan RT/PBR são alvo futuro, ainda sem renderer GPU.
+- `crates/render` (`engine-render`): gate visual CPU (SSIM por janela/canal, baseline v2), rasterização ortográfica determinística e PNG próprio para golden frame (#70); backend Vulkan headless offscreen atrás da feature `vulkan` (adapter fallback/lavapipe, SPIR-V Slang pinado, fatia 1 da #11). Vulkan RT/PBR e GPU física são alvo futuro.
 - `crates/shaders` (`engine-shaders`): pipeline Slang com toolchain pinada e checksum verificado, compilação com timeout/include restrito e reflexão de bindings; Slang real exercitado no CI (#71).
 - `crates/runtime` (`engine-runtime`): runtime nativo standalone, sem dependência de nuvem/MCP; script WASM opcional via `engine-script`, impulsos aplicados ao mundo candidato antes da integração, tick transacional (falha de hook/script/física descarta o candidato e restaura a instância do script por reinstanciação + replay dos ticks confirmados, com histórico limitado por teto de contextos/posições; rollback sem restauração integral garantida — falha de replay ou histórico truncado — marca o script inválido com erro explícito até attach/reload válido, nunca continuação silenciosa).
 - `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 8 ferramentas implementadas de 9 declaradas no contrato v1, composition root que depende de `engine-shaders` para o `shader_check` e de `engine-render` para o `render_capture`/`regression_diff` (#91), sem depender de `engine-runtime` em produção.
