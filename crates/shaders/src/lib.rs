@@ -686,6 +686,13 @@ fn checksum_diag(path: &Path, expected: &str, actual: &str) -> ShaderDiagnostic 
 /// `expected_sha256` quando presente. Conteúdo trocado no mesmo caminho
 /// força reverificação completa; hash esperado divergente do conteúdo
 /// atual retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário.
+///
+/// O mutex do cache nunca é segurado durante a verificação externa
+/// (leitura/execução do binário): a consulta acontece sob lock, o lock é
+/// liberado para verificar e readquirido só para inserir o resultado.
+/// Chamadas concorrentes com cache frio podem verificar em duplicidade —
+/// aceitável —, mas nenhuma espera sem deadline atrás da verificação de
+/// outra: cada uma obedece ao próprio `timeout`.
 fn verify_cached(
     path: &Path,
     expected_sha256: Option<&str>,
@@ -694,41 +701,48 @@ fn verify_cached(
     let resolved = resolve_path(path);
     let expected = normalize_expected(expected_sha256);
     let current_sha256 = std::fs::read(&resolved).ok().map(|b| sha256_hex(&b));
-    let mut cache = identity_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = cache.get(&resolved) {
-        let same_content = current_sha256.is_some() && entry.content_sha256 == current_sha256;
-        if same_content {
-            if entry.expected_sha256 == expected {
-                return entry.result.clone();
-            }
-            // Mesmo conteúdo, outro hash esperado: decide sem executar.
-            if let (Some(want), Some(actual)) = (&expected, &current_sha256) {
-                if want != actual {
-                    return Err(checksum_diag(&resolved, want, actual));
+    {
+        let cache = identity_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(&resolved) {
+            let same_content = current_sha256.is_some() && entry.content_sha256 == current_sha256;
+            if same_content {
+                if entry.expected_sha256 == expected {
+                    return entry.result.clone();
                 }
+                // Mesmo conteúdo, outro hash esperado: decide sem executar.
+                if let (Some(want), Some(actual)) = (&expected, &current_sha256) {
+                    if want != actual {
+                        return Err(checksum_diag(&resolved, want, actual));
+                    }
+                }
+                if let Ok(identity) = &entry.result {
+                    return Ok(identity.clone());
+                }
+                // Erro cacheado sob outro hash esperado pode não valer mais
+                // (ex.: checksum); reverifica abaixo.
             }
-            if let Ok(identity) = &entry.result {
-                return Ok(identity.clone());
-            }
-            // Erro cacheado sob outro hash esperado pode não valer mais
-            // (ex.: checksum); reverifica abaixo.
         }
     }
+    // Lock liberado: a verificação externa roda sem bloquear outras
+    // chamadas, que consultam o cache e verificam por conta própria.
     let result = verify_toolchain_at(&resolved, expected.as_deref(), timeout);
     let content_sha256 = match &result {
         Ok(identity) => Some(identity.sha256.clone()),
         Err(_) => current_sha256,
     };
-    cache.insert(
-        resolved,
-        CacheEntry {
-            content_sha256,
-            expected_sha256: expected,
-            result: result.clone(),
-        },
-    );
+    identity_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            resolved,
+            CacheEntry {
+                content_sha256,
+                expected_sha256: expected,
+                result: result.clone(),
+            },
+        );
     result
 }
 
@@ -1824,6 +1838,55 @@ mod tests {
         // E com o hash certo sobre a identidade cacheada, serve do cache.
         let sha = ok.map(|i| i.sha256).unwrap_or_default();
         assert!(verify_cached(&fake, Some(&sha), Duration::from_secs(5)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_cache_cold_concurrent_short_budget_times_out_without_waiting() {
+        use std::os::unix::fs::PermissionsExt;
+        // Cache frio + verificação lenta em andamento: a segunda chamada,
+        // com orçamento curto, não pode esperar sem deadline atrás do
+        // mutex da primeira — verifica por conta própria e estoura o
+        // próprio teto.
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-cache-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let fake = dir.join("slangc-slow");
+        let marker = dir.join("started");
+        let body = format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 2\necho {SLANG_VERSION}\n",
+            marker.display()
+        );
+        assert!(std::fs::write(&fake, body).is_ok());
+        assert!(std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let slow_fake = fake.clone();
+        let slow =
+            std::thread::spawn(move || verify_cached(&slow_fake, None, Duration::from_secs(10)));
+        // Espera a verificação lenta estar de fato em andamento.
+        let wait_start = std::time::Instant::now();
+        while !marker.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "verificação lenta não iniciou");
+        let start = std::time::Instant::now();
+        let err = verify_cached(&fake, None, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_COMPILE_TIMEOUT"),
+            "orçamento curto deveria estourar o próprio teto: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "chamada curta esperou a verificação lenta: {elapsed:?}"
+        );
+        let slow_result = slow
+            .join()
+            .unwrap_or_else(|_| Err(crate::diag("SHADER_IO", "thread lenta panicked".to_owned())));
+        assert!(slow_result.is_ok(), "verificação lenta: {slow_result:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
