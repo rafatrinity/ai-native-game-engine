@@ -370,7 +370,17 @@ são estas:
   dos originais) são preparados antes do primeiro `rename` (pacote
   primeiro, executável por último); falha na segunda publicação —
   ou deadline entre elas, no MCP — faz rollback da primeira,
-  preservando a versão anterior dos dois arquivos. `output_path` com o mesmo caminho normalizado do
+  preservando a versão anterior dos dois arquivos. A identidade
+  (dev+ino, Unix) de cada destino original é registrada na
+  preparação e revalidada imediatamente antes de cada `rename`
+  nas duas implementações: destino substituído concorrentemente
+  (antes da publicação ou entre os dois renames) aborta com
+  rollback preservando o arquivo concorrente, e o original do
+  lado substituído fica no backup nomeado no erro. Modificação
+  in-place do mesmo inode por escritor concorrente não muda a
+  identidade e está fora do modelo single-writer (sem lock
+  inter-processo novo), como a janela residual entre revalidar e
+  renomear. `output_path` com o mesmo caminho normalizado do
   `game.pak` ao lado (`game.pak` na raiz ou `dist/game.pak`, por
   exemplo) é recusado com `EXPORT_OUTPUT_PATH_UNSAFE` antes de
   qualquer escrita, nas duas implementações (`export_build` e

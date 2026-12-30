@@ -57,7 +57,14 @@
 //! diretório/arquivo por symlink entre validação e `rename` — janela
 //! TOCTOU) está fora do modelo, como no `shader_check` e no
 //! `scene_patch` (contrato em `docs/architecture/03-mcp-contract.md`). A
-//! contenção é revalidada imediatamente antes do `rename`.
+//! contenção é revalidada imediatamente antes do `rename` e, no par
+//! transacional do `export_build`, a identidade (dev+ino, Unix) de
+//! cada destino original é registrada na preparação e revalidada
+//! antes de cada `rename`: destino substituído concorrentemente
+//! aborta com rollback preservando o arquivo concorrente
+//! (REV-005). Modificação in-place do mesmo inode não muda a
+//! identidade e segue fora do modelo single-writer, sem lock novo;
+//! a janela residual entre revalidar e renomear idem.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -309,19 +316,57 @@ fn ensure_artifact_parent(
     Ok(canonical)
 }
 
+/// Identidade de arquivo no Unix: `(dev, ino)`. Distingue o
+/// destino original de substituto concorrente com o mesmo
+/// caminho/tipo (REV-005); modificação in-place mantém a
+/// identidade e está fora do modelo single-writer.
+type FileIdentity = (u64, u64);
+
+fn file_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+fn path_identity(path: &Path) -> Option<FileIdentity> {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|metadata| file_identity(&metadata))
+}
+
+/// Estado do alvo na preparação: existência + identidade do
+/// original (Unix), revalidados antes de cada `rename`.
+struct ArtifactTargetState {
+    existed: bool,
+    identity: Option<FileIdentity>,
+}
+
 /// Alvo existente só pode ser arquivo regular (captura/export
 /// repetido); symlink/FIFO/dispositivo/diretório é recusado, nunca
-/// seguido pelo rename. Devolve se o alvo já existia.
+/// seguido pelo rename. Devolve existência e identidade do alvo.
 fn validate_artifact_target(
     target: &Path,
     destination: &ArtifactDestination<'_>,
-) -> Result<bool, ToolError> {
+) -> Result<ArtifactTargetState, ToolError> {
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             Err(destination.unsafe_error("alvo não é arquivo regular"))
         }
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(ArtifactTargetState {
+            existed: true,
+            identity: file_identity(&metadata),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ArtifactTargetState {
+            existed: false,
+            identity: None,
+        }),
         Err(e) => Err(super::io_error(e)),
     }
 }
@@ -330,7 +375,8 @@ fn validate_artifact_target(
 /// mesmo diretório (escrito em blocos com deadline, sincronizado,
 /// permissões aplicadas) e, no par transacional, backup por hard
 /// link do original. Publicar é só `rename` após revalidar
-/// contenção/alvo (REV-004).
+/// contenção/alvo e a identidade (dev+ino) do destino original
+/// registrada na preparação (REV-004/REV-005).
 pub(super) struct PreparedArtifact<'a> {
     relative: String,
     parent: PathBuf,
@@ -338,33 +384,97 @@ pub(super) struct PreparedArtifact<'a> {
     temp: PathBuf,
     backup: Option<PathBuf>,
     existed: bool,
+    /// Identidade do destino original na preparação (Unix).
+    original_identity: Option<FileIdentity>,
+    /// Identidade do temporário criado por esta chamada: é o
+    /// arquivo publicado pelo `rename` e o único que o rollback
+    /// pode remover/substituir.
+    temp_identity: Option<FileIdentity>,
+    /// Identidade do backup criado por esta chamada.
+    backup_identity: Option<FileIdentity>,
     destination: &'a ArtifactDestination<'a>,
 }
 
 impl PreparedArtifact<'_> {
-    /// Remove temporário e backup desta chamada; nunca toca o alvo.
-    pub(super) fn discard(&self) {
-        let _ = fs::remove_file(&self.temp);
+    /// Remove `path` só se ele ainda é o arquivo de identidade
+    /// registrada (arquivo concorrente que ocupou o caminho fica).
+    /// Sem identidade (não-Unix), mantém o comportamento anterior.
+    fn remove_if_identity(path: &Path, identity: Option<FileIdentity>) {
+        if identity.is_none() || path_identity(path) == identity {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Remove temporário e backup desta chamada sem tocar o alvo.
+    /// Se o alvo foi substituído concorrentemente e o backup é a
+    /// cópia de recuperação do original, ele é preservado e a
+    /// nota devolvida nomeia o caminho para o erro.
+    pub(super) fn discard(&self) -> Option<String> {
+        Self::remove_if_identity(&self.temp, self.temp_identity);
+        let backup = self.backup.as_ref()?;
+        let recovery = self.backup_identity.is_some()
+            && self.backup_identity == self.original_identity
+            && path_identity(&self.target) != self.original_identity;
+        if recovery {
+            return Some(format!(
+                "original de {} preservado em {}",
+                self.relative,
+                backup.display()
+            ));
+        }
+        Self::remove_if_identity(backup, self.backup_identity);
+        None
+    }
+
+    /// Limpeza após publicação bem-sucedida: backup não é mais
+    /// necessário (removido só se ainda é o criado aqui).
+    fn discard_after_success(&self) {
+        Self::remove_if_identity(&self.temp, self.temp_identity);
         if let Some(backup) = &self.backup {
-            let _ = fs::remove_file(backup);
+            Self::remove_if_identity(backup, self.backup_identity);
         }
     }
 
     /// Desfaz a publicação: restaura o original pelo backup ou
-    /// remove o arquivo criado. Backup que não pôde ser restaurado
-    /// é preservado e nomeado no erro, nunca apagado em silêncio.
+    /// remove o arquivo criado. Se o alvo já não é o arquivo
+    /// publicado (substituído concorrentemente), o rollback é
+    /// barrado para não sobrescrever/remover o arquivo
+    /// concorrente e o backup é preservado e nomeado no erro,
+    /// nunca apagado em silêncio.
     fn rollback(
         &self,
         rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<(), String> {
+        let current = path_identity(&self.target);
+        let substituted =
+            self.temp_identity.is_some() && current.is_some() && current != self.temp_identity;
+        if substituted {
+            let recovery = match &self.backup {
+                Some(backup) => format!("; original preservado em {}", backup.display()),
+                None => String::new(),
+            };
+            return Err(format!(
+                "rollback de {} barrado: destino substituído concorrentemente e preservado{recovery}",
+                self.relative
+            ));
+        }
         match &self.backup {
-            Some(backup) => rename(backup, &self.target).map_err(|error| {
-                format!(
-                    "rollback de {} falhou ({error}); original preservado em {}",
-                    self.relative,
-                    backup.display()
-                )
-            }),
+            Some(backup) => {
+                if self.backup_identity.is_some() && path_identity(backup) != self.backup_identity {
+                    return Err(format!(
+                        "rollback de {} barrado: backup substituído concorrentemente e preservado em {}",
+                        self.relative,
+                        backup.display()
+                    ));
+                }
+                rename(backup, &self.target).map_err(|error| {
+                    format!(
+                        "rollback de {} falhou ({error}); original preservado em {}",
+                        self.relative,
+                        backup.display()
+                    )
+                })
+            }
             None => match fs::remove_file(&self.target) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -392,7 +502,7 @@ pub(super) fn prepare_artifact<'a>(
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| destination.unsafe_error("sem arquivo"))?;
     let target = parent.join(&name);
-    let existed = validate_artifact_target(&target, destination)?;
+    let target_state = validate_artifact_target(&target, destination)?;
     // REV-003: temporário sempre com create_new (nunca trunca
     // arquivo preexistente, que pode ser asset do projeto plantado
     // no caminho previsível); em colisão, tenta nome único com
@@ -426,13 +536,23 @@ pub(super) fn prepare_artifact<'a>(
             "sem nome temporário livre após 128 tentativas",
         ))
     })?;
+    let temp_identity = match file.metadata() {
+        Ok(metadata) => file_identity(&metadata),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Err(super::io_error(error));
+        }
+    };
     let prepared = PreparedArtifact {
         relative: relative.to_owned(),
         parent,
         target,
         temp: temp.clone(),
         backup: None,
-        existed,
+        existed: target_state.existed,
+        original_identity: target_state.identity,
+        temp_identity,
+        backup_identity: None,
         destination,
     };
     // Escrita em blocos com checkpoint de deadline entre eles e
@@ -465,7 +585,7 @@ pub(super) fn prepare_artifact<'a>(
         Ok(())
     });
     if let Err(error) = result {
-        prepared.discard();
+        let _ = prepared.discard();
         return Err(error);
     }
     Ok(prepared)
@@ -479,6 +599,14 @@ pub(super) fn prepare_artifact_backup(
 ) -> Result<(), ToolError> {
     if !prepared.existed {
         return Ok(());
+    }
+    // Não fazer backup de substituto concorrente: a identidade
+    // registrada na preparação precisa ainda ser a do alvo.
+    let state = validate_artifact_target(&prepared.target, prepared.destination)?;
+    if !state.existed || state.identity != prepared.original_identity {
+        return Err(prepared
+            .destination
+            .unsafe_error("destino substituído concorrentemente durante a preparação"));
     }
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let name = prepared
@@ -496,6 +624,7 @@ pub(super) fn prepare_artifact_backup(
         };
         match fs::hard_link(&prepared.target, &backup) {
             Ok(()) => {
+                prepared.backup_identity = path_identity(&backup);
                 prepared.backup = Some(backup);
                 return Ok(());
             }
@@ -509,9 +638,12 @@ pub(super) fn prepare_artifact_backup(
     )))
 }
 
-/// Revalida contenção e alvo imediatamente antes do `rename`
-/// (TOCTOU: destino que virou symlink/fora da raiz não é
-/// renomeado; alvo que apareceu/desapareceu também não).
+/// Revalida contenção, alvo e identidade imediatamente antes do
+/// `rename` (REV-005: destino que virou symlink/fora da raiz, que
+/// apareceu/desapareceu ou que foi substituído por outro inode
+/// não é renomeado; o temporário também precisa ainda ser o
+/// criado aqui). Modificação in-place do mesmo inode não muda a
+/// identidade e está fora do modelo single-writer.
 fn revalidate_prepared(root: &Path, prepared: &PreparedArtifact<'_>) -> Result<(), ToolError> {
     let rechecked = ensure_artifact_parent(root, &prepared.relative, prepared.destination)?;
     if rechecked != prepared.parent {
@@ -519,11 +651,16 @@ fn revalidate_prepared(root: &Path, prepared: &PreparedArtifact<'_>) -> Result<(
             .destination
             .unsafe_error("destino mudou durante a gravação"));
     }
-    let exists_now = validate_artifact_target(&prepared.target, prepared.destination)?;
-    if exists_now != prepared.existed {
+    let state = validate_artifact_target(&prepared.target, prepared.destination)?;
+    if state.existed != prepared.existed || state.identity != prepared.original_identity {
         return Err(prepared
             .destination
-            .unsafe_error("destino mudou durante a gravação"));
+            .unsafe_error("destino substituído concorrentemente durante a gravação"));
+    }
+    if prepared.temp_identity.is_some() && path_identity(&prepared.temp) != prepared.temp_identity {
+        return Err(prepared
+            .destination
+            .unsafe_error("temporário substituído concorrentemente durante a gravação"));
     }
     Ok(())
 }
@@ -544,7 +681,7 @@ pub(super) fn write_artifact(
         .and_then(|()| revalidate_prepared(root, &prepared))
         .and_then(|()| fs::rename(&prepared.temp, &prepared.target).map_err(super::io_error));
     if result.is_err() {
-        prepared.discard();
+        let _ = prepared.discard();
     }
     result
 }
@@ -556,12 +693,16 @@ pub(super) struct ArtifactWrite<'a> {
     pub destination: &'a ArtifactDestination<'a>,
 }
 
-/// Publica o par preparado (primeiro, depois segundo). Qualquer
-/// falha — deadline, revalidação, primeiro ou segundo `rename` —
-/// preserva os dois originais: falha antes do primeiro rename só
-/// descarta temporários/backups; falha no segundo faz rollback do
-/// primeiro pelo backup (REV-004). `rename` é injetável para o
-/// teste de falha forçada na segunda publicação.
+/// Publica o par preparado (primeiro, depois segundo). A
+/// identidade de cada destino é revalidada imediatamente antes
+/// do seu `rename` (REV-005): substituição concorrente — antes
+/// da publicação ou entre os dois renames — aborta preservando o
+/// arquivo concorrente. Qualquer falha (deadline, revalidação,
+/// rename) faz rollback do primeiro pelo backup; backup que
+/// virou cópia de recuperação do original (destino substituído
+/// ou rollback barrado/falho) é preservado e nomeado no erro.
+/// `rename` é injetável para os testes de falha/substituição
+/// entre publicações.
 pub(super) fn publish_artifact_pair(
     root: &Path,
     first: &PreparedArtifact<'_>,
@@ -569,13 +710,18 @@ pub(super) fn publish_artifact_pair(
     deadline: &Deadline,
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), ToolError> {
-    let result = (|| -> Result<(), ToolError> {
+    let mut result = (|| -> Result<(), ToolError> {
         deadline.check()?;
-        revalidate_prepared(root, first)?;
         revalidate_prepared(root, second)?;
+        revalidate_prepared(root, first)?;
         rename(&first.temp, &first.target).map_err(super::io_error)?;
+        // Antes do segundo rename, deadline e identidade do
+        // segundo destino são revalidados de novo: substituição
+        // entre os renames aborta e o rollback restaura o
+        // primeiro original.
         let second_result = deadline
             .check()
+            .and_then(|()| revalidate_prepared(root, second))
             .and_then(|()| rename(&second.temp, &second.target).map_err(super::io_error));
         if let Err(mut error) = second_result {
             if let Err(rollback_error) = first.rollback(rename) {
@@ -585,32 +731,23 @@ pub(super) fn publish_artifact_pair(
         }
         Ok(())
     })();
-    // Sucesso: backups descartados. Falha: temporários e backup do
-    // segundo (não publicado) descartados; o backup do primeiro só
-    // sai se redundante (nada publicado: backup e alvo são o mesmo
-    // inode) ou já consumido pelo rollback — se o rollback falhou,
-    // ele é a cópia de recuperação e fica.
-    let _ = fs::remove_file(&first.temp);
-    let _ = fs::remove_file(&second.temp);
-    if let Some(backup) = &second.backup {
-        let _ = fs::remove_file(backup);
-    }
-    if let Some(backup) = &first.backup {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let redundant = result.is_ok()
-                || match (fs::metadata(&first.target), fs::metadata(backup)) {
-                    (Ok(target), Ok(backup_meta)) => target.ino() == backup_meta.ino(),
-                    _ => false,
-                };
-            if redundant {
-                let _ = fs::remove_file(backup);
-            }
+    if result.is_ok() {
+        first.discard_after_success();
+        second.discard_after_success();
+    } else {
+        let mut notes = Vec::new();
+        if let Some(note) = first.discard() {
+            notes.push(note);
         }
-        #[cfg(not(unix))]
-        if result.is_ok() {
-            let _ = fs::remove_file(backup);
+        if let Some(note) = second.discard() {
+            notes.push(note);
+        }
+        if let Err(error) = &mut result {
+            for note in notes {
+                if !error.message.contains(&note) {
+                    error.message = format!("{}; {note}", error.message).into_boxed_str();
+                }
+            }
         }
     }
     result
@@ -651,16 +788,23 @@ pub(super) fn write_artifact_pair(
         second.destination,
     ) {
         Ok(prepared) => prepared,
-        Err(error) => {
-            first_prepared.discard();
+        Err(mut error) => {
+            if let Some(note) = first_prepared.discard() {
+                error.message = format!("{}; {note}", error.message).into_boxed_str();
+            }
             return Err(error);
         }
     };
     let backups = prepare_artifact_backup(&mut first_prepared)
         .and_then(|()| prepare_artifact_backup(&mut second_prepared));
-    if let Err(error) = backups {
-        first_prepared.discard();
-        second_prepared.discard();
+    if let Err(mut error) = backups {
+        let notes: Vec<String> = [first_prepared.discard(), second_prepared.discard()]
+            .into_iter()
+            .flatten()
+            .collect();
+        for note in notes {
+            error.message = format!("{}; {note}", error.message).into_boxed_str();
+        }
         return Err(error);
     }
     publish_artifact_pair(

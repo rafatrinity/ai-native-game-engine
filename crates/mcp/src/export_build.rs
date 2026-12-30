@@ -316,11 +316,14 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         ));
     }
 
-    // Par transacional (REV-004): destinos validados e temporários
-    // + backups dos dois preparados antes de publicar; pacote
-    // primeiro, executável por último, e falha na segunda
-    // publicação (ou deadline entre elas) restaura a versão
-    // anterior dos dois — nunca um arquivo novo ao lado do velho.
+    // Par transacional (REV-004/REV-005): destinos validados e
+    // temporários + backups dos dois preparados antes de
+    // publicar, identidade (dev+ino) dos originais revalidada
+    // antes de cada rename; pacote primeiro, executável por
+    // último, e falha na segunda publicação (ou deadline entre
+    // elas, ou destino substituído concorrentemente) restaura a
+    // versão anterior dos dois preservando o arquivo
+    // concorrente — nunca um arquivo novo ao lado do velho.
     write_artifact_pair(
         &loaded.root,
         &ArtifactWrite {
@@ -822,6 +825,185 @@ mod tests {
             prepared.discard();
         }
         assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+    }
+
+    #[test]
+    fn concurrent_destination_substitution_aborts_preserving_concurrent_file() {
+        // REV-005 (lado MCP): destino substituído por outro inode
+        // entre preparação e publicação — antes do primeiro rename,
+        // entre os dois renames ou sobre o primeiro já publicado —
+        // aborta sem sobrescrever o arquivo concorrente; o outro
+        // lado volta ao original (rollback) e o original do lado
+        // substituído fica no backup nomeado no erro.
+        use super::super::render_capture::{
+            prepare_artifact, prepare_artifact_backup, publish_artifact_pair,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        let deadline = Deadline::from_request(&json!({}));
+        let substitute = |target: &std::path::Path, content: &[u8]| {
+            let concurrent = target.with_extension("concurrent");
+            assert!(fs::write(&concurrent, content).is_ok());
+            assert!(fs::rename(&concurrent, target).is_ok());
+        };
+        let prepare_pair = |relative_dir: &str| {
+            let dist = fixture.root.join(relative_dir);
+            assert!(fs::create_dir_all(&dist).is_ok());
+            assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+            assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+            let mut pak = prepare_artifact(
+                &root,
+                &format!("{relative_dir}/game.pak"),
+                b"NEW-PAK",
+                &deadline,
+                &PAK_DESTINATION,
+            );
+            let mut exe = prepare_artifact(
+                &root,
+                &format!("{relative_dir}/demo"),
+                b"NEW-EXE",
+                &deadline,
+                &EXPORT_DESTINATION,
+            );
+            assert!(pak.is_ok() && exe.is_ok());
+            if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+                assert!(prepare_artifact_backup(pak).is_ok());
+                assert!(prepare_artifact_backup(exe).is_ok());
+            }
+            (dist, pak, exe)
+        };
+        let backup_contents = |dist: &std::path::Path, needle: &str| -> Vec<Vec<u8>> {
+            fs::read_dir(dist)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| entry.file_name().to_string_lossy().contains(needle))
+                        .map(|entry| fs::read(entry.path()).unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Segundo destino substituído antes da publicação.
+        let (dist, pak, exe) = prepare_pair("dist");
+        substitute(&dist.join("demo"), b"CONCURRENT-EXE");
+        let mut message = String::new();
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let error = publish_artifact_pair(&root, pak, exe, &deadline, &mut |from, to| {
+                fs::rename(from, to)
+            })
+            .err();
+            assert!(error.is_some(), "substituição deve abortar");
+            message = error.map(|e| e.message.to_string()).unwrap_or_default();
+        }
+        assert_eq!(
+            fs::read(dist.join("demo")).unwrap_or_default(),
+            b"CONCURRENT-EXE",
+            "arquivo concorrente preservado"
+        );
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK",
+            "primeiro original intacto"
+        );
+        assert_eq!(
+            backup_contents(&dist, ".demo.bak-"),
+            [b"OLD-EXE".to_vec()],
+            "original do lado substituído preservado no backup"
+        );
+        assert!(
+            message.contains(".demo.bak-"),
+            "erro nomeia o backup: {message}"
+        );
+
+        // Primeiro destino substituído antes da publicação.
+        let (dist, pak, exe) = prepare_pair("dist2");
+        substitute(&dist.join("game.pak"), b"CONCURRENT-PAK");
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            assert!(
+                publish_artifact_pair(&root, pak, exe, &deadline, &mut |from, to| {
+                    fs::rename(from, to)
+                })
+                .is_err(),
+                "substituição do primeiro deve abortar"
+            );
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"CONCURRENT-PAK"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            backup_contents(&dist, ".game.pak.bak-"),
+            [b"OLD-PAK".to_vec()]
+        );
+
+        // Segundo destino substituído entre os dois renames.
+        let (dist, pak, exe) = prepare_pair("dist3");
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let pak_target = root.join("dist3/game.pak");
+            let exe_target = dist.join("demo");
+            let mut rename = |from: &std::path::Path, to: &std::path::Path| {
+                let result = fs::rename(from, to);
+                if result.is_ok() && to == pak_target {
+                    substitute(&exe_target, b"CONCURRENT-EXE");
+                }
+                result
+            };
+            assert!(
+                publish_artifact_pair(&root, pak, exe, &deadline, &mut rename).is_err(),
+                "substituição entre renames deve abortar"
+            );
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK",
+            "rollback restaura o primeiro original"
+        );
+        assert_eq!(
+            fs::read(dist.join("demo")).unwrap_or_default(),
+            b"CONCURRENT-EXE",
+            "concorrente entre renames preservado"
+        );
+        assert_eq!(backup_contents(&dist, ".demo.bak-"), [b"OLD-EXE".to_vec()]);
+
+        // Primeiro destino substituído depois de publicado e
+        // segundo rename falho: rollback não sobrescreve o
+        // concorrente; original fica no backup.
+        let (dist, pak, exe) = prepare_pair("dist4");
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let pak_target = root.join("dist4/game.pak");
+            let exe_target = root.join("dist4/demo");
+            let mut rename = |from: &std::path::Path, to: &std::path::Path| {
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if to == exe_target && from_name.contains(".tmp-") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                let result = fs::rename(from, to);
+                if result.is_ok() && to == pak_target && from_name.contains(".tmp-") {
+                    substitute(&pak_target, b"CONCURRENT-PAK");
+                }
+                result
+            };
+            assert!(publish_artifact_pair(&root, pak, exe, &deadline, &mut rename).is_err());
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"CONCURRENT-PAK",
+            "rollback não sobrescreve o concorrente"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            backup_contents(&dist, ".game.pak.bak-"),
+            [b"OLD-PAK".to_vec()],
+            "original preservado no backup quando o rollback é barrado"
+        );
     }
 
     #[test]

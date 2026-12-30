@@ -9,7 +9,15 @@
 //! estruturadas antes de qualquer escrita; o par executável+pacote
 //! é publicado transacionalmente (temporários+backups preparados e
 //! destinos validados antes do primeiro `rename`, rollback da
-//! primeira substituição se a segunda falhar — REV-004).
+//! primeira substituição se a segunda falhar — REV-004). A
+//! identidade (dev+ino, Unix) de cada destino original é registrada
+//! na preparação e revalidada imediatamente antes de cada `rename`:
+//! destino substituído concorrentemente aborta a publicação com
+//! rollback, preservando o arquivo concorrente (REV-005). Modificação
+//! in-place do mesmo inode por escritor concorrente não é detectável
+//! por identidade e está fora do modelo single-writer do projeto
+//! (sem lock inter-processo); a janela residual entre revalidar e
+//! renomear também só fecharia com lock/`openat2`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -307,20 +315,58 @@ fn create_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, fs::File
     })
 }
 
+/// Identidade de arquivo no Unix: `(dev, ino)`. É o que distingue
+/// o destino original de um substituto concorrente com o mesmo
+/// caminho/tipo (REV-005); modificação in-place mantém a identidade
+/// e está fora do modelo single-writer (ver doc do módulo).
+type FileIdentity = (u64, u64);
+
+fn file_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+fn path_identity(path: &Path) -> Option<FileIdentity> {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|metadata| file_identity(&metadata))
+}
+
+/// Estado do destino na preparação: existência + identidade do
+/// original (Unix), revalidados antes de cada `rename`.
+struct DestinationState {
+    existed: bool,
+    identity: Option<FileIdentity>,
+}
+
 /// Destino validado para publicação: ausente ou arquivo regular.
 /// Diretório, symlink, FIFO/dispositivo são recusados **antes** de
 /// publicar qualquer arquivo do par (REV-004) — sem isso o
 /// `game.pak` novo destruía a versão anterior e só então o rename
 /// do executável sobre o diretório falhava.
-fn validate_destination(path: &Path) -> Result<bool, ExportError> {
+fn validate_destination(path: &Path) -> Result<DestinationState, ExportError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             Err(ExportError::Io {
                 message: format!("Destino de saída não é arquivo regular: {}", path.display()),
             })
         }
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(DestinationState {
+            existed: true,
+            identity: file_identity(&metadata),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DestinationState {
+            existed: false,
+            identity: None,
+        }),
         Err(error) => Err(io(error)),
     }
 }
@@ -330,41 +376,106 @@ fn validate_destination(path: &Path) -> Result<bool, ExportError> {
 /// diretório e, quando o destino já existia, backup por hard link
 /// do original — criado sem truncar nem substituir nada
 /// preexistente, como o temporário (REV-003). Publicar é só
-/// `rename`; falhar na segunda publicação restaura a primeira pelo
-/// backup (ou remove o arquivo criado, se não havia original).
+/// `rename`, após revalidar a identidade (dev+ino) do destino
+/// original registrada na preparação (REV-005); falhar na segunda
+/// publicação restaura a primeira pelo backup (ou remove o arquivo
+/// criado, se não havia original), sem sobrescrever arquivo que
+/// tenha substituído o destino concorrentemente.
 struct PreparedOutput {
     target: PathBuf,
     temp: PathBuf,
     backup: Option<PathBuf>,
     existed: bool,
+    /// Identidade do destino original na preparação (Unix).
+    original_identity: Option<FileIdentity>,
+    /// Identidade do temporário criado por esta chamada: é o
+    /// arquivo publicado pelo `rename` e o único que o rollback
+    /// pode remover/substituir.
+    temp_identity: Option<FileIdentity>,
+    /// Identidade do backup criado por esta chamada.
+    backup_identity: Option<FileIdentity>,
 }
 
 impl PreparedOutput {
-    /// Remove temporário e backup desta chamada (sucesso ou falha
-    /// antes da publicação); nunca toca o destino.
-    fn discard(&self) {
-        let _ = fs::remove_file(&self.temp);
+    /// Remove `path` só se ele ainda é o arquivo de identidade
+    /// registrada (arquivo concorrente que ocupou o caminho fica).
+    /// Sem identidade (não-Unix), mantém o comportamento anterior.
+    fn remove_if_identity(path: &Path, identity: Option<FileIdentity>) {
+        if identity.is_none() || path_identity(path) == identity {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Remove temporário e backup desta chamada sem tocar o
+    /// destino. Se o destino foi substituído concorrentemente e o
+    /// backup é a cópia de recuperação do original, ele é
+    /// preservado e a nota devolvida nomeia o caminho para o erro.
+    fn discard(&self) -> Option<String> {
+        Self::remove_if_identity(&self.temp, self.temp_identity);
+        let backup = self.backup.as_ref()?;
+        let recovery = self.backup_identity.is_some()
+            && self.backup_identity == self.original_identity
+            && path_identity(&self.target) != self.original_identity;
+        if recovery {
+            return Some(format!(
+                "original de {} preservado em {}",
+                self.target.display(),
+                backup.display()
+            ));
+        }
+        Self::remove_if_identity(backup, self.backup_identity);
+        None
+    }
+
+    /// Limpeza após publicação bem-sucedida: backup não é mais
+    /// necessário (removido só se ainda é o criado aqui).
+    fn discard_after_success(&self) {
+        Self::remove_if_identity(&self.temp, self.temp_identity);
         if let Some(backup) = &self.backup {
-            let _ = fs::remove_file(backup);
+            Self::remove_if_identity(backup, self.backup_identity);
         }
     }
 
     /// Desfaz a publicação deste arquivo: restaura o original pelo
-    /// backup ou remove o arquivo criado. Se a restauração falhar,
-    /// o backup é preservado e nomeado no erro para recuperação
-    /// manual — nunca apagado em silêncio.
+    /// backup ou remove o arquivo criado. Se o destino já não é o
+    /// arquivo publicado (substituído concorrentemente), o
+    /// rollback é barrado para não sobrescrever/remover o arquivo
+    /// concorrente e o backup é preservado e nomeado no erro —
+    /// nunca apagado em silêncio.
     fn rollback(
         &self,
         rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<(), String> {
+        let current = path_identity(&self.target);
+        let substituted =
+            self.temp_identity.is_some() && current.is_some() && current != self.temp_identity;
+        if substituted {
+            let recovery = match &self.backup {
+                Some(backup) => format!("; original preservado em {}", backup.display()),
+                None => String::new(),
+            };
+            return Err(format!(
+                "rollback de {} barrado: destino substituído concorrentemente e preservado{recovery}",
+                self.target.display()
+            ));
+        }
         match &self.backup {
-            Some(backup) => rename(backup, &self.target).map_err(|error| {
-                format!(
-                    "rollback de {} falhou ({error}); original preservado em {}",
-                    self.target.display(),
-                    backup.display()
-                )
-            }),
+            Some(backup) => {
+                if self.backup_identity.is_some() && path_identity(backup) != self.backup_identity {
+                    return Err(format!(
+                        "rollback de {} barrado: backup substituído concorrentemente e preservado em {}",
+                        self.target.display(),
+                        backup.display()
+                    ));
+                }
+                rename(backup, &self.target).map_err(|error| {
+                    format!(
+                        "rollback de {} falhou ({error}); original preservado em {}",
+                        self.target.display(),
+                        backup.display()
+                    )
+                })
+            }
             None => match fs::remove_file(&self.target) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -399,7 +510,7 @@ fn prepare_output(
     // Um componente do pai que é arquivo regular faz create_dir_all
     // falhar acima; o destino em si é validado aqui, antes de
     // qualquer publicação do par.
-    let existed = validate_destination(path)?;
+    let destination = validate_destination(path)?;
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -407,11 +518,21 @@ fn prepare_output(
             message: format!("Saída sem nome de arquivo: {}", path.display()),
         })?;
     let (temp, mut file) = create_temp_file(parent, &file_name)?;
+    let temp_identity = match file.metadata() {
+        Ok(metadata) => file_identity(&metadata),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Err(io(error));
+        }
+    };
     let prepared = PreparedOutput {
         target: path.to_path_buf(),
         temp: temp.clone(),
         backup: None,
-        existed,
+        existed: destination.existed,
+        original_identity: destination.identity,
+        temp_identity,
+        backup_identity: None,
     };
     let result = (|| -> Result<(), ExportError> {
         file.write_all(bytes).map_err(io)?;
@@ -427,7 +548,7 @@ fn prepare_output(
         Ok(())
     })();
     if let Err(error) = result {
-        prepared.discard();
+        let _ = prepared.discard();
         return Err(error);
     }
     Ok(prepared)
@@ -442,6 +563,9 @@ fn prepare_backup(prepared: &mut PreparedOutput) -> Result<(), ExportError> {
     if !prepared.existed {
         return Ok(());
     }
+    // Não fazer backup de substituto concorrente: a identidade
+    // registrada na preparação precisa ainda ser a do destino.
+    revalidate_destination(prepared)?;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = prepared
@@ -464,6 +588,7 @@ fn prepare_backup(prepared: &mut PreparedOutput) -> Result<(), ExportError> {
         };
         match fs::hard_link(&prepared.target, &backup) {
             Ok(()) => {
+                prepared.backup_identity = path_identity(&backup);
                 prepared.backup = Some(backup);
                 return Ok(());
             }
@@ -479,42 +604,65 @@ fn prepare_backup(prepared: &mut PreparedOutput) -> Result<(), ExportError> {
     })
 }
 
-/// Revalida o destino imediatamente antes de publicar: quem existia
-/// continua arquivo regular não-symlink; quem não existia continua
-/// ausente (arquivo que apareceu no meio não é sobrescrito).
+/// Revalida o destino imediatamente antes de publicar (REV-005):
+/// existência, tipo e identidade (dev+ino, Unix) precisam ser os
+/// registrados na preparação — destino substituído concorrente-
+/// mente, que apareceu ou que desapareceu aborta sem ser
+/// sobrescrito. O temporário também precisa ainda ser o criado
+/// aqui. Modificação in-place do mesmo inode não muda a
+/// identidade e está fora do modelo single-writer.
 fn revalidate_destination(prepared: &PreparedOutput) -> Result<(), ExportError> {
-    let exists_now = validate_destination(&prepared.target)?;
-    if exists_now != prepared.existed {
+    let state = validate_destination(&prepared.target)?;
+    if state.existed != prepared.existed || state.identity != prepared.original_identity {
         return Err(ExportError::Io {
             message: format!(
-                "Destino de saída mudou durante a preparação: {}",
+                "Destino de saída substituído concorrentemente durante a preparação: {}",
                 prepared.target.display()
+            ),
+        });
+    }
+    if prepared.temp_identity.is_some() && path_identity(&prepared.temp) != prepared.temp_identity {
+        return Err(ExportError::Io {
+            message: format!(
+                "Temporário de saída substituído concorrentemente durante a preparação: {}",
+                prepared.temp.display()
             ),
         });
     }
     Ok(())
 }
 
-/// Publica o par preparado (pacote, depois executável). Qualquer
-/// falha — revalidação, primeiro ou segundo `rename` — preserva os
-/// dois originais: nada publicado ainda é só descartar
-/// temporários/backups; segundo rename falho faz rollback do
-/// primeiro pelo backup. `rename` é injetável para o teste de
-/// falha forçada na segunda publicação.
+/// Publica o par preparado (pacote, depois executável). A
+/// identidade de cada destino é revalidada imediatamente antes
+/// do seu `rename` (REV-005): substituição concorrente — antes
+/// da publicação ou entre os dois renames — aborta preservando o
+/// arquivo concorrente. Qualquer falha faz rollback do primeiro
+/// pelo backup; backup que virou cópia de recuperação do
+/// original (destino substituído ou rollback barrado/falho) é
+/// preservado e nomeado no erro. `rename` é injetável para os
+/// testes de falha/substituição entre publicações.
 fn publish_pair(
     first: &PreparedOutput,
     second: &PreparedOutput,
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), ExportError> {
-    let result = (|| -> Result<(), ExportError> {
-        revalidate_destination(first)?;
+    let mut result = (|| -> Result<(), ExportError> {
         revalidate_destination(second)?;
+        revalidate_destination(first)?;
         rename(&first.temp, &first.target).map_err(io)?;
-        if let Err(error) = rename(&second.temp, &second.target) {
-            let mut message = format!(
-                "Publicação do par falhou na segunda escrita ({}): {error}",
-                second.target.display()
-            );
+        // Antes do segundo rename, a identidade do segundo destino
+        // é revalidada de novo: substituição entre os renames
+        // aborta e o rollback restaura o primeiro original.
+        let second_result = revalidate_destination(second).and_then(|()| {
+            rename(&second.temp, &second.target).map_err(|error| ExportError::Io {
+                message: format!(
+                    "Publicação do par falhou na segunda escrita ({}): {error}",
+                    second.target.display()
+                ),
+            })
+        });
+        if let Err(error) = second_result {
+            let mut message = error.message();
             if let Err(rollback_error) = first.rollback(rename) {
                 message.push_str(&format!("; {rollback_error}"));
             }
@@ -522,40 +670,27 @@ fn publish_pair(
         }
         Ok(())
     })();
-    // Sucesso: backups não são mais necessários. Falha: temporários
-    // e backup do segundo (não publicado) são descartados; o backup
-    // do primeiro só é descartado se o rollback o consumiu — se o
-    // rollback falhou, ele é a cópia de recuperação e fica.
-    let _ = fs::remove_file(&first.temp);
-    let _ = fs::remove_file(&second.temp);
-    if let Some(backup) = &second.backup {
-        let _ = fs::remove_file(backup);
-    }
     if result.is_ok() {
-        if let Some(backup) = &first.backup {
-            let _ = fs::remove_file(backup);
+        first.discard_after_success();
+        second.discard_after_success();
+    } else {
+        // Falha: temporários removidos só se ainda são os desta
+        // chamada; backup de destino substituído (cópia de
+        // recuperação do original) fica e é nomeado no erro.
+        let mut notes = Vec::new();
+        if let Some(note) = first.discard() {
+            notes.push(note);
         }
-    } else if let Some(backup) = &first.backup {
-        // Backup ainda presente = rollback não o consumiu (falha
-        // antes do primeiro rename ou rollback falho). Antes do
-        // primeiro rename o original está intacto no destino e o
-        // backup é redundante; distinguir é impossível sem estado,
-        // então só remove se o destino ainda é o original (mesmo
-        // conteúdo via hard link: backup e destino são o mesmo
-        // inode quando nada foi publicado).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let same_inode = match (fs::metadata(&first.target), fs::metadata(backup)) {
-                (Ok(target), Ok(backup_meta)) => target.ino() == backup_meta.ino(),
-                _ => false,
-            };
-            if same_inode {
-                let _ = fs::remove_file(backup);
+        if let Some(note) = second.discard() {
+            notes.push(note);
+        }
+        if let Err(ExportError::Io { message }) = &mut result {
+            for note in notes {
+                if !message.contains(&note) {
+                    message.push_str(&format!("; {note}"));
+                }
             }
         }
-        #[cfg(not(unix))]
-        let _ = backup;
     }
     result
 }
@@ -577,15 +712,24 @@ fn write_pair_atomic(
     let mut pak = prepare_output(pak_path, pak_bytes, false)?;
     let mut exe = match prepare_output(exe_path, exe_bytes, true) {
         Ok(prepared) => prepared,
-        Err(error) => {
-            pak.discard();
+        Err(mut error) => {
+            if let (Some(note), ExportError::Io { message }) = (pak.discard(), &mut error) {
+                message.push_str(&format!("; {note}"));
+            }
             return Err(error);
         }
     };
     let backups = prepare_backup(&mut pak).and_then(|()| prepare_backup(&mut exe));
-    if let Err(error) = backups {
-        pak.discard();
-        exe.discard();
+    if let Err(mut error) = backups {
+        let notes: Vec<String> = [pak.discard(), exe.discard()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if let ExportError::Io { message } = &mut error {
+            for note in notes {
+                message.push_str(&format!("; {note}"));
+            }
+        }
         return Err(error);
     }
     publish_pair(&pak, &exe, &mut |from, to| fs::rename(from, to))
@@ -1288,6 +1432,169 @@ mod tests {
         assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
         assert!(validate_destination(&dist.join("demo/sub")).is_err());
         assert!(prepare_output(Path::new("/"), b"X", false).is_err());
+    }
+
+    #[test]
+    fn concurrent_destination_substitution_aborts_preserving_concurrent_file() {
+        // REV-005 (standalone): destino substituído por outro inode
+        // entre preparação e publicação — antes do primeiro rename,
+        // entre os dois renames ou sobre o primeiro já publicado —
+        // aborta sem sobrescrever o arquivo concorrente; o outro
+        // lado volta ao original (rollback) e o original do lado
+        // substituído fica no backup nomeado no erro.
+        let fixture = Fixture::new(true);
+        let substitute = |target: &Path, content: &[u8]| {
+            // Arquivo novo (inode distinto, criado com o original
+            // ainda presente) renomeado sobre o destino.
+            let concurrent = target.with_extension("concurrent");
+            assert!(fs::write(&concurrent, content).is_ok());
+            assert!(fs::rename(&concurrent, target).is_ok());
+        };
+        let prepare_pair = |dist: &Path| {
+            assert!(fs::create_dir_all(dist).is_ok());
+            assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+            assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+            let mut pak = prepare_output(&dist.join("game.pak"), b"NEW-PAK", false);
+            let mut exe = prepare_output(&dist.join("demo"), b"NEW-EXE", true);
+            assert!(pak.is_ok() && exe.is_ok());
+            if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+                assert!(prepare_backup(pak).is_ok());
+                assert!(prepare_backup(exe).is_ok());
+            }
+            (pak, exe)
+        };
+        let backup_contents = |dist: &Path, needle: &str| -> Vec<Vec<u8>> {
+            fs::read_dir(dist)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| entry.file_name().to_string_lossy().contains(needle))
+                        .map(|entry| fs::read(entry.path()).unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Segundo destino substituído antes da publicação.
+        let dist = fixture.root.join("dist");
+        let (pak, exe) = prepare_pair(&dist);
+        substitute(&dist.join("demo"), b"CONCURRENT-EXE");
+        let mut message = String::new();
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let error = publish_pair(pak, exe, &mut |from, to| fs::rename(from, to)).err();
+            assert!(error.is_some(), "substituição deve abortar");
+            message = error.map(|e| e.message()).unwrap_or_default();
+        }
+        assert_eq!(
+            fs::read(dist.join("demo")).unwrap_or_default(),
+            b"CONCURRENT-EXE",
+            "arquivo concorrente preservado"
+        );
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK",
+            "primeiro original intacto"
+        );
+        assert_eq!(
+            backup_contents(&dist, ".demo.bak-"),
+            [b"OLD-EXE".to_vec()],
+            "original do lado substituído preservado no backup"
+        );
+        assert!(
+            message.contains(".demo.bak-"),
+            "erro nomeia o backup: {message}"
+        );
+
+        // Primeiro destino substituído antes da publicação.
+        let dist = fixture.root.join("dist2");
+        let (pak, exe) = prepare_pair(&dist);
+        substitute(&dist.join("game.pak"), b"CONCURRENT-PAK");
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            assert!(
+                publish_pair(pak, exe, &mut |from, to| fs::rename(from, to)).is_err(),
+                "substituição do primeiro deve abortar"
+            );
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"CONCURRENT-PAK"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            backup_contents(&dist, ".game.pak.bak-"),
+            [b"OLD-PAK".to_vec()]
+        );
+
+        // Segundo destino substituído entre os dois renames: a
+        // revalidação imediatamente antes do segundo rename aborta
+        // e o rollback restaura o primeiro original.
+        let dist = fixture.root.join("dist3");
+        let (pak, exe) = prepare_pair(&dist);
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let pak_target = dist.join("game.pak");
+            let exe_target = dist.join("demo");
+            let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+                let result = fs::rename(from, to);
+                if result.is_ok() && to == pak_target {
+                    substitute(&exe_target, b"CONCURRENT-EXE");
+                }
+                result
+            };
+            assert!(
+                publish_pair(pak, exe, &mut rename).is_err(),
+                "substituição entre renames deve abortar"
+            );
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK",
+            "rollback restaura o primeiro original"
+        );
+        assert_eq!(
+            fs::read(dist.join("demo")).unwrap_or_default(),
+            b"CONCURRENT-EXE",
+            "concorrente entre renames preservado"
+        );
+        assert_eq!(backup_contents(&dist, ".demo.bak-"), [b"OLD-EXE".to_vec()]);
+
+        // Primeiro destino substituído depois de publicado e
+        // segundo rename falho: o rollback não sobrescreve o
+        // arquivo concorrente; o original fica no backup.
+        let dist = fixture.root.join("dist4");
+        let (pak, exe) = prepare_pair(&dist);
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let pak_target = dist.join("game.pak");
+            let exe_target = dist.join("demo");
+            let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if to == exe_target && from_name.contains(".tmp-") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                let result = fs::rename(from, to);
+                if result.is_ok() && to == pak_target && from_name.contains(".tmp-") {
+                    substitute(&pak_target, b"CONCURRENT-PAK");
+                }
+                result
+            };
+            assert!(publish_pair(pak, exe, &mut rename).is_err());
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"CONCURRENT-PAK",
+            "rollback não sobrescreve o concorrente"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            backup_contents(&dist, ".game.pak.bak-"),
+            [b"OLD-PAK".to_vec()],
+            "original preservado no backup quando o rollback é barrado"
+        );
     }
 
     #[test]
