@@ -309,16 +309,82 @@ fn ensure_artifact_parent(
     Ok(canonical)
 }
 
-/// Grava o artefato via temporário no mesmo diretório + `rename`,
-/// revalidando a contenção imediatamente antes do `rename` (mesma
-/// postura da escrita do `scene_patch`).
-pub(super) fn write_artifact(
+/// Alvo existente só pode ser arquivo regular (captura/export
+/// repetido); symlink/FIFO/dispositivo/diretório é recusado, nunca
+/// seguido pelo rename. Devolve se o alvo já existia.
+fn validate_artifact_target(
+    target: &Path,
+    destination: &ArtifactDestination<'_>,
+) -> Result<bool, ToolError> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(destination.unsafe_error("alvo não é arquivo regular"))
+        }
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(super::io_error(e)),
+    }
+}
+
+/// Artefato preparado para publicação: temporário completo no
+/// mesmo diretório (escrito em blocos com deadline, sincronizado,
+/// permissões aplicadas) e, no par transacional, backup por hard
+/// link do original. Publicar é só `rename` após revalidar
+/// contenção/alvo (REV-004).
+pub(super) struct PreparedArtifact<'a> {
+    relative: String,
+    parent: PathBuf,
+    target: PathBuf,
+    temp: PathBuf,
+    backup: Option<PathBuf>,
+    existed: bool,
+    destination: &'a ArtifactDestination<'a>,
+}
+
+impl PreparedArtifact<'_> {
+    /// Remove temporário e backup desta chamada; nunca toca o alvo.
+    pub(super) fn discard(&self) {
+        let _ = fs::remove_file(&self.temp);
+        if let Some(backup) = &self.backup {
+            let _ = fs::remove_file(backup);
+        }
+    }
+
+    /// Desfaz a publicação: restaura o original pelo backup ou
+    /// remove o arquivo criado. Backup que não pôde ser restaurado
+    /// é preservado e nomeado no erro, nunca apagado em silêncio.
+    fn rollback(
+        &self,
+        rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        match &self.backup {
+            Some(backup) => rename(backup, &self.target).map_err(|error| {
+                format!(
+                    "rollback de {} falhou ({error}); original preservado em {}",
+                    self.relative,
+                    backup.display()
+                )
+            }),
+            None => match fs::remove_file(&self.target) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!(
+                    "rollback de {} falhou ao remover arquivo criado: {error}",
+                    self.relative
+                )),
+            },
+        }
+    }
+}
+
+/// Valida destino e prepara o temporário completo, sem publicar.
+pub(super) fn prepare_artifact<'a>(
     root: &Path,
     relative: &str,
     bytes: &[u8],
     deadline: &Deadline,
-    destination: &ArtifactDestination<'_>,
-) -> Result<(), ToolError> {
+    destination: &'a ArtifactDestination<'a>,
+) -> Result<PreparedArtifact<'a>, ToolError> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let parent = ensure_artifact_parent(root, relative, destination)?;
     let name = Path::new(relative)
@@ -326,17 +392,7 @@ pub(super) fn write_artifact(
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| destination.unsafe_error("sem arquivo"))?;
     let target = parent.join(&name);
-    // Alvo existente só pode ser arquivo regular (captura repetida do
-    // mesmo conteúdo); symlink/FIFO/dispositivo é recusado, nunca
-    // seguido pelo rename.
-    match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(destination.unsafe_error("alvo não é arquivo regular"));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(super::io_error(e)),
-    }
+    let existed = validate_artifact_target(&target, destination)?;
     // REV-003: temporário sempre com create_new (nunca trunca
     // arquivo preexistente, que pode ser asset do projeto plantado
     // no caminho previsível); em colisão, tenta nome único com
@@ -370,11 +426,20 @@ pub(super) fn write_artifact(
             "sem nome temporário livre após 128 tentativas",
         ))
     })?;
-    // Escrita em blocos com checkpoint de deadline entre eles;
-    // checkpoint imediatamente antes do sync_all (deadline vencido
-    // durante a escrita não sincroniza nem renomeia: o temporário é
-    // removido abaixo) e antes do rename. Só sync_all e rename são
-    // unidades não-interrompíveis (documentado no módulo).
+    let prepared = PreparedArtifact {
+        relative: relative.to_owned(),
+        parent,
+        target,
+        temp: temp.clone(),
+        backup: None,
+        existed,
+        destination,
+    };
+    // Escrita em blocos com checkpoint de deadline entre eles e
+    // imediatamente antes do sync_all (deadline vencido durante a
+    // escrita não sincroniza nem renomeia: o temporário é removido).
+    // Só sync_all e rename são unidades não-interrompíveis
+    // (documentado no módulo).
     let mut result: Result<(), ToolError> = Ok(());
     for block in bytes.chunks(256 * 1024) {
         if let Err(error) = deadline.check() {
@@ -391,32 +456,220 @@ pub(super) fn write_artifact(
         .and_then(|()| file.sync_all().map_err(super::io_error));
     drop(file);
     let result = result.and_then(|()| {
-        deadline.check()?;
-        // TOCTOU: se o destino virou symlink/fora da raiz, não renomeia.
-        let rechecked = ensure_artifact_parent(root, relative, destination)?;
-        if rechecked != parent {
-            return Err(destination.unsafe_error("destino mudou durante a gravação"));
-        }
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(destination.unsafe_error("alvo não é arquivo regular"));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(super::io_error(e)),
-        }
         #[cfg(unix)]
         if destination.executable {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))
                 .map_err(super::io_error)?;
         }
-        fs::rename(&temp, &target).map_err(super::io_error)
+        Ok(())
     });
+    if let Err(error) = result {
+        prepared.discard();
+        return Err(error);
+    }
+    Ok(prepared)
+}
+
+/// Cria o backup (hard link) do original, se o alvo existia. Hard
+/// link falha se o nome já existe: nenhum arquivo preexistente é
+/// truncado/substituído (REV-003); em colisão tenta nome único.
+pub(super) fn prepare_artifact_backup(
+    prepared: &mut PreparedArtifact<'_>,
+) -> Result<(), ToolError> {
+    if !prepared.existed {
+        return Ok(());
+    }
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let name = prepared
+        .target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "artifact".to_owned());
+    let pid = std::process::id();
+    for attempt in 0..128_u64 {
+        let backup = if attempt == 0 {
+            prepared.parent.join(format!(".{name}.bak-{pid}"))
+        } else {
+            let unique = NONCE.fetch_add(1, Ordering::Relaxed);
+            prepared.parent.join(format!(".{name}.bak-{pid}-{unique}"))
+        };
+        match fs::hard_link(&prepared.target, &backup) {
+            Ok(()) => {
+                prepared.backup = Some(backup);
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(super::io_error(error)),
+        }
+    }
+    Err(super::io_error(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "sem nome de backup livre após 128 tentativas",
+    )))
+}
+
+/// Revalida contenção e alvo imediatamente antes do `rename`
+/// (TOCTOU: destino que virou symlink/fora da raiz não é
+/// renomeado; alvo que apareceu/desapareceu também não).
+fn revalidate_prepared(root: &Path, prepared: &PreparedArtifact<'_>) -> Result<(), ToolError> {
+    let rechecked = ensure_artifact_parent(root, &prepared.relative, prepared.destination)?;
+    if rechecked != prepared.parent {
+        return Err(prepared
+            .destination
+            .unsafe_error("destino mudou durante a gravação"));
+    }
+    let exists_now = validate_artifact_target(&prepared.target, prepared.destination)?;
+    if exists_now != prepared.existed {
+        return Err(prepared
+            .destination
+            .unsafe_error("destino mudou durante a gravação"));
+    }
+    Ok(())
+}
+
+/// Grava o artefato via temporário no mesmo diretório + `rename`,
+/// revalidando a contenção imediatamente antes do `rename` (mesma
+/// postura da escrita do `scene_patch`).
+pub(super) fn write_artifact(
+    root: &Path,
+    relative: &str,
+    bytes: &[u8],
+    deadline: &Deadline,
+    destination: &ArtifactDestination<'_>,
+) -> Result<(), ToolError> {
+    let prepared = prepare_artifact(root, relative, bytes, deadline, destination)?;
+    let result = deadline
+        .check()
+        .and_then(|()| revalidate_prepared(root, &prepared))
+        .and_then(|()| fs::rename(&prepared.temp, &prepared.target).map_err(super::io_error));
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        prepared.discard();
     }
     result
+}
+
+/// Um arquivo do par transacional de [`write_artifact_pair`].
+pub(super) struct ArtifactWrite<'a> {
+    pub relative: &'a str,
+    pub bytes: &'a [u8],
+    pub destination: &'a ArtifactDestination<'a>,
+}
+
+/// Publica o par preparado (primeiro, depois segundo). Qualquer
+/// falha — deadline, revalidação, primeiro ou segundo `rename` —
+/// preserva os dois originais: falha antes do primeiro rename só
+/// descarta temporários/backups; falha no segundo faz rollback do
+/// primeiro pelo backup (REV-004). `rename` é injetável para o
+/// teste de falha forçada na segunda publicação.
+pub(super) fn publish_artifact_pair(
+    root: &Path,
+    first: &PreparedArtifact<'_>,
+    second: &PreparedArtifact<'_>,
+    deadline: &Deadline,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ToolError> {
+    let result = (|| -> Result<(), ToolError> {
+        deadline.check()?;
+        revalidate_prepared(root, first)?;
+        revalidate_prepared(root, second)?;
+        rename(&first.temp, &first.target).map_err(super::io_error)?;
+        let second_result = deadline
+            .check()
+            .and_then(|()| rename(&second.temp, &second.target).map_err(super::io_error));
+        if let Err(mut error) = second_result {
+            if let Err(rollback_error) = first.rollback(rename) {
+                error.message = format!("{}; {rollback_error}", error.message).into_boxed_str();
+            }
+            return Err(error);
+        }
+        Ok(())
+    })();
+    // Sucesso: backups descartados. Falha: temporários e backup do
+    // segundo (não publicado) descartados; o backup do primeiro só
+    // sai se redundante (nada publicado: backup e alvo são o mesmo
+    // inode) ou já consumido pelo rollback — se o rollback falhou,
+    // ele é a cópia de recuperação e fica.
+    let _ = fs::remove_file(&first.temp);
+    let _ = fs::remove_file(&second.temp);
+    if let Some(backup) = &second.backup {
+        let _ = fs::remove_file(backup);
+    }
+    if let Some(backup) = &first.backup {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let redundant = result.is_ok()
+                || match (fs::metadata(&first.target), fs::metadata(backup)) {
+                    (Ok(target), Ok(backup_meta)) => target.ino() == backup_meta.ino(),
+                    _ => false,
+                };
+            if redundant {
+                let _ = fs::remove_file(backup);
+            }
+        }
+        #[cfg(not(unix))]
+        if result.is_ok() {
+            let _ = fs::remove_file(backup);
+        }
+    }
+    result
+}
+
+/// Escreve o par transacionalmente (REV-004): valida os dois
+/// destinos e prepara os dois temporários e backups antes de
+/// publicar qualquer um; falha em qualquer etapa preserva a
+/// versão anterior dos dois arquivos.
+pub(super) fn write_artifact_pair(
+    root: &Path,
+    first: &ArtifactWrite<'_>,
+    second: &ArtifactWrite<'_>,
+    deadline: &Deadline,
+) -> Result<(), ToolError> {
+    // Validar os dois destinos antes de preparar/publicar: destino
+    // diretório de um lado não pode custar o outro lado.
+    for write in [first, second] {
+        let parent = ensure_artifact_parent(root, write.relative, write.destination)?;
+        let name = Path::new(write.relative)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| write.destination.unsafe_error("sem arquivo"))?;
+        validate_artifact_target(&parent.join(name), write.destination)?;
+    }
+    let mut first_prepared = prepare_artifact(
+        root,
+        first.relative,
+        first.bytes,
+        deadline,
+        first.destination,
+    )?;
+    let mut second_prepared = match prepare_artifact(
+        root,
+        second.relative,
+        second.bytes,
+        deadline,
+        second.destination,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            first_prepared.discard();
+            return Err(error);
+        }
+    };
+    let backups = prepare_artifact_backup(&mut first_prepared)
+        .and_then(|()| prepare_artifact_backup(&mut second_prepared));
+    if let Err(error) = backups {
+        first_prepared.discard();
+        second_prepared.discard();
+        return Err(error);
+    }
+    publish_artifact_pair(
+        root,
+        &first_prepared,
+        &second_prepared,
+        deadline,
+        &mut |from, to| fs::rename(from, to),
+    )
 }
 
 /// Black-frame do frame produzido: luminância média abaixo do limiar

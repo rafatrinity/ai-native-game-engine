@@ -364,8 +364,13 @@ são estas:
 - **Saída:** `output_path` é o executável do jogo relativo à raiz do
   projeto (cópia do player standalone `engine-player`, modo 0755) e o
   `game.pak` é gravado ao lado dele, pela escrita contida/anti-symlink
-  do `render_capture` (pacote primeiro, executável por último; o par
-  não é atômico). `output_path` com o mesmo caminho normalizado do
+  do `render_capture`, com publicação transacional do par nas duas
+  implementações: os dois destinos são validados (diretório ou
+  não-regular é recusado) e os dois temporários e backups (hard link
+  dos originais) são preparados antes do primeiro `rename` (pacote
+  primeiro, executável por último); falha na segunda publicação —
+  ou deadline entre elas, no MCP — faz rollback da primeira,
+  preservando a versão anterior dos dois arquivos. `output_path` com o mesmo caminho normalizado do
   `game.pak` ao lado (`game.pak` na raiz ou `dist/game.pak`, por
   exemplo) é recusado com `EXPORT_OUTPUT_PATH_UNSAFE` antes de
   qualquer escrita, nas duas implementações (`export_build` e

@@ -32,7 +32,7 @@ use engine_ir::pak::{is_valid_pak_path, referenced_assets, sha256_prefixed, writ
 use engine_ir::{DocumentKind, Severity};
 use serde_json::{json, Value};
 
-use super::render_capture::{write_artifact, ArtifactDestination};
+use super::render_capture::{write_artifact_pair, ArtifactDestination, ArtifactWrite};
 use super::{io_error, load_project, Clock, Deadline, ToolError};
 
 /// Nome fixo do pacote ao lado do executável do jogo.
@@ -316,22 +316,24 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         ));
     }
 
-    // Pacote primeiro, executável por último: uma falha no meio não
-    // deixa um executável novo apontando para pacote velho. O par não
-    // é atômico; repetir a chamada (nova chave) sobrescreve os dois.
-    write_artifact(
+    // Par transacional (REV-004): destinos validados e temporários
+    // + backups dos dois preparados antes de publicar; pacote
+    // primeiro, executável por último, e falha na segunda
+    // publicação (ou deadline entre elas) restaura a versão
+    // anterior dos dois — nunca um arquivo novo ao lado do velho.
+    write_artifact_pair(
         &loaded.root,
-        &pak_relative,
-        &pak_bytes,
+        &ArtifactWrite {
+            relative: &pak_relative,
+            bytes: &pak_bytes,
+            destination: &PAK_DESTINATION,
+        },
+        &ArtifactWrite {
+            relative: output_path,
+            bytes: &player_bytes,
+            destination: &EXPORT_DESTINATION,
+        },
         deadline,
-        &PAK_DESTINATION,
-    )?;
-    write_artifact(
-        &loaded.root,
-        output_path,
-        &player_bytes,
-        deadline,
-        &EXPORT_DESTINATION,
     )?;
     deadline.check()?;
 
@@ -490,6 +492,14 @@ mod tests {
         let exe_temp = dist.join(format!(".demo.tmp-{pid}"));
         assert!(fs::write(&pak_temp, b"ORIGINAL-PAK-TEMP").is_ok());
         assert!(fs::write(&exe_temp, b"ORIGINAL-EXE-TEMP").is_ok());
+        // REV-004: idem para o backup previsível do par (hard link
+        // colide e tenta outro nome, sem substituir o plantado).
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let pak_bak = dist.join(format!(".game.pak.bak-{pid}"));
+        let exe_bak = dist.join(format!(".demo.bak-{pid}"));
+        assert!(fs::write(&pak_bak, b"ORIGINAL-PAK-BAK").is_ok());
+        assert!(fs::write(&exe_bak, b"ORIGINAL-EXE-BAK").is_ok());
         let deadline = Deadline::from_request(&json!({}));
         let response = with_player_env(Some(&player), || {
             export_build(
@@ -509,10 +519,309 @@ mod tests {
             "temp do executável preservado byte a byte"
         );
         assert_eq!(
+            fs::read(&pak_bak).unwrap_or_default(),
+            b"ORIGINAL-PAK-BAK",
+            "backup plantado do pak preservado byte a byte"
+        );
+        assert_eq!(
+            fs::read(&exe_bak).unwrap_or_default(),
+            b"ORIGINAL-EXE-BAK",
+            "backup plantado do executável preservado byte a byte"
+        );
+        assert_eq!(
             fs::read(dist.join("demo")).unwrap_or_default(),
             b"FAKE-PLAYER"
         );
         assert!(dist.join("game.pak").exists());
+    }
+
+    #[test]
+    fn export_directory_destination_preserves_previous_pair() {
+        // REV-004 (lado MCP): destino diretório é recusado antes de
+        // publicar qualquer arquivo do par; a versão anterior do
+        // outro arquivo sobrevive byte a byte.
+        let fixture = Fixture::new();
+        let player = fixture.fake_player();
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(dist.join("demo")).is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        let deadline = Deadline::from_request(&json!({}));
+        let error = with_player_env(Some(&player), || {
+            export_build(
+                &fixture.request("unit-export-4001", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        })
+        .err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("EXPORT_OUTPUT_PATH_UNSAFE")
+        );
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("game.pak")).unwrap_or_default()),
+            sha256_prefixed(b"OLD-PAK"),
+            "game.pak anterior preservado"
+        );
+        assert!(dist.join("demo").is_dir(), "diretório intacto");
+
+        let fixture = Fixture::new();
+        let player = fixture.fake_player();
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(dist.join("game.pak")).is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let error = with_player_env(Some(&player), || {
+            export_build(
+                &fixture.request("unit-export-4002", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        })
+        .err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("EXPORT_OUTPUT_PATH_UNSAFE")
+        );
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("demo")).unwrap_or_default()),
+            sha256_prefixed(b"OLD-EXE"),
+            "executável anterior preservado"
+        );
+        assert!(dist.join("game.pak").is_dir(), "diretório intacto");
+    }
+
+    #[test]
+    fn forced_second_publish_failure_restores_both_originals() {
+        // REV-004 (lado MCP): falha forçada no segundo rename
+        // (executável) depois do primeiro (game.pak) publicado
+        // restaura os dois originais byte a byte; sem originais,
+        // nenhum arquivo do par fica publicado sozinho.
+        use super::super::render_capture::{
+            prepare_artifact, prepare_artifact_backup, publish_artifact_pair,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let deadline = Deadline::from_request(&json!({}));
+        let mut pak = prepare_artifact(
+            &root,
+            "dist/game.pak",
+            b"NEW-PAK",
+            &deadline,
+            &PAK_DESTINATION,
+        );
+        let mut exe = prepare_artifact(
+            &root,
+            "dist/demo",
+            b"NEW-EXE",
+            &deadline,
+            &EXPORT_DESTINATION,
+        );
+        assert!(pak.is_ok() && exe.is_ok());
+        if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+            assert!(prepare_artifact_backup(pak).is_ok());
+            assert!(prepare_artifact_backup(exe).is_ok());
+            let exe_target = root.join("dist/demo");
+            let mut rename = |from: &std::path::Path, to: &std::path::Path| {
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if to == exe_target && from_name.contains(".tmp-") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                fs::rename(from, to)
+            };
+            assert!(publish_artifact_pair(&root, pak, exe, &deadline, &mut rename).is_err());
+        }
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("game.pak")).unwrap_or_default()),
+            sha256_prefixed(b"OLD-PAK"),
+            "game.pak original restaurado pelo rollback"
+        );
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("demo")).unwrap_or_default()),
+            sha256_prefixed(b"OLD-EXE"),
+            "executável original intacto"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&dist)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "sem sobras: {leftovers:?}");
+
+        // Sem versão anterior: falha na segunda publicação remove o
+        // primeiro arquivo em vez de deixá-lo sozinho.
+        let pak = prepare_artifact(
+            &root,
+            "dist2/game.pak",
+            b"NEW-PAK",
+            &deadline,
+            &PAK_DESTINATION,
+        );
+        let exe = prepare_artifact(
+            &root,
+            "dist2/demo",
+            b"NEW-EXE",
+            &deadline,
+            &EXPORT_DESTINATION,
+        );
+        assert!(pak.is_ok() && exe.is_ok());
+        if let (Ok(pak), Ok(exe)) = (pak, exe) {
+            let exe_target = root.join("dist2/demo");
+            let mut rename = |from: &std::path::Path, to: &std::path::Path| {
+                if to == exe_target {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                fs::rename(from, to)
+            };
+            assert!(publish_artifact_pair(&root, &pak, &exe, &deadline, &mut rename).is_err());
+        }
+        assert!(
+            !fixture.root.join("dist2/game.pak").exists(),
+            "par não publicado pela metade"
+        );
+        assert!(!fixture.root.join("dist2/demo").exists());
+    }
+
+    #[test]
+    fn pair_publication_edge_failures_preserve_originals() {
+        // REV-004 (lado MCP), bordas: rollback também falho preserva
+        // o backup nomeado no erro; destino que aparece durante a
+        // preparação não é sobrescrito; discard não toca o original.
+        use super::super::render_capture::{
+            prepare_artifact, prepare_artifact_backup, publish_artifact_pair,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let deadline = Deadline::from_request(&json!({}));
+        let mut pak = prepare_artifact(
+            &root,
+            "dist/game.pak",
+            b"NEW-PAK",
+            &deadline,
+            &PAK_DESTINATION,
+        );
+        let mut exe = prepare_artifact(
+            &root,
+            "dist/demo",
+            b"NEW-EXE",
+            &deadline,
+            &EXPORT_DESTINATION,
+        );
+        assert!(pak.is_ok() && exe.is_ok());
+        if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+            assert!(prepare_artifact_backup(pak).is_ok());
+            assert!(prepare_artifact_backup(exe).is_ok());
+            let mut rename = |from: &std::path::Path, to: &std::path::Path| {
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if from_name.contains(".tmp-") && to.ends_with("demo")
+                    || from_name.contains(".bak-")
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada",
+                    ));
+                }
+                fs::rename(from, to)
+            };
+            let error = publish_artifact_pair(&root, pak, exe, &deadline, &mut rename).err();
+            assert!(
+                error
+                    .map(|e| e.message.to_string())
+                    .is_some_and(|m| m.contains("original preservado em")),
+                "erro nomeia o backup de recuperação"
+            );
+        }
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        let backups: Vec<Vec<u8>> = fs::read_dir(&dist)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .contains(".game.pak.bak-")
+                    })
+                    .map(|entry| fs::read(entry.path()).unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(backups, [b"OLD-PAK".to_vec()], "backup preservado");
+
+        // Destino que aparece entre preparar e publicar: recusado.
+        let dist = fixture.root.join("dist2");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let mut pak = prepare_artifact(
+            &root,
+            "dist2/game.pak",
+            b"NEW-PAK",
+            &deadline,
+            &PAK_DESTINATION,
+        );
+        let mut exe = prepare_artifact(
+            &root,
+            "dist2/demo",
+            b"NEW-EXE",
+            &deadline,
+            &EXPORT_DESTINATION,
+        );
+        assert!(pak.is_ok() && exe.is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"APPEARED").is_ok());
+        if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+            assert!(
+                prepare_artifact_backup(pak).is_ok(),
+                "sem original, sem backup"
+            );
+            assert!(prepare_artifact_backup(exe).is_ok());
+            assert!(
+                publish_artifact_pair(&root, pak, exe, &deadline, &mut |from, to| {
+                    fs::rename(from, to)
+                })
+                .is_err()
+            );
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"APPEARED"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+
+        // Discard de preparado com backup não toca o original.
+        let mut prepared = prepare_artifact(
+            &root,
+            "dist2/demo",
+            b"NEW-EXE",
+            &deadline,
+            &EXPORT_DESTINATION,
+        );
+        assert!(prepared.is_ok());
+        if let Ok(prepared) = &mut prepared {
+            assert!(prepare_artifact_backup(prepared).is_ok());
+            prepared.discard();
+        }
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
     }
 
     #[test]

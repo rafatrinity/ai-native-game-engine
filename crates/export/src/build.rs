@@ -6,8 +6,10 @@
 //! o formato e a coleta de referências de `engine_ir::pak` — a aresta
 //! `mcp -> export` é proibida pela política de fronteiras). Asset
 //! referenciado ausente, projeto inválido e player ausente são falhas
-//! estruturadas antes de qualquer escrita; as escritas são
-//! temporário+`rename` no diretório de saída.
+//! estruturadas antes de qualquer escrita; o par executável+pacote
+//! é publicado transacionalmente (temporários+backups preparados e
+//! destinos validados antes do primeiro `rename`, rollback da
+//! primeira substituição se a segunda falhar — REV-004).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -305,16 +307,112 @@ fn create_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, fs::File
     })
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<(), ExportError> {
+/// Destino validado para publicação: ausente ou arquivo regular.
+/// Diretório, symlink, FIFO/dispositivo são recusados **antes** de
+/// publicar qualquer arquivo do par (REV-004) — sem isso o
+/// `game.pak` novo destruía a versão anterior e só então o rename
+/// do executável sobre o diretório falhava.
+fn validate_destination(path: &Path) -> Result<bool, ExportError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(ExportError::Io {
+                message: format!("Destino de saída não é arquivo regular: {}", path.display()),
+            })
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io(error)),
+    }
+}
+
+/// Arquivo do par preparado para publicação transacional (REV-004):
+/// temporário completo (escrito, sincronizado, permissões) no mesmo
+/// diretório e, quando o destino já existia, backup por hard link
+/// do original — criado sem truncar nem substituir nada
+/// preexistente, como o temporário (REV-003). Publicar é só
+/// `rename`; falhar na segunda publicação restaura a primeira pelo
+/// backup (ou remove o arquivo criado, se não havia original).
+struct PreparedOutput {
+    target: PathBuf,
+    temp: PathBuf,
+    backup: Option<PathBuf>,
+    existed: bool,
+}
+
+impl PreparedOutput {
+    /// Remove temporário e backup desta chamada (sucesso ou falha
+    /// antes da publicação); nunca toca o destino.
+    fn discard(&self) {
+        let _ = fs::remove_file(&self.temp);
+        if let Some(backup) = &self.backup {
+            let _ = fs::remove_file(backup);
+        }
+    }
+
+    /// Desfaz a publicação deste arquivo: restaura o original pelo
+    /// backup ou remove o arquivo criado. Se a restauração falhar,
+    /// o backup é preservado e nomeado no erro para recuperação
+    /// manual — nunca apagado em silêncio.
+    fn rollback(
+        &self,
+        rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        match &self.backup {
+            Some(backup) => rename(backup, &self.target).map_err(|error| {
+                format!(
+                    "rollback de {} falhou ({error}); original preservado em {}",
+                    self.target.display(),
+                    backup.display()
+                )
+            }),
+            None => match fs::remove_file(&self.target) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!(
+                    "rollback de {} falhou ao remover arquivo criado: {error}",
+                    self.target.display()
+                )),
+            },
+        }
+    }
+}
+
+/// Valida o destino e prepara o temporário completo, sem publicar.
+/// O backup do original é criado depois, em [`prepare_backup`],
+/// quando os dois temporários do par já existem.
+fn prepare_output(
+    path: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<PreparedOutput, ExportError> {
     let parent = path.parent().ok_or_else(|| ExportError::Io {
         message: format!("Saída sem diretório pai: {}", path.display()),
     })?;
+    // Pai vazio (saída relativa sem diretório) é o diretório atual;
+    // create_dir_all("") falharia.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     fs::create_dir_all(parent).map_err(io)?;
+    // Um componente do pai que é arquivo regular faz create_dir_all
+    // falhar acima; o destino em si é validado aqui, antes de
+    // qualquer publicação do par.
+    let existed = validate_destination(path)?;
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "artifact".to_owned());
+        .ok_or_else(|| ExportError::Io {
+            message: format!("Saída sem nome de arquivo: {}", path.display()),
+        })?;
     let (temp, mut file) = create_temp_file(parent, &file_name)?;
+    let prepared = PreparedOutput {
+        target: path.to_path_buf(),
+        temp: temp.clone(),
+        backup: None,
+        existed,
+    };
     let result = (|| -> Result<(), ExportError> {
         file.write_all(bytes).map_err(io)?;
         file.sync_all().map_err(io)?;
@@ -326,12 +424,171 @@ fn write_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<(), Expor
         }
         #[cfg(not(unix))]
         let _ = executable;
-        fs::rename(&temp, path).map_err(io)
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if let Err(error) = result {
+        prepared.discard();
+        return Err(error);
+    }
+    Ok(prepared)
+}
+
+/// Cria o backup (hard link) do original, se o destino existia.
+/// Hard link falha se o nome já existe, então nenhum arquivo
+/// preexistente é truncado/substituído (mesma postura do REV-003);
+/// em colisão tenta nome único. Sem original, não há backup: o
+/// rollback remove o arquivo publicado.
+fn prepare_backup(prepared: &mut PreparedOutput) -> Result<(), ExportError> {
+    if !prepared.existed {
+        return Ok(());
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = prepared
+        .target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = prepared
+        .target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "artifact".to_owned());
+    let pid = std::process::id();
+    for attempt in 0..128_u64 {
+        let backup = if attempt == 0 {
+            parent.join(format!(".{file_name}.bak-{pid}"))
+        } else {
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            parent.join(format!(".{file_name}.bak-{pid}-{unique}"))
+        };
+        match fs::hard_link(&prepared.target, &backup) {
+            Ok(()) => {
+                prepared.backup = Some(backup);
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(ExportError::Io {
+        message: format!(
+            "Sem nome de backup livre para {file_name} em {} após 128 tentativas.",
+            parent.display()
+        ),
+    })
+}
+
+/// Revalida o destino imediatamente antes de publicar: quem existia
+/// continua arquivo regular não-symlink; quem não existia continua
+/// ausente (arquivo que apareceu no meio não é sobrescrito).
+fn revalidate_destination(prepared: &PreparedOutput) -> Result<(), ExportError> {
+    let exists_now = validate_destination(&prepared.target)?;
+    if exists_now != prepared.existed {
+        return Err(ExportError::Io {
+            message: format!(
+                "Destino de saída mudou durante a preparação: {}",
+                prepared.target.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Publica o par preparado (pacote, depois executável). Qualquer
+/// falha — revalidação, primeiro ou segundo `rename` — preserva os
+/// dois originais: nada publicado ainda é só descartar
+/// temporários/backups; segundo rename falho faz rollback do
+/// primeiro pelo backup. `rename` é injetável para o teste de
+/// falha forçada na segunda publicação.
+fn publish_pair(
+    first: &PreparedOutput,
+    second: &PreparedOutput,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ExportError> {
+    let result = (|| -> Result<(), ExportError> {
+        revalidate_destination(first)?;
+        revalidate_destination(second)?;
+        rename(&first.temp, &first.target).map_err(io)?;
+        if let Err(error) = rename(&second.temp, &second.target) {
+            let mut message = format!(
+                "Publicação do par falhou na segunda escrita ({}): {error}",
+                second.target.display()
+            );
+            if let Err(rollback_error) = first.rollback(rename) {
+                message.push_str(&format!("; {rollback_error}"));
+            }
+            return Err(ExportError::Io { message });
+        }
+        Ok(())
+    })();
+    // Sucesso: backups não são mais necessários. Falha: temporários
+    // e backup do segundo (não publicado) são descartados; o backup
+    // do primeiro só é descartado se o rollback o consumiu — se o
+    // rollback falhou, ele é a cópia de recuperação e fica.
+    let _ = fs::remove_file(&first.temp);
+    let _ = fs::remove_file(&second.temp);
+    if let Some(backup) = &second.backup {
+        let _ = fs::remove_file(backup);
+    }
+    if result.is_ok() {
+        if let Some(backup) = &first.backup {
+            let _ = fs::remove_file(backup);
+        }
+    } else if let Some(backup) = &first.backup {
+        // Backup ainda presente = rollback não o consumiu (falha
+        // antes do primeiro rename ou rollback falho). Antes do
+        // primeiro rename o original está intacto no destino e o
+        // backup é redundante; distinguir é impossível sem estado,
+        // então só remove se o destino ainda é o original (mesmo
+        // conteúdo via hard link: backup e destino são o mesmo
+        // inode quando nada foi publicado).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same_inode = match (fs::metadata(&first.target), fs::metadata(backup)) {
+                (Ok(target), Ok(backup_meta)) => target.ino() == backup_meta.ino(),
+                _ => false,
+            };
+            if same_inode {
+                let _ = fs::remove_file(backup);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = backup;
     }
     result
+}
+
+/// Escreve o par executável+`game.pak` transacionalmente (REV-004):
+/// valida os dois destinos e prepara os dois temporários e backups
+/// antes de publicar qualquer um; falha em qualquer etapa preserva
+/// a versão anterior dos dois arquivos.
+fn write_pair_atomic(
+    pak_path: &Path,
+    pak_bytes: &[u8],
+    exe_path: &Path,
+    exe_bytes: &[u8],
+) -> Result<(), ExportError> {
+    // Validar os dois destinos antes de preparar/publicar: destino
+    // diretório de um lado não pode custar o outro lado.
+    validate_destination(pak_path)?;
+    validate_destination(exe_path)?;
+    let mut pak = prepare_output(pak_path, pak_bytes, false)?;
+    let mut exe = match prepare_output(exe_path, exe_bytes, true) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            pak.discard();
+            return Err(error);
+        }
+    };
+    let backups = prepare_backup(&mut pak).and_then(|()| prepare_backup(&mut exe));
+    if let Err(error) = backups {
+        pak.discard();
+        exe.discard();
+        return Err(error);
+    }
+    publish_pair(&pak, &exe, &mut |from, to| fs::rename(from, to))
 }
 
 /// Normalização lexical de caminho (sem tocar o filesystem, que pode
@@ -439,7 +696,9 @@ fn reject_packed_collision(
 /// sucesso (REV-001). Executável ou `game.pak` colidindo com arquivo
 /// empacotado do projeto é o mesmo erro, recusado assim que o
 /// conjunto empacotado é conhecido e antes de qualquer escrita
-/// (REV-002).
+/// (REV-002). A publicação do par é transacional: destino
+/// diretório/não-regular é recusado antes de publicar e falha na
+/// segunda escrita restaura a versão anterior dos dois (REV-004).
 pub fn export_project(
     project_dir: &Path,
     player_bin: &Path,
@@ -517,8 +776,7 @@ pub fn export_project(
             path: player_bin.to_path_buf(),
         });
     }
-    write_atomic(&pak_path, &pak_bytes, false)?;
-    write_atomic(output_exe, &player_bytes, true)?;
+    write_pair_atomic(&pak_path, &pak_bytes, output_exe, &player_bytes)?;
     Ok(ExportReport {
         artifact_path: output_exe.to_path_buf(),
         artifact_sha256: sha256_prefixed(&player_bytes),
@@ -780,6 +1038,16 @@ mod tests {
         let exe_temp = dist.join(format!(".demo.tmp-{pid}"));
         assert!(fs::write(&pak_temp, b"ORIGINAL-PAK-TEMP").is_ok());
         assert!(fs::write(&exe_temp, b"ORIGINAL-EXE-TEMP").is_ok());
+        // REV-004: o mesmo vale para o backup previsível do par —
+        // com versão anterior dos dois arquivos, o backup por hard
+        // link colide com o nome plantado e tenta outro, sem
+        // substituir o arquivo plantado.
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let pak_bak = dist.join(format!(".game.pak.bak-{pid}"));
+        let exe_bak = dist.join(format!(".demo.bak-{pid}"));
+        assert!(fs::write(&pak_bak, b"ORIGINAL-PAK-BAK").is_ok());
+        assert!(fs::write(&exe_bak, b"ORIGINAL-EXE-BAK").is_ok());
         let output = dist.join("demo");
         let report = export_project(&fixture.root, &player, &output);
         assert!(report.is_ok(), "{report:?}");
@@ -793,8 +1061,233 @@ mod tests {
             b"ORIGINAL-EXE-TEMP",
             "temp do executável preservado byte a byte"
         );
+        assert_eq!(
+            fs::read(&pak_bak).unwrap_or_default(),
+            b"ORIGINAL-PAK-BAK",
+            "backup plantado do pak preservado byte a byte"
+        );
+        assert_eq!(
+            fs::read(&exe_bak).unwrap_or_default(),
+            b"ORIGINAL-EXE-BAK",
+            "backup plantado do executável preservado byte a byte"
+        );
         assert_eq!(fs::read(&output).unwrap_or_default(), b"PLAYER-BYTES");
         assert!(dist.join("game.pak").exists());
+    }
+
+    #[test]
+    fn directory_destination_preserves_previous_pair() {
+        // REV-004: destino diretório (executável ou game.pak) é
+        // recusado antes de publicar qualquer arquivo do par; a
+        // versão anterior do outro arquivo sobrevive byte a byte.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(dist.join("demo")).is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        let old_pak_hash = sha256_prefixed(b"OLD-PAK");
+        let error = export_project(&fixture.root, &player, &dist.join("demo")).err();
+        assert!(error.is_some(), "destino diretório deve falhar");
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("game.pak")).unwrap_or_default()),
+            old_pak_hash,
+            "game.pak anterior preservado"
+        );
+        assert!(dist.join("demo").is_dir(), "diretório intacto");
+
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(dist.join("game.pak")).is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let old_exe_hash = sha256_prefixed(b"OLD-EXE");
+        let error = export_project(&fixture.root, &player, &dist.join("demo")).err();
+        assert!(error.is_some(), "game.pak diretório deve falhar");
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("demo")).unwrap_or_default()),
+            old_exe_hash,
+            "executável anterior preservado"
+        );
+        assert!(dist.join("game.pak").is_dir(), "diretório intacto");
+    }
+
+    #[test]
+    fn forced_second_publish_failure_restores_both_originals() {
+        // REV-004: falha forçada no segundo rename (executável)
+        // depois do primeiro (game.pak) já publicado restaura os
+        // dois originais byte a byte pelo backup; sem originais,
+        // nenhum arquivo do par fica para trás.
+        let fixture = Fixture::new(true);
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let old_pak_hash = sha256_prefixed(b"OLD-PAK");
+        let old_exe_hash = sha256_prefixed(b"OLD-EXE");
+        let mut pak = prepare_output(&dist.join("game.pak"), b"NEW-PAK", false);
+        let mut exe = prepare_output(&dist.join("demo"), b"NEW-EXE", true);
+        assert!(pak.is_ok() && exe.is_ok());
+        if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+            assert!(prepare_backup(pak).is_ok());
+            assert!(prepare_backup(exe).is_ok());
+            let exe_target = dist.join("demo");
+            let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+                // Falha só na publicação do executável (temp ->
+                // destino); o rollback (backup -> game.pak) passa.
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if to == exe_target && from_name.contains(".tmp-") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                fs::rename(from, to)
+            };
+            let result = publish_pair(pak, exe, &mut rename);
+            assert!(result.is_err(), "segunda publicação forçada a falhar");
+        }
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("game.pak")).unwrap_or_default()),
+            old_pak_hash,
+            "game.pak original restaurado pelo rollback"
+        );
+        assert_eq!(
+            sha256_prefixed(&fs::read(dist.join("demo")).unwrap_or_default()),
+            old_exe_hash,
+            "executável original intacto"
+        );
+        // Sem sobras de temporário/backup no diretório de saída.
+        let leftovers: Vec<String> = fs::read_dir(&dist)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "sem sobras: {leftovers:?}");
+
+        // Sem versão anterior: a falha na segunda publicação não
+        // deixa o primeiro arquivo publicado sozinho.
+        let dist = fixture.root.join("dist2");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        let pak = prepare_output(&dist.join("game.pak"), b"NEW-PAK", false);
+        let exe = prepare_output(&dist.join("demo"), b"NEW-EXE", true);
+        assert!(pak.is_ok() && exe.is_ok());
+        if let (Ok(pak), Ok(exe)) = (pak, exe) {
+            let exe_target = dist.join("demo");
+            let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+                if to == exe_target {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                fs::rename(from, to)
+            };
+            assert!(publish_pair(&pak, &exe, &mut rename).is_err());
+        }
+        assert!(
+            !dist.join("game.pak").exists(),
+            "par não publicado pela metade"
+        );
+        assert!(!dist.join("demo").exists());
+    }
+
+    #[test]
+    fn pair_publication_edge_failures_preserve_originals() {
+        // REV-004, bordas: rollback também falho preserva o backup
+        // nomeado no erro; destino que aparece durante a preparação
+        // não é sobrescrito; discard/backup ausente não tocam alvo.
+        let fixture = Fixture::new(true);
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let mut pak = prepare_output(&dist.join("game.pak"), b"NEW-PAK", false);
+        let mut exe = prepare_output(&dist.join("demo"), b"NEW-EXE", true);
+        assert!(pak.is_ok() && exe.is_ok());
+        if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+            assert!(prepare_backup(pak).is_ok());
+            assert!(prepare_backup(exe).is_ok());
+            let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // Falha na segunda publicação E no rollback.
+                if from_name.contains(".tmp-") && to.ends_with("demo")
+                    || from_name.contains(".bak-")
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada",
+                    ));
+                }
+                fs::rename(from, to)
+            };
+            let error = publish_pair(pak, exe, &mut rename).err();
+            assert!(
+                error
+                    .map(|e| e.message())
+                    .is_some_and(|m| m.contains("original preservado em")),
+                "erro nomeia o backup de recuperação"
+            );
+        }
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        let backups: Vec<Vec<u8>> = fs::read_dir(&dist)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .contains(".game.pak.bak-")
+                    })
+                    .map(|entry| fs::read(entry.path()).unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(backups, [b"OLD-PAK".to_vec()], "backup preservado");
+
+        // Destino que aparece entre preparar e publicar: recusado,
+        // arquivo aparecido e o outro original intactos.
+        let dist = fixture.root.join("dist2");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let mut pak = prepare_output(&dist.join("game.pak"), b"NEW-PAK", false);
+        let mut exe = prepare_output(&dist.join("demo"), b"NEW-EXE", true);
+        assert!(pak.is_ok() && exe.is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"APPEARED").is_ok());
+        if let (Ok(pak), Ok(exe)) = (&mut pak, &mut exe) {
+            assert!(prepare_backup(pak).is_ok(), "sem original, sem backup");
+            assert!(prepare_backup(exe).is_ok());
+            assert!(publish_pair(pak, exe, &mut |from, to| fs::rename(from, to)).is_err());
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"APPEARED"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+
+        // Discard de preparado com backup não toca o original;
+        // destino sob arquivo regular e raiz são erros estruturados.
+        let mut prepared = prepare_output(&dist.join("demo"), b"NEW-EXE", true);
+        assert!(prepared.is_ok());
+        if let Ok(prepared) = &mut prepared {
+            assert!(prepare_backup(prepared).is_ok());
+            prepared.discard();
+        }
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert!(validate_destination(&dist.join("demo/sub")).is_err());
+        assert!(prepare_output(Path::new("/"), b"X", false).is_err());
     }
 
     #[test]
