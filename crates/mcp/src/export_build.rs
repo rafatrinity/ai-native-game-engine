@@ -1004,6 +1004,100 @@ mod tests {
             [b"OLD-PAK".to_vec()],
             "original preservado no backup quando o rollback é barrado"
         );
+
+        // Substituição antes do backup: nenhum backup do arquivo
+        // concorrente é criado e a preparação aborta.
+        let dist = fixture.root.join("dist5");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        let mut exe = prepare_artifact(
+            &root,
+            "dist5/demo",
+            b"NEW-EXE",
+            &deadline,
+            &EXPORT_DESTINATION,
+        );
+        assert!(exe.is_ok());
+        substitute(&dist.join("demo"), b"CONCURRENT-EXE");
+        if let Ok(exe) = &mut exe {
+            assert!(
+                prepare_artifact_backup(exe).is_err(),
+                "backup de substituto concorrente recusado"
+            );
+            let _ = exe.discard();
+        }
+        assert_eq!(
+            fs::read(dist.join("demo")).unwrap_or_default(),
+            b"CONCURRENT-EXE"
+        );
+        assert!(backup_contents(&dist, ".demo.bak-").is_empty());
+
+        // Temporário substituído entre preparação e publicação:
+        // aborta, originais intactos e o temporário concorrente
+        // não é removido pela limpeza.
+        let (dist, pak, exe) = prepare_pair("dist6");
+        let temp = dist.join(format!(".game.pak.tmp-{}", std::process::id()));
+        substitute(&temp, b"CONCURRENT-TEMP");
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            assert!(
+                publish_artifact_pair(&root, pak, exe, &deadline, &mut |from, to| {
+                    fs::rename(from, to)
+                })
+                .is_err(),
+                "temporário substituído deve abortar"
+            );
+        }
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            fs::read(&temp).unwrap_or_default(),
+            b"CONCURRENT-TEMP",
+            "limpeza não remove arquivo concorrente no caminho do temporário"
+        );
+
+        // Backup substituído depois do primeiro rename e segundo
+        // rename falho: rollback barrado sem renomear o backup
+        // concorrente sobre o destino.
+        let (dist, pak, exe) = prepare_pair("dist7");
+        let backup = dist.join(format!(".game.pak.bak-{}", std::process::id()));
+        if let (Ok(pak), Ok(exe)) = (&pak, &exe) {
+            let pak_target = root.join("dist7/game.pak");
+            let exe_target = root.join("dist7/demo");
+            let backup_path = backup.clone();
+            let mut rename = |from: &std::path::Path, to: &std::path::Path| {
+                let from_name = from
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if to == exe_target && from_name.contains(".tmp-") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "falha forçada na segunda publicação",
+                    ));
+                }
+                let result = fs::rename(from, to);
+                if result.is_ok() && to == pak_target && from_name.contains(".tmp-") {
+                    substitute(&backup_path, b"CONCURRENT-BACKUP");
+                }
+                result
+            };
+            let error = publish_artifact_pair(&root, pak, exe, &deadline, &mut rename).err();
+            assert!(
+                error
+                    .map(|e| e.message.to_string())
+                    .is_some_and(|m| m.contains("backup substituído")),
+                "erro nomeia o backup substituído"
+            );
+        }
+        assert_eq!(
+            fs::read(&backup).unwrap_or_default(),
+            b"CONCURRENT-BACKUP",
+            "backup concorrente preservado"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
     }
 
     #[test]
