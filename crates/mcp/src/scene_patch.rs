@@ -781,6 +781,21 @@ fn write_state_atomic(root: &Path, bytes: &[u8]) -> Result<(), ToolError> {
 
 pub(super) fn scene_patch(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let key = text(request, "idempotency_key")?;
+    with_idempotency(key, request, deadline, || execute(request, deadline))
+}
+
+/// Executa `operation` sob o registro de idempotência compartilhado
+/// (`scene_patch` e `export_build`): mesma chave + mesmo payload devolve
+/// a resposta original sem reaplicar; mesma chave com payload diferente
+/// é `INTERNAL_IDEMPOTENCY_KEY_REUSE`. Só sucessos são registrados. O
+/// mutex também serializa as escritas do processo (single-writer) e a
+/// espera por ele respeita o deadline da chamada.
+pub(super) fn with_idempotency(
+    key: &str,
+    request: &Value,
+    deadline: &Deadline,
+    operation: impl FnOnce() -> Result<Value, ToolError>,
+) -> Result<Value, ToolError> {
     // Single-writer: espera o mutex só até o deadline da chamada.
     let mut applied = loop {
         match APPLIED.try_lock() {
@@ -799,11 +814,11 @@ pub(super) fn scene_patch(request: &Value, deadline: &Deadline) -> Result<Value,
         return Err(ToolError::new(
             "INTERNAL_IDEMPOTENCY_KEY_REUSE",
             "idempotency_key já usada com outro payload.",
-            Some("Gere uma nova chave para um patch diferente."),
+            Some("Gere uma nova chave para uma operação diferente."),
         )
         .pointer("/idempotency_key"));
     }
-    let response = execute(request, deadline)?;
+    let response = operation()?;
     applied.insert(
         key.to_owned(),
         request.clone(),
@@ -1061,7 +1076,8 @@ mod tests {
                 "scene_patch",
                 "shader_check",
                 "render_capture",
-                "regression_diff"
+                "regression_diff",
+                "export_build"
             ]
         );
         assert!(tools["tools"][4]["inputSchema"].is_object());

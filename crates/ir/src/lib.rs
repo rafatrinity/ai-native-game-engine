@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 use serde::Serialize;
 use serde_json::Value;
 
+pub mod pak;
+
 /// Versão maior atual do IR. Mudança incompatível exige nova versão + ADR.
 pub const CURRENT_SCHEMA_VERSION: u64 = 1;
 

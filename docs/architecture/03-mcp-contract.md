@@ -21,14 +21,14 @@ versão maior + ADR, como no IR.
 | `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `world_state_hash`/`simulation_result_hash` (e `state_hash` deprecated). |
 | `render_capture` | `render-capture.request` | `render-capture.response` | Captura headless CPU do pass `color` (PNG no projeto); passes de debug são diagnóstico; detecta black-frame. |
 | `regression_diff` | `regression-diff.request` | `regression-diff.response` | Leitura: compara PNGs baseline (golden) × candidato pelo gate visual C1 (SSIM janela/canal e pior bloco). |
-| `export_build` | `export-build.request` | `export-build.response` | Build do binário nativo standalone; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
+| `export_build` | `export-build.request` | `export-build.response` | Export standalone linux-x64: `game.pak` determinístico + cópia do player em `output_path`; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
 
-Implementadas e expostas em `tools/list` (8): `project_validate`,
+Implementadas e expostas em `tools/list` (9): `project_validate`,
 `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`,
-`render_capture`, `regression_diff`.
+`render_capture`, `regression_diff`, `export_build`.
 
-Declaradas no contrato e ainda não implementadas (1), fora de `tools/list` e com erro
-estruturado ao chamar: `export_build`.
+Declaradas no contrato e ainda não implementadas (0): nenhuma — as 9
+ferramentas do contrato v1 estão implementadas e expostas.
 
 ## Atomicidade, idempotência e concorrência
 
@@ -343,6 +343,70 @@ são estas:
   durante a chamada; fechá-la exigiria lock inter-processo ou
   `openat2`, decisão de arquitetura própria, não desta fatia.
 
+## Export standalone (`export_build`, issue #13)
+
+- **Target:** só `linux-x64` nesta fatia. `windows-x64`, `macos-arm64`
+  e `steamdeck` devolvem `EXPORT_TARGET_UNSUPPORTED` estruturado —
+  nunca um artefato falso. O perfil (`release`/`debug`) não recompila:
+  seleciona qual build do player foi fornecida, registrado em
+  diagnóstico `info` (`EXPORT_PROFILE_PREBUILT_PLAYER`).
+- **Pacote:** `game.pak` v1 determinístico (formato em
+  `engine_ir::pak`, reexportado por `engine-export`): magic,
+  manifesto JSON canônico com `path`/`size`/`sha256` por arquivo
+  ordenado por path, hash do manifesto e payload concatenado — sem
+  timestamps nem ordem de filesystem. Entram `project.toml`,
+  `*.scene.json`, `*.physics.json`, `*.material.json` e os `.wasm`
+  referenciados pelas cenas (cenas/chunks e materiais referenciados
+  também são conferidos). Asset referenciado ausente é
+  `EXPORT_ASSET_MISSING` nomeando o path, antes de qualquer escrita.
+  Mesh/textura ficam fora desta fatia (player headless; assets de
+  render são o `engine-assets` planejado).
+- **Saída:** `output_path` é o executável do jogo relativo à raiz do
+  projeto (cópia do player standalone `engine-player`, modo 0755) e o
+  `game.pak` é gravado ao lado dele, pela escrita contida/anti-symlink
+  do `render_capture`, com publicação transacional do par nas duas
+  implementações: os dois destinos são validados (diretório ou
+  não-regular é recusado) e os dois temporários e backups (hard link
+  dos originais) são preparados antes do primeiro `rename` (pacote
+  primeiro, executável por último); falha na segunda publicação —
+  ou deadline entre elas, no MCP — faz rollback da primeira,
+  preservando a versão anterior dos dois arquivos. A identidade
+  (dev+ino, Unix) de cada destino original é registrada na
+  preparação e revalidada imediatamente antes de cada `rename`
+  nas duas implementações: destino substituído concorrentemente
+  (antes da publicação ou entre os dois renames) aborta com
+  rollback preservando o arquivo concorrente, e o original do
+  lado substituído fica no backup nomeado no erro. Modificação
+  in-place do mesmo inode por escritor concorrente não muda a
+  identidade e está fora do modelo single-writer (sem lock
+  inter-processo novo), como a janela residual entre revalidar e
+  renomear. `output_path` com o mesmo caminho normalizado do
+  `game.pak` ao lado (`game.pak` na raiz ou `dist/game.pak`, por
+  exemplo) é recusado com `EXPORT_OUTPUT_PATH_UNSAFE` antes de
+  qualquer escrita, nas duas implementações (`export_build` e
+  `engine-export::export_project`). O mesmo erro recusa executável
+  ou `game.pak` com o mesmo caminho normalizado de um arquivo
+  empacotado do projeto (manifesto, cena ou asset referenciado) nas
+  duas implementações, preservando os originais. A resposta traz
+  `artifact` (path/sha256/size do executável), `build_ms` e
+  diagnósticos, incluindo `EXPORT_PAK_WRITTEN` com
+  sha256/tamanho/arquivos do pacote.
+- **Player:** localizado por `ENGINE_PLAYER_BIN` ou como
+  `engine-player` irmão do executável do servidor; ausente/vazio é
+  `EXPORT_PLAYER_NOT_FOUND` acionável. O player roda fora do
+  workspace, sem rede/MCP: lê o `game.pak` ao lado do executável (ou
+  argumento), verifica todos os hashes (adulterado/truncado/ausente é
+  erro), carrega a cena de entrada, anexa o script WASM referenciado
+  por ela (no máximo um módulo distinto nesta fatia) e roda N ticks
+  (`--ticks`, default 60; seed de `determinism.default_seed` ou
+  `--seed`; `dt = 1/tick_rate_hz`; gravidade/substeps do
+  `.physics.json` empacotado), imprimindo `state_hash` — o mesmo
+  `world_state_hash` do `physics_step` para cena/seed/dt/ticks iguais.
+- **Idempotência/deadline:** o registro compartilhado com o
+  `scene_patch` (mesma chave+payload devolve a resposta original sem
+  reexportar) e checkpoints do deadline no scan, nos assets e entre
+  blocos de escrita.
+
 ## Construção única de mundo (issue #68, fatia 2)
 
 `physics_step` (MCP) e `engine-runtime` montam o mundo pela mesma
@@ -456,7 +520,7 @@ Namespaces de código (prefixo obrigatório):
 | `PHYSICS_` | Simulação | `PHYSICS_NAN_DETECTED`, `PHYSICS_INVALID_DT` |
 | `RENDER_` | Render/captura | `RENDER_PASS_NOT_SUPPORTED`, `RENDER_CAMERA_NOT_FOUND`, `RENDER_BLACK_FRAME` |
 | `REGRESSION_` | Golden/diff | `REGRESSION_SSIM_BELOW_THRESHOLD`, `REGRESSION_STATE_HASH_MISMATCH` |
-| `EXPORT_` | Build standalone | `EXPORT_TARGET_UNSUPPORTED`, `EXPORT_LINK_ERROR` |
+| `EXPORT_` | Build standalone | `EXPORT_TARGET_UNSUPPORTED`, `EXPORT_ASSET_MISSING`, `EXPORT_PLAYER_NOT_FOUND`, `EXPORT_PAK_HASH_MISMATCH` |
 | `BUDGET_` | Custo/tempo | `BUDGET_EXCEEDED` |
 | `AUTH_` | Permissão | `AUTH_FORBIDDEN` |
 | `INTERNAL_` | Servidor | `INTERNAL_TIMEOUT`, `INTERNAL_IDEMPOTENCY_KEY_REUSE` |

@@ -9,6 +9,9 @@ description = "Empacotamento standalone independente da nuvem."
 [dependencies]
 engine-ir = { path = "../ir" }
 engine-runtime = { path = "../runtime" }
+engine-physics = { path = "../physics" }
+engine-scene = { path = "../scene" }
+serde_json = "1.0.157"
 
 [lints]
 workspace = true

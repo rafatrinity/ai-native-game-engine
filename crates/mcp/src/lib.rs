@@ -25,6 +25,7 @@ use engine_physics::{
 };
 use serde_json::{json, Value};
 
+mod export_build;
 mod regression_diff;
 mod render_capture;
 mod scene_patch;
@@ -63,6 +64,10 @@ const REGRESSION_REQUEST: &str =
     include_str!("../../../schemas/mcp/v1/regression-diff.request.schema.json");
 const REGRESSION_RESPONSE: &str =
     include_str!("../../../schemas/mcp/v1/regression-diff.response.schema.json");
+const EXPORT_REQUEST: &str =
+    include_str!("../../../schemas/mcp/v1/export-build.request.schema.json");
+const EXPORT_RESPONSE: &str =
+    include_str!("../../../schemas/mcp/v1/export-build.response.schema.json");
 const IR_COMMON: &str = include_str!("../../../schemas/ir/v1/common.schema.json");
 const IR_SCENE: &str = include_str!("../../../schemas/ir/v1/scene.schema.json");
 
@@ -279,6 +284,8 @@ fn build_registry() -> Result<jsonschema::Registry<'static>, ToolError> {
         RENDER_RESPONSE,
         REGRESSION_REQUEST,
         REGRESSION_RESPONSE,
+        EXPORT_REQUEST,
+        EXPORT_RESPONSE,
         IR_COMMON,
         IR_SCENE,
     ] {
@@ -353,7 +360,8 @@ pub fn list_tools() -> Value {
         {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)},
         {"name":"shader_check","description":"Compila um shader Slang do projeto (entry main, stage fragment) para SPIR-V e devolve bindings/hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SHADER_REQUEST).unwrap_or(Value::Null)},
         {"name":"render_capture","description":"Captura o pass color da cena no raster CPU determinístico e grava o PNG em artifacts/render/ do projeto; passes de debug são diagnóstico estruturado.","inputSchema":serde_json::from_str::<Value>(RENDER_REQUEST).unwrap_or(Value::Null)},
-        {"name":"regression_diff","description":"Compara PNGs baseline x candidato (diretórios do projeto; candidato default artifacts/render) pelo gate visual C1 (SSIM janela/canal e pior bloco), sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(REGRESSION_REQUEST).unwrap_or(Value::Null)}
+        {"name":"regression_diff","description":"Compara PNGs baseline x candidato (diretórios do projeto; candidato default artifacts/render) pelo gate visual C1 (SSIM janela/canal e pior bloco), sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(REGRESSION_REQUEST).unwrap_or(Value::Null)},
+        {"name":"export_build","description":"Exporta o jogo standalone linux-x64: game.pak determinístico (documentos IR + .wasm referenciados) ao lado da cópia do player em output_path; idempotente por chave, demais targets são diagnóstico estruturado.","inputSchema":serde_json::from_str::<Value>(EXPORT_REQUEST).unwrap_or(Value::Null)}
     ]})
 }
 
@@ -368,14 +376,7 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         "shader_check" => (SHADER_REQUEST, SHADER_RESPONSE),
         "render_capture" => (RENDER_REQUEST, RENDER_RESPONSE),
         "regression_diff" => (REGRESSION_REQUEST, REGRESSION_RESPONSE),
-        "export_build" => {
-            let code = "EXPORT_NOT_IMPLEMENTED";
-            return Err(error_value(ToolError::new(
-                code,
-                format!("Ferramenta {name} ainda nao implementada nesta fatia."),
-                Some("Use tools/list para as ferramentas disponiveis."),
-            )));
-        }
+        "export_build" => (EXPORT_REQUEST, EXPORT_RESPONSE),
         _ => {
             return Err(error_value(ToolError::new(
                 "INTERNAL_UNKNOWN_TOOL",
@@ -405,6 +406,7 @@ pub fn dispatch_tool(name: &str, request: Value) -> Result<Value, Value> {
         "shader_check" => shader_check::shader_check(&request, &deadline),
         "render_capture" => render_capture::render_capture(&request, &deadline),
         "regression_diff" => regression_diff::regression_diff(&request, &deadline),
+        "export_build" => export_build::export_build(&request, &deadline),
         _ => Err(ToolError::new(
             "INTERNAL_UNKNOWN_TOOL",
             "Ferramenta desconhecida.",
@@ -2622,16 +2624,16 @@ mod tests {
                 "scene_patch",
                 "shader_check",
                 "render_capture",
-                "regression_diff"
+                "regression_diff",
+                "export_build"
             ]
         );
-        // Só export_build segue declarada sem implementação.
+        // 9/9 implementadas: export_build valida versão/request como as
+        // demais, sem braço *_NOT_IMPLEMENTED no despacho.
         let error = dispatch_tool("export_build", json!({}))
             .err()
             .unwrap_or(Value::Null);
-        assert!(error["code"]
-            .as_str()
-            .is_some_and(|c| c.ends_with("_NOT_IMPLEMENTED")));
+        assert_eq!(error["code"], "IR_UNSUPPORTED_VERSION");
         assert_eq!(error["retryable"], false);
     }
 
@@ -2957,18 +2959,18 @@ mod tests {
         assert_eq!(values[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(
             values[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(8)
+            Some(9)
         );
         assert_eq!(values[2]["result"]["isError"], true);
     }
     #[test]
-    fn unimplemented_tools_use_their_namespace() {
-        // Só export_build segue declarada sem implementação (#91
-        // fatia 3 implementou regression_diff).
+    fn export_build_validates_request_against_frozen_schema() {
+        // 9/9 implementadas: request incompleta de export_build é
+        // violação de schema estruturada, não *_NOT_IMPLEMENTED.
         let err = dispatch_tool("export_build", json!({"contract_version": 1}))
             .err()
             .unwrap_or(Value::Null);
-        assert_eq!(err["code"], "EXPORT_NOT_IMPLEMENTED");
+        assert_eq!(err["code"], "IR_SCHEMA_VIOLATION");
         assert_eq!(err["retryable"], false);
     }
 
