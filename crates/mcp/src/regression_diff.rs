@@ -14,9 +14,10 @@
 //! arquivo `<test_id>.png` nos dois diretórios (sem recursão; outros
 //! arquivos são ignorados); `tests` ausente/vazio é a união ordenada
 //! dos stems `.png` dos dois lados. Pareamento por cena (#97): stem
-//! `<scene>-color-<hash16>` (artefato endereçado por conteúdo do
-//! `render_capture`) canonicaliza para o teste `<scene>-color` quando
-//! o alias estável `<scene>-color.png` existe num dos lados — o
+//! `<scene>-<pass>-<hash16>` (artefato endereçado por conteúdo do
+//! `render_capture`, pass em `color`/`albedo`/`normal`/`depth`)
+//! canonicaliza para o teste `<scene>-<pass>` quando o alias estável
+//! `<scene>-<pass>.png` existe num dos lados — o
 //! candidato comparado é sempre o alias (captura mais recente da
 //! cena) — sem alias no candidato, `REGRESSION_CANDIDATE_MISSING`,
 //! nunca fallback para o artefato por conteúdo — e o baseline é o
@@ -208,16 +209,19 @@ struct TestPlan {
     candidate_id: String,
 }
 
-/// Alias estável de cena de um stem endereçado por conteúdo
-/// (`<scene>-color-<hash16>` → `<scene>-color`); `None` fora do padrão.
+/// Alias estável de cena/pass de um stem endereçado por conteúdo
+/// (`<scene>-<pass>-<hash16>` → `<scene>-<pass>`, pass produzido pelo
+/// `render_capture`); `None` fora do padrão.
 fn scene_alias(stem: &str) -> Option<String> {
     let (head, hash) = stem.rsplit_once('-')?;
+    let pass = ["color", "albedo", "normal", "depth"]
+        .into_iter()
+        .find(|pass| head.ends_with(&format!("-{pass}")) && head.len() > pass.len() + 1);
     if hash.len() == 16
         && hash
             .chars()
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-        && head.ends_with("-color")
-        && head.len() > "-color".len()
+        && pass.is_some()
     {
         Some(head.to_owned())
     } else {
@@ -1600,6 +1604,16 @@ mod tests {
 
     #[test]
     fn alias_pairing_never_falls_back_to_content_candidate() {
+        // Artefatos de debug canonicalizam como o color; pass sem
+        // produtor não vira alias de cena.
+        for pass in ["color", "albedo", "normal", "depth"] {
+            assert_eq!(
+                scene_alias(&format!("main_hall-{pass}-0123456789abcdef")).as_deref(),
+                Some(format!("main_hall-{pass}").as_str())
+            );
+        }
+        assert_eq!(scene_alias("main_hall-motion-0123456789abcdef"), None);
+        assert_eq!(scene_alias("main_hall-depth-xyz"), None);
         // Cenário do revisor: baseline tem o alias, candidato só tem
         // o artefato antigo por conteúdo (sem alias). O pareamento
         // por cena está ativo, então o candidato é o alias ausente:

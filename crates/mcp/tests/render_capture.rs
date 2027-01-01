@@ -1,7 +1,8 @@
 //! `render_capture` por stdio com processo real (Fase 1, fatia 2 da #91):
 //! `tools/list` anuncia a ferramenta com o schema v1; a captura `color`
 //! grava o PNG determinístico em `artifacts/render/` do projeto e o hash
-//! da resposta confere com os bytes do arquivo; pass de debug é
+//! da resposta confere com os bytes do arquivo; passes de debug
+//! albedo/normal/depth capturam de verdade e pass sem dado é
 //! diagnóstico `RENDER_PASS_NOT_SUPPORTED` sem imagem fingida; câmera
 //! ausente e resolução acima do teto são erros estruturados estáveis.
 use std::fs;
@@ -122,17 +123,14 @@ fn stdio_lists_and_captures_color_deterministically() {
         "schema anunciado deveria ser o v1 de render_capture"
     );
 
-    // color + normal: imagem color real + diagnóstico do pass sem produtor.
+    // color + normal: duas imagens reais, sem diagnóstico.
     let result = &responses[1]["result"];
     assert_eq!(result["isError"], false);
     let structured = &result["structuredContent"];
     assert_eq!(structured["black_frame"], false, "{structured}");
-    assert_eq!(structured["images"].as_array().map(Vec::len), Some(1));
-    assert_eq!(
-        structured["diagnostics"][0]["code"], "RENDER_PASS_NOT_SUPPORTED",
-        "{structured}"
-    );
-    assert_eq!(structured["diagnostics"][0]["details"]["pass"], "normal");
+    assert_eq!(structured["images"].as_array().map(Vec::len), Some(2));
+    assert_eq!(structured["images"][1]["pass"], "normal");
+    assert_eq!(structured["diagnostics"], json!([]), "{structured}");
     let image = &structured["images"][0];
     assert_eq!(image["pass"], "color");
     assert_eq!(image["width"], 128);
@@ -160,14 +158,12 @@ fn stdio_lists_and_captures_color_deterministically() {
     assert_eq!(again["images"][0]["path"], image["path"]);
     assert_eq!(again["images"][0]["sha256"], image["sha256"]);
 
-    // Só pass de debug: nenhuma imagem fingida.
+    // Só depth: imagem real; sem color/albedo, black_frame é true.
     let structured = &responses[3]["result"]["structuredContent"];
-    assert_eq!(structured["images"], json!([]));
+    assert_eq!(structured["images"].as_array().map(Vec::len), Some(1));
+    assert_eq!(structured["images"][0]["pass"], "depth");
     assert_eq!(structured["black_frame"], true);
-    assert_eq!(
-        structured["diagnostics"][0]["code"],
-        "RENDER_PASS_NOT_SUPPORTED"
-    );
+    assert_eq!(structured["diagnostics"], json!([]));
 
     // Câmera ausente e resolução acima do teto: erro estruturado estável.
     let result = &responses[4]["result"];
