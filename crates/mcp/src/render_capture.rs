@@ -1125,14 +1125,29 @@ fn import_meshes(
 ) -> Result<BTreeMap<String, ImportedAsset>, ToolError> {
     let importer = GltfImporter::new(importer_toolchain()?, "mcp-render-capture");
     let mut imported: BTreeMap<String, ImportedAsset> = BTreeMap::new();
+    // Hash real por path: dedup reusa o import, nunca pula a
+    // validação do sha256 declarado de cada referência.
+    let mut actual_hashes: BTreeMap<String, String> = BTreeMap::new();
     for spec in specs {
         deadline.check()?;
-        if imported.contains_key(&spec.path) {
+        if let Some(actual) = actual_hashes.get(&spec.path) {
+            if let Some(declared) = &spec.sha256 {
+                if actual != declared {
+                    return Err(ToolError::new(
+                        "RENDER_MESH_HASH_MISMATCH",
+                        format!("Mesh '{}' diverge do sha256 declarado na cena.", spec.path),
+                        Some("Atualize o sha256 declarado ou restaure o asset."),
+                    )
+                    .file(spec.path.clone())
+                    .pointer(spec.pointer.clone()));
+                }
+            }
             continue;
         }
         let bytes = read_contained_asset(root, &spec.path, 64 * 1024 * 1024)?;
+        let actual = sha256_prefixed(&bytes);
         if let Some(declared) = &spec.sha256 {
-            if sha256_prefixed(&bytes) != *declared {
+            if actual != *declared {
                 return Err(ToolError::new(
                     "RENDER_MESH_HASH_MISMATCH",
                     format!("Mesh '{}' diverge do sha256 declarado na cena.", spec.path),
@@ -1142,6 +1157,7 @@ fn import_meshes(
                 .pointer(spec.pointer.clone()));
             }
         }
+        actual_hashes.insert(spec.path.clone(), actual);
         let dir = spec
             .path
             .rsplit_once('/')
@@ -2320,6 +2336,28 @@ mod tests {
             fixture.capture(json!({})).err().map(|e| e.code.to_string()),
             Some("IR_SCHEMA_VIOLATION".to_owned())
         );
+    }
+
+    #[test]
+    fn duplicate_mesh_with_divergent_hash_fails_closed_without_publishing() {
+        // Dedup por path não pode pular o sha256 declarado da
+        // segunda referência ao mesmo arquivo.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let correct =
+            sha256_prefixed(&fs::read(fixture.root.join("assets/hero.gltf")).unwrap_or_default());
+        let scene = format!(
+            r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"main_camera","transform":{{"position":[0.0,0.0,8.0]}},"components":[{{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}}]}},{{"id":"hero","transform":{{"position":[0.0,0.0,0.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf","sha256":"{correct}"}},"material":"materials/hero.material.json"}}]}},{{"id":"hero2","transform":{{"position":[2.0,0.0,0.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}},"material":"materials/hero.material.json"}}]}}]}}"#
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_HASH_MISMATCH".to_owned())
+        );
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
     }
 
     #[cfg(unix)]
