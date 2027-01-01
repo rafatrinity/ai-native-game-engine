@@ -2319,6 +2319,41 @@ mod tests {
     }
 
     #[test]
+    fn mesh_node_translation_shifts_capture() {
+        // Fatia 9 da #149: evidência MCP do critério da #147.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let gltf = fs::read_to_string(fixture.root.join("assets/hero.gltf"))
+            .unwrap_or_default()
+            .replace(
+                r#""nodes":[{"mesh":0}]"#,
+                r#""nodes":[{"translation":[0.75,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"children":[1]},{"mesh":0}]"#,
+            );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+        let second = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(first["images"][0]["sha256"], second["images"][0]["sha256"]);
+        let path = first["images"][0]["path"].as_str().unwrap_or_default();
+        let bytes = fs::read(fixture.root.join(path)).unwrap_or_default();
+        let frame = engine_render::decode_png(&bytes).unwrap_or_else(|_| std::process::abort());
+        assert_eq!((frame.width, frame.height), (128, 96));
+        let center = ((48 * 128) + 64) * 4;
+        assert_eq!(
+            &frame.pixels[center..center + 4],
+            &[16, 24, 40, 255],
+            "centro livre: quad deslocado pelo nó"
+        );
+        let shifted = ((48 * 128) + 100) * 4;
+        let px = &frame.pixels[shifted..shifted + 4];
+        assert!(
+            px[0] > 100 && px[0] > px[1],
+            "quad vermelho deslocado: {px:?}"
+        );
+    }
+
+    #[test]
     fn undrawn_entities_warn_and_capture_still_succeeds() {
         // Shape mesh segue sem extensão; mesh_renderer válido desenha
         // e corpos ficam fora do color com diagnóstico (fatia 5).

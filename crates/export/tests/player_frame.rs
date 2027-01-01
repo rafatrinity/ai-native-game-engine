@@ -353,3 +353,37 @@ fn normal_map_png_externo_perturba_frame_no_player() {
     // Branco perturbado em direção à luz: centro bem claro.
     assert!(px[0] > 180, "centro claro perturbado: {px:?}");
 }
+
+#[test]
+fn no_gltf_deslocado_move_quad_no_frame_do_player() {
+    // Fatia 9 da #149: evidência player do critério da #147.
+    let bin = quad_bin();
+    let gltf = quad_gltf(bin.len()).replace(
+        r#""nodes":[{"mesh":0}]"#,
+        r#""nodes":[{"translation":[0.75,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"children":[1]},{"mesh":0}]"#,
+    );
+    let pak = manual_pak(
+        SCENE,
+        vec![
+            ("assets/hero.gltf", gltf.into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    );
+    let first = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    let second = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(first.frame_hash, second.frame_hash);
+    let frame =
+        engine_render::decode_png(&first.frame_png).unwrap_or_else(|_| std::process::abort());
+    let center = ((90 * 320) + 160) * 4;
+    assert_eq!(
+        &frame.pixels[center..center + 4],
+        &[16, 24, 40, 255],
+        "centro livre: quad deslocado pelo nó"
+    );
+    let shifted = ((90 * 320) + 227) * 4;
+    let px = &frame.pixels[shifted..shifted + 4];
+    assert!(
+        px[0] > 100 && px[0] > px[1],
+        "quad vermelho deslocado: {px:?}"
+    );
+}
