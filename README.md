@@ -24,6 +24,7 @@ Motor de jogos próprio projetado para alta fidelidade gráfica. **Estado atual:
 - `docs/architecture/07-visual-gate.md` — Gate visual e golden frame do C1.
 - `docs/adr/` — Registros de Decisão Arquitetural (ADRs).
 - `docs/process/scrum-and-github-workflow.md` — Scrum, Milestones, Labels, Projects e DoD.
+- `orchestrator.yml` — Perfil declarativo para o orquestrador de agentes (checks exigidos, revisão cruzada, autonomia atual: merge só com autorização humana).
 
 ## Licença
 
