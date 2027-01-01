@@ -19,17 +19,25 @@
 //! (sem lock inter-processo); a janela residual entre revalidar e
 //! renomear também só fecharia com lock/`openat2`.
 //!
-//! O relatório carrega a proveniência do contrato de artefatos
-//! (issue #49, fatia 2 — adoção por builds;
-//! `docs/architecture/05-artifact-contract.md`): `source` é o
-//! `project.toml`, `includes` são os demais arquivos empacotados
-//! (path + SHA-256 do conteúdo efetivamente empacotado), a
-//! toolchain é o próprio exporter (nome/versão do crate e checksum
-//! do executável do processo que exportou) e o player — copiado
-//! verbatim, não produzido aqui e de versão desconhecida — entra
-//! como dependência endereçada pelo hash do conteúdo. Nada é
-//! inventado: sem proveniência completa e validável o export falha
-//! antes de qualquer escrita.
+//! A proveniência do contrato de artefatos (issue #49, fatia 2 —
+//! adoção por builds; `docs/architecture/05-artifact-contract.md`)
+//! é persistida ao lado do artefato publicado, em
+//! `artifact-provenance.json`, no mesmo trio transacional
+//! executável + `game.pak` + manifesto: artefato publicado sem o
+//! manifesto ao lado não existe. `source` é o `project.toml`,
+//! `includes` são os demais arquivos empacotados (path + SHA-256
+//! do conteúdo efetivamente empacotado) e a toolchain é o próprio
+//! exporter (nome/versão do crate e checksum do executável do
+//! processo que exportou). O player — copiado verbatim, não
+//! produzido aqui, sem manifesto de proveniência próprio e de
+//! versão desconhecida — NÃO entra em `dependencies`: esse campo
+//! é, formalmente, o `artifact_hash` de identidade de uma
+//! dependência com proveniência própria, e o player não tem uma.
+//! O digest de conteúdo dele é materializado em `options`
+//! (`player_content_sha256`), com semântica de SHA-256 dos bytes
+//! copiados, distinta de hash de identidade. Nada é inventado:
+//! sem proveniência completa e validável o export falha antes de
+//! qualquer escrita.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -37,8 +45,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use engine_core::{
-    ArtifactContractError, ArtifactDependency, ArtifactIdentity, ArtifactInputFile,
-    ArtifactProvenance, ArtifactToolchain,
+    ArtifactContractError, ArtifactIdentity, ArtifactInputFile, ArtifactProvenance,
+    ArtifactToolchain,
 };
 use engine_ir::pak::{
     is_valid_pak_path, referenced_assets, sha256_prefixed, write_pak, PakError, PAK_VERSION,
@@ -50,6 +58,11 @@ use sha2::{Digest, Sha256};
 
 /// Nome fixo do pacote ao lado do executável do jogo.
 pub const GAME_PAK_NAME: &str = "game.pak";
+/// Nome fixo do manifesto de proveniência (#49) persistido ao
+/// lado do artefato publicado (executável + `game.pak`): JSON
+/// serializado de [`ArtifactProvenance`], relido e validado pelo
+/// consumidor com [`ArtifactProvenance::from_json`].
+pub const PROVENANCE_NAME: &str = "artifact-provenance.json";
 /// Teto de arquivos varridos no projeto (mesmo teto do MCP).
 const MAX_SCAN_FILES: usize = 10_000;
 /// Teto de bytes somados dos documentos IR varridos (mesmo teto do MCP).
@@ -72,13 +85,19 @@ pub struct ExportReport {
     pub pak_size_bytes: u64,
     /// Arquivos empacotados, ordenados por path.
     pub packed_files: Vec<String>,
-    /// Proveniência do artefato (contrato #49): identidade completa
-    /// dos inputs — manifesto, arquivos empacotados, toolchain do
-    /// exporter, formato do pacote e player como dependência — com
-    /// `artifact_hash` validável por
-    /// [`ArtifactProvenance::validate`]. Mudar qualquer input muda
-    /// o `artifact_hash`; o caminho/nome de saída não entra na
-    /// identidade (não altera os bytes nem a semântica do par).
+    /// Caminho do manifesto de proveniência persistido ao lado do
+    /// artefato ([`PROVENANCE_NAME`]), publicado no mesmo trio
+    /// transacional que o executável e o `game.pak`.
+    pub provenance_path: PathBuf,
+    /// Proveniência do artefato (contrato #49), idêntica à
+    /// persistida em [`ExportReport::provenance_path`]: identidade
+    /// completa dos inputs — manifesto, arquivos empacotados,
+    /// toolchain do exporter, formato do pacote e digest de
+    /// conteúdo do player em `options` — com `artifact_hash`
+    /// validável por [`ArtifactProvenance::validate`]. Mudar
+    /// qualquer input muda o `artifact_hash`; o caminho/nome de
+    /// saída não entra na identidade (não altera os bytes nem a
+    /// semântica do artefato).
     pub provenance: ArtifactProvenance,
     /// Diagnósticos não-erro da validação do projeto.
     pub diagnostics: Vec<Diagnostic>,
@@ -335,12 +354,13 @@ pub fn pack_project(
 /// `player_bin` é opaco para o exporter (bytes copiados verbatim):
 /// o triple real dele não é conhecido sem inspecionar o formato do
 /// executável, e a identidade não inventa proveniência — a
-/// plataforma efetiva entra pelo hash do player em `dependencies`,
+/// plataforma efetiva entra pelo digest de conteúdo do player
+/// em `options` (`player_content_sha256`),
 /// que muda com qualquer troca de binário.
 const EXPORT_TARGET: &str = "standalone-player";
-/// Nome estável da dependência do player na proveniência: é o
-/// papel dele no artefato, não uma versão declarada.
-const PLAYER_DEPENDENCY_NAME: &str = "engine-player";
+/// Nome estável do player materializado em `options`: é o papel
+/// dele no artefato, não uma versão declarada.
+const PLAYER_NAME: &str = "engine-player";
 
 /// Toolchain do exporter a partir do executável do processo que
 /// exporta: nome e versão são os do crate `engine-export`
@@ -381,13 +401,18 @@ fn exporter_toolchain() -> Result<ArtifactToolchain, ExportError> {
     toolchain_from_exe(&exe)
 }
 
-/// Monta a proveniência (#49) do par executável+`game.pak` a
+/// Monta a proveniência (#49) do artefato executável+`game.pak` a
 /// partir do conjunto empacotado exato e dos bytes do player:
 /// `source` é o `project.toml`, `includes` são os demais arquivos
 /// empacotados, `defines` é vazio (o export não tem pré-processador
-/// nem defines efetivos), `options` materializa o formato do
-/// pacote e o player entra como única dependência, endereçado
-/// pelo hash do conteúdo copiado verbatim.
+/// nem defines efetivos) e `options` materializa o formato do
+/// pacote e o player. Semântica formal do player: ele não tem
+/// manifesto de proveniência próprio, logo não tem `artifact_hash`
+/// de identidade para declarar em `dependencies` (campo reservado
+/// a dependências com identidade própria) — `dependencies` é
+/// vazio e o SHA-256 dos bytes copiados verbatim entra em
+/// `options` como `player_content_sha256`, digest de conteúdo,
+/// nunca apresentado como hash de identidade do player.
 fn build_provenance(
     packed: &BTreeMap<String, Vec<u8>>,
     player_bytes: &[u8],
@@ -416,11 +441,13 @@ fn build_provenance(
             ("pak_format".to_owned(), "engine-pak".to_owned()),
             ("pak_name".to_owned(), GAME_PAK_NAME.to_owned()),
             ("pak_version".to_owned(), PAK_VERSION.to_string()),
+            ("player_name".to_owned(), PLAYER_NAME.to_owned()),
+            (
+                "player_content_sha256".to_owned(),
+                sha256_prefixed(player_bytes),
+            ),
         ]),
-        dependencies: vec![ArtifactDependency {
-            name: PLAYER_DEPENDENCY_NAME.to_owned(),
-            artifact_hash: sha256_prefixed(player_bytes),
-        }],
+        dependencies: Vec::new(),
     };
     ArtifactProvenance::new(identity).map_err(ExportError::Provenance)
 }
@@ -778,57 +805,62 @@ fn revalidate_destination(prepared: &PreparedOutput) -> Result<(), ExportError> 
     Ok(())
 }
 
-/// Publica o par preparado (pacote, depois executável). A
-/// identidade de cada destino é revalidada imediatamente antes
-/// do seu `rename` (REV-005): substituição concorrente — antes
-/// da publicação ou entre os dois renames — aborta preservando o
-/// arquivo concorrente. Qualquer falha faz rollback do primeiro
-/// pelo backup; backup que virou cópia de recuperação do
-/// original (destino substituído ou rollback barrado/falho) é
-/// preservado e nomeado no erro. `rename` é injetável para os
-/// testes de falha/substituição entre publicações.
-fn publish_pair(
-    first: &PreparedOutput,
-    second: &PreparedOutput,
+/// Publica os arquivos preparados na ordem dada (pacote,
+/// executável, manifesto de proveniência). A identidade de cada
+/// destino é revalidada imediatamente antes do seu `rename`
+/// (REV-005): substituição concorrente — antes da publicação ou
+/// entre renames — aborta preservando o arquivo concorrente.
+/// Qualquer falha faz rollback, em ordem reversa, de todos os já
+/// publicados pelos backups; backup que virou cópia de
+/// recuperação do original (destino substituído ou rollback
+/// barrado/falho) é preservado e nomeado no erro. `rename` é
+/// injetável para os testes de falha/substituição entre
+/// publicações.
+fn publish_outputs(
+    outputs: &[&PreparedOutput],
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), ExportError> {
     let mut result = (|| -> Result<(), ExportError> {
-        revalidate_destination(second)?;
-        revalidate_destination(first)?;
-        rename(&first.temp, &first.target).map_err(io)?;
-        // Antes do segundo rename, a identidade do segundo destino
-        // é revalidada de novo: substituição entre os renames
-        // aborta e o rollback restaura o primeiro original.
-        let second_result = revalidate_destination(second).and_then(|()| {
-            rename(&second.temp, &second.target).map_err(|error| ExportError::Io {
-                message: format!(
-                    "Publicação do par falhou na segunda escrita ({}): {error}",
-                    second.target.display()
-                ),
-            })
-        });
-        if let Err(error) = second_result {
-            let mut message = error.message();
-            if let Err(rollback_error) = first.rollback(rename) {
-                message.push_str(&format!("; {rollback_error}"));
+        for output in outputs.iter().rev() {
+            revalidate_destination(output)?;
+        }
+        for (published, output) in outputs.iter().enumerate() {
+            // Antes de cada rename, a identidade do destino é
+            // revalidada de novo: substituição entre renames
+            // aborta e o rollback restaura os já publicados.
+            let step = revalidate_destination(output).and_then(|()| {
+                rename(&output.temp, &output.target).map_err(|error| ExportError::Io {
+                    message: format!(
+                        "Publicação do artefato falhou na escrita de {}: {error}",
+                        output.target.display()
+                    ),
+                })
+            });
+            if let Err(error) = step {
+                let mut message = error.message();
+                for previous in outputs[..published].iter().rev() {
+                    if let Err(rollback_error) = previous.rollback(rename) {
+                        message.push_str(&format!("; {rollback_error}"));
+                    }
+                }
+                return Err(ExportError::Io { message });
             }
-            return Err(ExportError::Io { message });
         }
         Ok(())
     })();
     if result.is_ok() {
-        first.discard_after_success();
-        second.discard_after_success();
+        for output in outputs {
+            output.discard_after_success();
+        }
     } else {
         // Falha: temporários removidos só se ainda são os desta
         // chamada; backup de destino substituído (cópia de
         // recuperação do original) fica e é nomeado no erro.
         let mut notes = Vec::new();
-        if let Some(note) = first.discard() {
-            notes.push(note);
-        }
-        if let Some(note) = second.discard() {
-            notes.push(note);
+        for output in outputs {
+            if let Some(note) = output.discard() {
+                notes.push(note);
+            }
         }
         if let Err(ExportError::Io { message }) = &mut result {
             for note in notes {
@@ -841,36 +873,64 @@ fn publish_pair(
     result
 }
 
-/// Escreve o par executável+`game.pak` transacionalmente (REV-004):
-/// valida os dois destinos e prepara os dois temporários e backups
-/// antes de publicar qualquer um; falha em qualquer etapa preserva
-/// a versão anterior dos dois arquivos.
-fn write_pair_atomic(
+/// Publica o par preparado — forma de dois arquivos de
+/// [`publish_outputs`], mantida para os testes REV-004/005.
+#[cfg(test)]
+fn publish_pair(
+    first: &PreparedOutput,
+    second: &PreparedOutput,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ExportError> {
+    publish_outputs(&[first, second], rename)
+}
+
+/// Escreve o trio executável+`game.pak`+manifesto de proveniência
+/// transacionalmente (REV-004 + #49): valida os três destinos e
+/// prepara os três temporários e backups antes de publicar
+/// qualquer um; falha em qualquer etapa preserva a versão
+/// anterior dos três arquivos — nunca artefato novo com manifesto
+/// velho, nem manifesto novo sobre artefato velho.
+fn write_artifact_atomic(
     pak_path: &Path,
     pak_bytes: &[u8],
     exe_path: &Path,
     exe_bytes: &[u8],
+    provenance_path: &Path,
+    provenance_bytes: &[u8],
 ) -> Result<(), ExportError> {
-    // Validar os dois destinos antes de preparar/publicar: destino
-    // diretório de um lado não pode custar o outro lado.
+    // Validar os três destinos antes de preparar/publicar:
+    // destino diretório de um lado não pode custar os outros.
     validate_destination(pak_path)?;
     validate_destination(exe_path)?;
-    let mut pak = prepare_output(pak_path, pak_bytes, false)?;
-    let mut exe = match prepare_output(exe_path, exe_bytes, true) {
-        Ok(prepared) => prepared,
-        Err(mut error) => {
-            if let (Some(note), ExportError::Io { message }) = (pak.discard(), &mut error) {
-                message.push_str(&format!("; {note}"));
+    validate_destination(provenance_path)?;
+    let mut prepared: Vec<PreparedOutput> = Vec::new();
+    for (path, bytes, executable) in [
+        (pak_path, pak_bytes, false),
+        (exe_path, exe_bytes, true),
+        (provenance_path, provenance_bytes, false),
+    ] {
+        match prepare_output(path, bytes, executable) {
+            Ok(output) => prepared.push(output),
+            Err(mut error) => {
+                let notes: Vec<String> = prepared.iter().filter_map(|o| o.discard()).collect();
+                if let ExportError::Io { message } = &mut error {
+                    for note in notes {
+                        message.push_str(&format!("; {note}"));
+                    }
+                }
+                return Err(error);
             }
-            return Err(error);
         }
-    };
-    let backups = prepare_backup(&mut pak).and_then(|()| prepare_backup(&mut exe));
+    }
+    let mut backups = Ok(());
+    for output in &mut prepared {
+        backups = prepare_backup(output);
+        if backups.is_err() {
+            break;
+        }
+    }
     if let Err(mut error) = backups {
-        let notes: Vec<String> = [pak.discard(), exe.discard()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let notes: Vec<String> = prepared.iter().filter_map(|o| o.discard()).collect();
         if let ExportError::Io { message } = &mut error {
             for note in notes {
                 message.push_str(&format!("; {note}"));
@@ -878,7 +938,8 @@ fn write_pair_atomic(
         }
         return Err(error);
     }
-    publish_pair(&pak, &exe, &mut |from, to| fs::rename(from, to))
+    let outputs: Vec<&PreparedOutput> = prepared.iter().collect();
+    publish_outputs(&outputs, &mut |from, to| fs::rename(from, to))
 }
 
 /// Normalização lexical de caminho (sem tocar o filesystem, que pode
@@ -945,7 +1006,8 @@ fn comparable_forms(path: &Path) -> BTreeSet<PathBuf> {
     forms
 }
 
-/// REV-002: nem o executável nem o `game.pak` ao lado podem ter o
+/// REV-002: nenhum arquivo do trio publicado (executável,
+/// `game.pak`, manifesto de proveniência) pode ter o
 /// mesmo caminho normalizado de um arquivo empacotado (manifesto,
 /// cenas/materiais/física, assets referenciados) — sem isso a
 /// escrita sobrescreveria o arquivo do projeto retornando sucesso,
@@ -954,11 +1016,10 @@ fn comparable_forms(path: &Path) -> BTreeSet<PathBuf> {
 /// originais.
 fn reject_packed_collision(
     root: &Path,
-    output_exe: &Path,
-    pak_path: &Path,
+    candidates: &[&Path],
     packed: &BTreeSet<String>,
 ) -> Result<(), ExportError> {
-    for candidate in [output_exe, pak_path] {
+    for candidate in candidates {
         let candidate_forms = comparable_forms(candidate);
         for packed_path in packed {
             let mut packed_forms = comparable_forms(&root.join(packed_path));
@@ -975,33 +1036,41 @@ fn reject_packed_collision(
 }
 
 /// Exporta o projeto de `project_dir` para `output_exe` (executável do
-/// jogo, cópia de `player_bin`) com `game.pak` ao lado.
+/// jogo, cópia de `player_bin`) com `game.pak` e o manifesto de
+/// proveniência ([`PROVENANCE_NAME`]) ao lado.
 ///
 /// Valida o projeto pelo IR antes de empacotar; qualquer falha
 /// (manifesto/asset/player ausente, projeto inválido, teto,
 /// proveniência #49 incompleta) acontece antes da primeira
-/// escrita, e o relatório carrega a proveniência validável do
-/// artefato. Executável com o mesmo caminho
-/// normalizado do `game.pak` ao lado (raiz ou subdir) é
+/// escrita. Executável com o mesmo caminho normalizado do
+/// `game.pak` ou do manifesto ao lado (raiz ou subdir) é
 /// `EXPORT_OUTPUT_PATH_UNSAFE` antes de qualquer leitura/escrita —
-/// sem isso a cópia do player sobrescreveria o pacote retornando
-/// sucesso (REV-001). Executável ou `game.pak` colidindo com arquivo
-/// empacotado do projeto é o mesmo erro, recusado assim que o
-/// conjunto empacotado é conhecido e antes de qualquer escrita
-/// (REV-002). A publicação do par é transacional: destino
-/// diretório/não-regular é recusado antes de publicar e falha na
-/// segunda escrita restaura a versão anterior dos dois (REV-004).
+/// sem isso um arquivo do trio sobrescreveria outro retornando
+/// sucesso (REV-001). Qualquer arquivo do trio colidindo com
+/// arquivo empacotado do projeto é o mesmo erro, recusado assim
+/// que o conjunto empacotado é conhecido e antes de qualquer
+/// escrita (REV-002). A publicação do trio é transacional:
+/// destino diretório/não-regular é recusado antes de publicar e
+/// falha em qualquer escrita restaura a versão anterior dos três
+/// (REV-004) — artefato publicado sempre tem o manifesto da
+/// mesma exportação ao lado.
 pub fn export_project(
     project_dir: &Path,
     player_bin: &Path,
     output_exe: &Path,
 ) -> Result<ExportReport, ExportError> {
     let pak_path = output_exe.with_file_name(GAME_PAK_NAME);
-    if normalize_lexically(output_exe) == normalize_lexically(&pak_path) {
-        return Err(ExportError::OutputPathUnsafe {
-            path: output_exe.to_path_buf(),
-            collides_with: GAME_PAK_NAME.to_owned(),
-        });
+    let provenance_path = output_exe.with_file_name(PROVENANCE_NAME);
+    for (sibling, name) in [
+        (&pak_path, GAME_PAK_NAME),
+        (&provenance_path, PROVENANCE_NAME),
+    ] {
+        if normalize_lexically(output_exe) == normalize_lexically(sibling) {
+            return Err(ExportError::OutputPathUnsafe {
+                path: output_exe.to_path_buf(),
+                collides_with: name.to_owned(),
+            });
+        }
     }
     let root = project_dir.canonicalize().map_err(io)?;
     let mut raw = BTreeMap::new();
@@ -1044,7 +1113,11 @@ pub fn export_project(
             .into_iter()
             .filter(|path| is_valid_pak_path(path)),
     );
-    reject_packed_collision(&root, output_exe, &pak_path, &packed_paths)?;
+    reject_packed_collision(
+        &root,
+        &[output_exe, &pak_path, &provenance_path],
+        &packed_paths,
+    )?;
     // Asset referenciado ausente falha com código próprio antes da
     // validação genérica (que também o apontaria, sem o path do script).
     // O conjunto com conteúdo é retido: é ele que a proveniência
@@ -1079,7 +1152,19 @@ pub fn export_project(
     // (#49): toolchain ilegível ou identidade inválida recusa o
     // export sem publicar nada.
     let provenance = build_provenance(&packed, &player_bytes, exporter_toolchain()?)?;
-    write_pair_atomic(&pak_path, &pak_bytes, output_exe, &player_bytes)?;
+    // Manifesto serializado antes da primeira escrita e publicado
+    // no mesmo trio transacional: o artefato nunca fica sem a
+    // proveniência da própria exportação ao lado (#49).
+    let mut provenance_bytes = serde_json::to_vec_pretty(&provenance).map_err(io)?;
+    provenance_bytes.push(b'\n');
+    write_artifact_atomic(
+        &pak_path,
+        &pak_bytes,
+        output_exe,
+        &player_bytes,
+        &provenance_path,
+        &provenance_bytes,
+    )?;
     Ok(ExportReport {
         artifact_path: output_exe.to_path_buf(),
         artifact_sha256: sha256_prefixed(&player_bytes),
@@ -1088,6 +1173,7 @@ pub fn export_project(
         pak_sha256: sha256_prefixed(&pak_bytes),
         pak_size_bytes: pak_bytes.len() as u64,
         packed_files,
+        provenance_path,
         provenance,
         diagnostics: diagnostics
             .into_iter()
@@ -1242,19 +1328,51 @@ mod tests {
             identity.options.get("pak_name").map(String::as_str),
             Some(GAME_PAK_NAME)
         );
-        // Player copiado verbatim: dependência pelo hash do conteúdo,
-        // sem versão declarada que o exporter não conhece.
-        assert_eq!(
-            identity.dependencies,
-            [ArtifactDependency {
-                name: PLAYER_DEPENDENCY_NAME.to_owned(),
-                artifact_hash: sha256_prefixed(b"PLAYER-BYTES"),
-            }]
+        // Player copiado verbatim, sem proveniência própria: NÃO é
+        // dependência (campo reservado ao artifact_hash de
+        // identidade de dependência com manifesto próprio) e o
+        // digest de conteúdo dele vive em options, sem versão
+        // declarada que o exporter não conhece.
+        assert!(
+            identity.dependencies.is_empty(),
+            "{:?}",
+            identity.dependencies
         );
         assert_eq!(
-            identity.dependencies[0].artifact_hash,
-            report.artifact_sha256
+            identity.options.get("player_name").map(String::as_str),
+            Some(PLAYER_NAME)
         );
+        assert_eq!(
+            identity
+                .options
+                .get("player_content_sha256")
+                .map(String::as_str),
+            Some(sha256_prefixed(b"PLAYER-BYTES").as_str())
+        );
+        assert_eq!(
+            identity.options.get("player_content_sha256"),
+            Some(&report.artifact_sha256)
+        );
+        // B1: o manifesto está persistido ao lado do artefato,
+        // relê/validado pelo consumidor e é idêntico ao do relatório.
+        assert_eq!(
+            report.provenance_path,
+            output.with_file_name(PROVENANCE_NAME)
+        );
+        let persisted = fs::read(&report.provenance_path).unwrap_or_default();
+        let reread = ArtifactProvenance::from_json(&persisted);
+        assert!(reread.is_ok(), "{reread:?}");
+        assert_eq!(reread.ok().as_ref(), Some(provenance));
+        // Manifesto adulterado no disco é rejeitado na releitura,
+        // nunca aceito como proveniência do artefato.
+        let mut tampered = persisted.clone();
+        let pos = tampered
+            .windows(7)
+            .position(|window| window == b"sha256:")
+            .unwrap_or_default()
+            + 7;
+        tampered[pos] = if tampered[pos] == b'0' { b'1' } else { b'0' };
+        assert!(ArtifactProvenance::from_json(&tampered).is_err());
     }
 
     #[test]
@@ -1288,12 +1406,105 @@ mod tests {
         assert!(fs::write(fixture.root.join("project.toml"), &manifest).is_ok());
         assert_ne!(hash_of(&fixture.root.join("dist/demo")), baseline);
         assert!(fs::write(fixture.root.join("project.toml"), MANIFEST).is_ok());
-        // Player (dependência) muda.
+        // Player (digest de conteúdo em options) muda.
         assert!(fs::write(&player, b"PLAYER-BYTES-V2").is_ok());
         assert_ne!(hash_of(&fixture.root.join("dist/demo")), baseline);
         assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
         // Restaurados todos os inputs, a identidade volta à baseline.
         assert_eq!(hash_of(&fixture.root.join("dist/demo")), baseline);
+    }
+
+    #[test]
+    fn provenance_manifest_is_part_of_the_transactional_trio() {
+        // B1: manifesto de proveniência é terceiro arquivo do trio
+        // transacional — destino diretório dele recusa o export
+        // preservando executável/pacote anteriores, e executável
+        // nomeado como o manifesto é colisão recusada sem escrita.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(dist.join(PROVENANCE_NAME)).is_ok());
+        assert!(fs::write(dist.join("demo"), b"OLD-EXE").is_ok());
+        assert!(fs::write(dist.join("game.pak"), b"OLD-PAK").is_ok());
+        let error = export_project(&fixture.root, &player, &dist.join("demo")).err();
+        assert!(error.is_some(), "manifesto diretório deve falhar");
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK"
+        );
+        assert!(dist.join(PROVENANCE_NAME).is_dir(), "diretório intacto");
+
+        let output = fixture.root.join("dist2").join(PROVENANCE_NAME);
+        let error = export_project(&fixture.root, &player, &output).err();
+        assert_eq!(
+            error.as_ref().map(ExportError::code),
+            Some("EXPORT_OUTPUT_PATH_UNSAFE")
+        );
+        assert!(
+            error
+                .map(|e| e.message())
+                .is_some_and(|m| m.contains(PROVENANCE_NAME)),
+            "mensagem nomeia o manifesto"
+        );
+        assert!(!fixture.root.join("dist2").exists(), "nada escrito");
+    }
+
+    #[test]
+    fn forced_third_publish_failure_restores_trio_originals() {
+        // B1/REV-004 no trio: falha forçada no terceiro rename
+        // (manifesto) depois de pacote e executável publicados
+        // restaura os três originais byte a byte — nunca artefato
+        // novo com manifesto velho.
+        let fixture = Fixture::new(true);
+        let dist = fixture.root.join("dist");
+        assert!(fs::create_dir_all(&dist).is_ok());
+        for (name, content) in [
+            ("game.pak", b"OLD-PAK".as_slice()),
+            ("demo", b"OLD-EXE".as_slice()),
+            (PROVENANCE_NAME, b"OLD-PROVENANCE".as_slice()),
+        ] {
+            assert!(fs::write(dist.join(name), content).is_ok());
+        }
+        let mut outputs = Vec::new();
+        for (name, content, executable) in [
+            ("game.pak", b"NEW-PAK".as_slice(), false),
+            ("demo", b"NEW-EXE".as_slice(), true),
+            (PROVENANCE_NAME, b"NEW-PROVENANCE".as_slice(), false),
+        ] {
+            let prepared = prepare_output(&dist.join(name), content, executable);
+            assert!(prepared.is_ok());
+            if let Ok(mut prepared) = prepared {
+                assert!(prepare_backup(&mut prepared).is_ok());
+                outputs.push(prepared);
+            }
+        }
+        let refs: Vec<&PreparedOutput> = outputs.iter().collect();
+        let provenance_target = dist.join(PROVENANCE_NAME);
+        let mut rename = |from: &Path, to: &Path| -> std::io::Result<()> {
+            let from_name = from
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if to == provenance_target && from_name.contains(".tmp-") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "falha forçada na terceira publicação",
+                ));
+            }
+            fs::rename(from, to)
+        };
+        assert!(publish_outputs(&refs, &mut rename).is_err());
+        assert_eq!(
+            fs::read(dist.join("game.pak")).unwrap_or_default(),
+            b"OLD-PAK"
+        );
+        assert_eq!(fs::read(dist.join("demo")).unwrap_or_default(), b"OLD-EXE");
+        assert_eq!(
+            fs::read(dist.join(PROVENANCE_NAME)).unwrap_or_default(),
+            b"OLD-PROVENANCE"
+        );
     }
 
     #[test]

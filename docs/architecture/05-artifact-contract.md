@@ -1,6 +1,6 @@
 # Contrato de identidade e proveniência de artefatos
 
-Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. A fatia 1 da #12 (`engine-assets`) é o primeiro consumidor: a identidade completa é a chave do cache de importação glTF e cada resultado carrega o manifesto de proveniência (ver [08-assets-gltf.md](08-assets-gltf.md)). Builds adotaram na fatia 2 da #49: o export standalone (`engine-export`) carrega a proveniência no `ExportReport` (ver "Adoção por builds" abaixo). Shaders (#10) ainda não adotaram — a aresta `shaders -> core` é proibida pela política de fronteiras, então a adoção de shaders exige antes resolver onde o contrato mora para eles.
+Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. A fatia 1 da #12 (`engine-assets`) é o primeiro consumidor: a identidade completa é a chave do cache de importação glTF e cada resultado carrega o manifesto de proveniência (ver [08-assets-gltf.md](08-assets-gltf.md)). Builds adotaram na fatia 2 da #49: o export standalone (`engine-export`) persiste a proveniência ao lado do artefato publicado, em `artifact-provenance.json`, e também a expõe no `ExportReport` (ver "Adoção por builds" abaixo). Shaders (#10) ainda não adotaram — a aresta `shaders -> core` é proibida pela política de fronteiras, então a adoção de shaders exige antes resolver onde o contrato mora para eles.
 
 ## Identidade
 
@@ -71,7 +71,7 @@ Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_I
 
 ## Adoção por builds (fatia 2 da #49)
 
-O export standalone (`crates/export/src/build.rs`, aresta `export -> core` permitida) monta a proveniência do par executável + `game.pak` a partir do conjunto empacotado exato (sem reler o disco) e a expõe em `ExportReport::provenance`, validável por `ArtifactProvenance::validate()`. Identidade adotada:
+O export standalone (`crates/export/src/build.rs`, aresta `export -> core` permitida) monta a proveniência do artefato executável + `game.pak` a partir do conjunto empacotado exato (sem reler o disco), **persiste o manifesto ao lado do artefato publicado** em `artifact-provenance.json` (JSON de `ArtifactProvenance`, relido pelo consumidor com `ArtifactProvenance::from_json`) e também o expõe em `ExportReport::provenance`/`provenance_path`. Os três arquivos são publicados no mesmo trio transacional (temporários+backups, rollback de todos em qualquer falha): não existe artefato novo com manifesto velho nem manifesto novo sobre artefato velho. Identidade adotada:
 
 | Campo | Valor no build |
 |---|---|
@@ -80,19 +80,19 @@ O export standalone (`crates/export/src/build.rs`, aresta `export -> core` permi
 | `defines` | vazio — o export não tem pré-processador nem defines efetivos |
 | `toolchain` | o próprio exporter: nome/versão do crate `engine-export` e checksum SHA-256 do executável do processo que exportou |
 | `target` | `standalone-player` (identificador estável equivalente) |
-| `options` | `pak_format=engine-pak`, `pak_version` (versão do formato `.pak`) e `pak_name=game.pak` |
-| `dependencies` | uma só: `engine-player`, com `artifact_hash` = SHA-256 dos bytes do player copiados verbatim |
+| `options` | `pak_format=engine-pak`, `pak_version` (versão do formato `.pak`), `pak_name=game.pak`, `player_name=engine-player` e `player_content_sha256` = SHA-256 dos bytes do player copiados verbatim |
+| `dependencies` | vazio — ver semântica formal abaixo |
 
 Decisões de honestidade (nada inventado):
 
-- O player é copiado verbatim, não produzido pelo exporter, e a versão dele é desconhecida — por isso ele é dependência endereçada pelo hash do conteúdo, nunca toolchain com versão declarada. Trocar o binário do player (inclusive de plataforma) muda o `artifact_hash`.
+- **Semântica formal de `dependencies[].artifact_hash`:** é o hash de identidade (`ArtifactProvenance::artifact_hash`) de uma dependência que tem manifesto de proveniência próprio. O player é copiado verbatim, não produzido pelo exporter, não carrega manifesto próprio e a versão dele é desconhecida — logo ele **não** tem `artifact_hash` de identidade para declarar, e colocar o SHA-256 cru dos bytes dele nesse campo confundiria digest de conteúdo com hash de identidade. Por isso `dependencies` é vazio no build e o digest de conteúdo do player é materializado em `options.player_content_sha256` (com `options.player_name=engine-player` nomeando o papel, sem versão declarada). Trocar o binário do player (inclusive de plataforma) muda esse digest e, portanto, o `artifact_hash` do artefato. Quando o player passar a carregar manifesto próprio, ele migra para `dependencies` com o `artifact_hash` real dele.
 - O triple real do player também é desconhecido (o binário é opaco para o exporter), então `target` é o identificador estável do modo de export, não um triple presumido do host.
 - Build diferente do exporter, mesmo com a mesma versão do crate, muda o checksum da toolchain e, portanto, o `artifact_hash`. Executável do exporter ilegível ou identidade inválida recusa o export antes de qualquer escrita (`EXPORT_PROVENANCE_INVALID`/I/O estruturado) — artefato sem proveniência completa não é publicado.
 - Caminho/nome de saída não entra na identidade: não altera os bytes nem a semântica do par.
 
 O `export_build` do MCP não consome esta adoção: a aresta `mcp -> export` é proibida pela política de fronteiras e o MCP empacota pelo formato compartilhado de `engine-ir::pak`; dar proveniência ao caminho do MCP é fatia própria, se/quando decidida.
 
-Verificação: `cargo test -p engine-export` cobre proveniência validável cobrindo cada input (inclusive checksum conferido contra os bytes do executável do processo), mudança de manifesto/documento/asset/player mudando o `artifact_hash`, renomear a saída não mudando, e falhas estruturadas sem proveniência inventada.
+Verificação: `cargo test -p engine-export` cobre proveniência validável cobrindo cada input (inclusive checksum conferido contra os bytes do executável do processo), manifesto persistido ao lado do artefato e relido/validado via `from_json` (adulterado no disco é rejeitado), trio transacional (manifesto diretório recusa preservando os anteriores; falha forçada no terceiro rename restaura os três), `dependencies` vazio com o player em `options.player_content_sha256`, mudança de manifesto/documento/asset/player mudando o `artifact_hash`, renomear a saída não mudando, e falhas estruturadas sem proveniência inventada.
 
 ## Limites desta fatia
 

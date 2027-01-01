@@ -164,23 +164,30 @@ fn exported_game_runs_isolated_and_hash_matches() {
         pak_sha256: String::new(),
         pak_size_bytes: 0,
         packed_files: Vec::new(),
+        provenance_path: PathBuf::new(),
         provenance: fallback_provenance(),
         diagnostics: Vec::new(),
     });
     assert!(report.packed_files.contains(&"logic/hero.wasm".to_owned()));
-    // Proveniência do build (#49) validável e com o player real como
-    // dependência endereçada pelo conteúdo.
+    // Proveniência do build (#49) validável, persistida ao lado do
+    // artefato e relida pelo consumidor; o player real, sem
+    // manifesto próprio, entra pelo digest de conteúdo em options
+    // — dependencies é reservado a hash de identidade de
+    // dependência com proveniência própria.
     assert!(report.provenance.validate().is_ok());
+    assert!(report.provenance.identity.dependencies.is_empty());
     assert_eq!(
-        report.provenance.identity.dependencies.len(),
-        1,
-        "{:?}",
-        report.provenance.identity.dependencies
+        report
+            .provenance
+            .identity
+            .options
+            .get("player_content_sha256"),
+        Some(&report.artifact_sha256)
     );
-    assert_eq!(
-        report.provenance.identity.dependencies[0].artifact_hash,
-        report.artifact_sha256
-    );
+    let persisted = fs::read(&report.provenance_path).unwrap_or_default();
+    let reread = ArtifactProvenance::from_json(&persisted);
+    assert!(reread.is_ok(), "{reread:?}");
+    assert_eq!(reread.ok().as_ref(), Some(&report.provenance));
 
     // Diretório isolado fora do workspace: só o executável e o .pak,
     // sem fontes do projeto e sem variáveis do ambiente de build.
@@ -192,6 +199,11 @@ fn exported_game_runs_isolated_and_hash_matches() {
         isolated.root
     );
     assert!(fs::copy(&report.pak_path, isolated.root.join("game.pak")).is_ok());
+    assert!(fs::copy(
+        &report.provenance_path,
+        isolated.root.join(engine_export::PROVENANCE_NAME)
+    )
+    .is_ok());
     let run = Command::new(isolated.root.join("demo"))
         .current_dir(&isolated.root)
         .env_clear()
