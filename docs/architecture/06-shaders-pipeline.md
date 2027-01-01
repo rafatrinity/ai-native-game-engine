@@ -37,7 +37,7 @@ divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
 1. Lê o binário e calcula o SHA-256. Se `SLANGC_SHA256` estiver
    definido no ambiente, divergência retorna
    `SHADER_TOOLCHAIN_CHECKSUM` **antes** de executar qualquer coisa.
-2. Roda `slangc -version` com timeout e exige a versão pinada na saída;
+2. Roda `slangc -version` com timeout e exige a saída exatamente igual à versão pinada (após aparar as bordas; conter a pinada como substring, ex. `2026.210`, reprova);
    divergência é `SHADER_TOOLCHAIN_VERSION`.
 
 `verify_toolchain_at(path, expected_sha256, timeout)` faz a mesma
@@ -155,7 +155,7 @@ explícita de contrato.
 | `SHADER_TOOLCHAIN_SPAWN_FAILED` | outra falha ao executar o `slangc` |
 | `SHADER_SPIRV_TOO_LARGE` | SPIR-V acima de `MAX_SPIRV_BYTES` (16 MiB) |
 | `SHADER_REFLECTION_TOO_LARGE` | reflexão acima de `MAX_REFLECTION_BYTES` (4 MiB) |
-| `SHADER_TOOLCHAIN_VERSION` | `-version` não contém a versão pinada |
+| `SHADER_TOOLCHAIN_VERSION` | `-version` não é exatamente a versão pinada |
 | `SHADER_TOOLCHAIN_CHECKSUM` | SHA-256 do tarball ou do binário divergente |
 | `SHADER_INCLUDE_FORBIDDEN` | `#include` fora da raiz ou malformado |
 | `SHADER_INCLUDE_UNRESOLVED` | `#include "..."` relativo: a API não recebe includes, então ele não entraria na proveniência (#49) |

@@ -9,8 +9,9 @@
 //! Garantias (#71):
 //! - Identidade do executável conferida por caminho resolvido com cache
 //!   ([`verify_toolchain`]): hash SHA-256 do binário (confrontado com
-//!   `SLANGC_SHA256` quando definido) e `-version` contendo
-//!   [`SLANG_VERSION`], com timeout. Em cache hit o SHA-256 atual do
+//!   `SLANGC_SHA256` quando definido) e `-version` exatamente igual a
+//!   [`SLANG_VERSION`] (igualdade exata após aparar a saída; versão
+//!   parecida que apenas contém a pinada reprova), com timeout. Em cache hit o SHA-256 atual do
 //!   arquivo é recalculado e confrontado com o hash verificado e com o
 //!   hash esperado; conteúdo trocado no mesmo caminho reverifica por
 //!   completo e hash esperado divergente retorna
@@ -206,7 +207,7 @@ pub fn shader_provenance(
     toolchain: &ToolchainIdentity,
 ) -> Result<ArtifactProvenance, ShaderDiagnostic> {
     ensure_no_unresolved_external_files(source)?;
-    if !toolchain.version.contains(SLANG_VERSION) {
+    if toolchain.version != SLANG_VERSION {
         return Err(diag(
             "SHADER_PROVENANCE_INVALID",
             format!(
@@ -732,7 +733,8 @@ fn spawn_diag(e: &std::io::Error) -> ShaderDiagnostic {
 /// Confere a identidade do executável em `path`, sem cache: lê o binário,
 /// calcula o SHA-256 (confrontando `expected_sha256` quando dado, antes de
 /// executar qualquer coisa) e roda `-version` com `timeout`, exigindo
-/// [`SLANG_VERSION`] na saída.
+/// saída exatamente igual a [`SLANG_VERSION`] (após aparar espaços das
+/// bordas; conter a versão pinada como substring não basta).
 ///
 /// # Errors
 /// `SHADER_TOOLCHAIN_MISSING` ausente, `SHADER_TOOLCHAIN_NOT_EXECUTABLE`
@@ -784,7 +786,7 @@ pub fn verify_toolchain_at(
         String::from_utf8_lossy(&output.stdout).trim(),
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    if !reported.contains(SLANG_VERSION) {
+    if reported != SLANG_VERSION {
         return Err(diag(
             "SHADER_TOOLCHAIN_VERSION",
             format!("esperado Slang {SLANG_VERSION}, encontrado: {reported}"),
@@ -1734,6 +1736,10 @@ mod tests {
         install("1999.1");
         let err = verify_cached(&fake, None, Duration::from_secs(5));
         assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_VERSION"));
+        // Igualdade exata: conter a pinada como substring não basta.
+        install(&format!("{SLANG_VERSION}0"));
+        let err = verify_cached(&fake, None, Duration::from_secs(5));
+        assert!(matches!(err, Err(e) if e.code == "SHADER_TOOLCHAIN_VERSION"));
         // E voltar ao conteúdo bom reverifica e passa de novo.
         install(SLANG_VERSION);
         assert!(verify_cached(&fake, Some(&good_sha), Duration::from_secs(5)).is_ok());
@@ -2388,15 +2394,28 @@ mod tests {
             );
         }
         // Toolchain fora da versão pinada não vira proveniência pinada.
-        let mut wrong_version = fake_toolchain(&"a".repeat(64));
-        wrong_version.version = "1999.1".to_owned();
-        let err = shader_provenance(
-            "float4 main() : SV_Target { return 0; }\n",
-            "main",
-            "fragment",
-            &wrong_version,
-        );
-        assert!(matches!(&err, Err(e) if e.code == "SHADER_PROVENANCE_INVALID"));
+        // Igualdade exata: versão que apenas contém a pinada como
+        // substring (sufixo, prefixo ou espaço) também reprova.
+        for version in [
+            "1999.1".to_owned(),
+            format!("{SLANG_VERSION}0"),
+            format!("x{SLANG_VERSION}"),
+            format!("{SLANG_VERSION} "),
+        ] {
+            let mut wrong_version = fake_toolchain(&"a".repeat(64));
+            wrong_version.version = version;
+            let err = shader_provenance(
+                "float4 main() : SV_Target { return 0; }\n",
+                "main",
+                "fragment",
+                &wrong_version,
+            );
+            assert!(
+                matches!(&err, Err(e) if e.code == "SHADER_PROVENANCE_INVALID"),
+                "versão {:?} deveria reprovar: {err:?}",
+                wrong_version.version
+            );
+        }
         // Checksum de toolchain malformado é rejeitado pelo contrato.
         let err = shader_provenance(
             "float4 main() : SV_Target { return 0; }\n",
