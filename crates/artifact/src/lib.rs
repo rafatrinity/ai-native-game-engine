@@ -1,7 +1,14 @@
 //! Deterministic artifact identity and provenance contracts.
 //!
-//! This module defines the cache key independently of any cache implementation.
+//! This crate defines the cache key independently of any cache implementation.
 //! Canonical hashing uses SHA-256 over a versioned JSON representation.
+//!
+//! Crate folha (issue #49, fatia 3): extraído de `engine-core` sem mudar o
+//! encoding nem o hash v1, para produtores que não podem depender do core
+//! (ex.: `engine-shaders`, cuja aresta para `engine-core` é proibida pela
+//! política de fronteiras) consumirem o mesmo contrato. `engine-core`
+//! reexporta estes tipos para compatibilidade (`engine_core::artifact::*`
+//! e os tipos na raiz continuam válidos e são os mesmos tipos).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -321,6 +328,19 @@ mod tests {
                 name: "base-material".into(),
                 artifact_hash: DIGEST_B.into(),
             }],
+        }
+    }
+
+    #[test]
+    fn identity_version_and_hash_format_stay_v1_after_extraction() {
+        // Fatia 3 da #49: a extração para a crate folha não muda a
+        // versão do encoding nem o formato público do hash.
+        assert_eq!(ARTIFACT_IDENTITY_VERSION, 1);
+        let hash = identity().hash();
+        assert!(hash.is_ok());
+        if let Ok(hash) = hash {
+            assert!(hash.starts_with("sha256:"));
+            assert_eq!(hash.len(), 71);
         }
     }
 

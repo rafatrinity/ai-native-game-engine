@@ -30,7 +30,7 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_wrong_crate_count_fails_naming_fact(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("README.md", "11 crates", "8 crates")
+            ROOT, mutated("README.md", "12 crates", "8 crates")
         )
         self.assertTrue(any("número de crates declara 8" in e for e in errors), errors)
 
@@ -83,7 +83,7 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_missing_fact_declaration_fails_closed(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("SECURITY.md", "11 crates", "várias crates")
+            ROOT, mutated("SECURITY.md", "12 crates", "várias crates")
         )
         self.assertTrue(any("fato ausente" in e for e in errors), errors)
 

@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Ingestão de assets: importação glTF 2.0 (geometria + materiais PBR básicos), validação de referências e cache por hash SHA-256 (fatia 1 da issue #12; KTX2 é a fatia 2)."
 
 [dependencies]
-engine-core = { path = "../core" }
+engine-artifact = { path = "../artifact" }
 engine-ir = { path = "../ir" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

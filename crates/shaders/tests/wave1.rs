@@ -67,7 +67,7 @@ fn identity_wrong_version_hash_and_missing_are_refused() {
     assert!(identity.is_ok());
     if let Ok(identity) = &identity {
         assert_eq!(identity.sha256.len(), 64);
-        assert!(identity.version.contains(SLANG_VERSION));
+        assert_eq!(identity.version, SLANG_VERSION);
         // Hash certo passa; hash errado reprova antes de executar.
         assert!(verify_toolchain_at(&fake, Some(&identity.sha256), Duration::from_secs(5)).is_ok());
     }

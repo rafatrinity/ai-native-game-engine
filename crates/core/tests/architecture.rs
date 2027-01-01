@@ -758,7 +758,7 @@ fn edge_violations(graph: &BTreeMap<String, BTreeSet<String>>, policy: &Policy) 
 }
 
 #[test]
-fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
+fn workspace_lists_exactly_the_policy_crates() -> Result<(), String> {
     let policy = load_policy()?;
     let root = workspace_root();
     for name in &policy.crates {
@@ -790,7 +790,7 @@ fn workspace_lists_exactly_the_nine_expected_crates() -> Result<(), String> {
     expected.sort();
     assert_eq!(
         members, expected,
-        "`[workspace] members` deve listar exatamente os 10 crates esperados"
+        "`[workspace] members` deve listar exatamente os crates da política"
     );
     Ok(())
 }
@@ -1184,6 +1184,66 @@ fn real_policy_shaders_edges_match_decision_91() -> Result<(), String> {
             "{crate_name} não deveria proibir shaders"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn real_policy_artifact_is_a_leaf_with_restricted_consumers() -> Result<(), String> {
+    // #49 (fatia 3): `engine-artifact` é folha — não depende de nenhum
+    // crate interno — e só `core` (reexportação de compatibilidade),
+    // `shaders`, `assets` e `export` podem depender dele. Todo o resto
+    // (ir, physics, scene, render, runtime, mcp, script) é proibido, e
+    // `shaders` não pode depender de nenhum outro crate interno além
+    // dele. O isolamento de rede/nuvem do núcleo também cobre a folha.
+    let policy = load_policy()?;
+    let artifact_forbidden = policy
+        .forbidden_edges
+        .get("artifact")
+        .ok_or("política sem entrada para `artifact`")?;
+    for other in policy.crates.iter().filter(|name| *name != "artifact") {
+        assert!(
+            artifact_forbidden.contains(other),
+            "artifact (folha) deveria proibir {other}"
+        );
+    }
+    for consumer in ["core", "shaders", "assets", "export"] {
+        assert!(
+            policy
+                .forbidden_edges
+                .get(consumer)
+                .is_some_and(|targets| !targets.contains("artifact")),
+            "{consumer} deveria poder depender de artifact"
+        );
+    }
+    for banned in [
+        "ir", "physics", "scene", "render", "runtime", "mcp", "script",
+    ] {
+        assert!(
+            policy
+                .forbidden_edges
+                .get(banned)
+                .is_some_and(|targets| targets.contains("artifact")),
+            "{banned} deveria proibir artifact"
+        );
+    }
+    let shaders_forbidden = policy
+        .forbidden_edges
+        .get("shaders")
+        .ok_or("política sem entrada para `shaders`")?;
+    for other in policy
+        .crates
+        .iter()
+        .filter(|name| *name != "shaders" && *name != "artifact")
+    {
+        assert!(
+            shaders_forbidden.contains(other),
+            "shaders só pode depender de artifact; deveria proibir {other}"
+        );
+    }
+    assert!(
+        policy.core_crates.iter().any(|name| name == "artifact"),
+        "artifact deveria estar sob o isolamento do núcleo (core_crates)"
+    );
     Ok(())
 }
 

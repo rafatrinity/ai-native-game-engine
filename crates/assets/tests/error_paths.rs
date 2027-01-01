@@ -2,8 +2,8 @@
 //! #12): cada mutação do documento válido deve reprovar com o código
 //! estruturado esperado, e cada variante válida deve importar.
 
+use engine_artifact::ArtifactToolchain;
 use engine_assets::{AlphaMode, AssetCache, GltfImporter};
-use engine_core::ArtifactToolchain;
 use serde_json::{json, Value};
 
 fn importer() -> GltfImporter {

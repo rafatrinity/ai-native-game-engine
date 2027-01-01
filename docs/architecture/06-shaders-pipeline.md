@@ -1,7 +1,9 @@
 # 06 — Pipeline de shaders Slang
 
 Crate: `crates/shaders` (`engine-shaders`). Origem: fatia 1 da #10;
-hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27).
+hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27);
+proveniência do contrato de artefatos na fatia 3 da #49 (única
+dependência interna: a crate folha `engine-artifact`).
 A fatia 3 da #71 (isolamento de build de código gerado por IA e
 autenticidade de artefatos como gate do M5) foi entregue no ADR 0011
 com validador em `engine-export`; não é coberta aqui.
@@ -35,7 +37,7 @@ divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
 1. Lê o binário e calcula o SHA-256. Se `SLANGC_SHA256` estiver
    definido no ambiente, divergência retorna
    `SHADER_TOOLCHAIN_CHECKSUM` **antes** de executar qualquer coisa.
-2. Roda `slangc -version` com timeout e exige a versão pinada na saída;
+2. Roda `slangc -version` com timeout e exige a saída exatamente igual à versão pinada (após aparar as bordas; conter a pinada como substring, ex. `2026.210`, reprova);
    divergência é `SHADER_TOOLCHAIN_VERSION`.
 
 `verify_toolchain_at(path, expected_sha256, timeout)` faz a mesma
@@ -92,7 +94,8 @@ sem executar a etapa.
   conferidos por tamanho antes da leitura e por leitura limitada a
   teto + 1 byte — compilador que produz saída gigante é diagnóstico
   estruturado, nunca alocação sem limite nem truncamento silencioso.
-- Saída: SPIR-V, `spirv_hash` (`sha256:<hex>`) e bindings refletidos
+- Saída: SPIR-V, `spirv_hash` (`sha256:<hex>`), bindings refletidos e
+  `provenance` (ver "Proveniência" abaixo); bindings
   ordenados por slot, cada um com `kind` do Slang e `base_shape`
   (`type.baseShape` da reflexão, quando emitido — é o que distingue
   textura de storage buffer dentro do kind genérico `resource`; o
@@ -120,8 +123,14 @@ arquivo gigante ser recusado sem ser lido inteiro. Retornam
 - travessia acima dos tetos de profundidade/arquivos/bytes acima.
 
 `#include_next`, `#define` e demais diretivas não são include e não são
-validados por esta regra. Include relativo inexistente dentro da raiz
-passa na validação e falha como `SHADER_COMPILE_FAILED` do compilador.
+validados por esta regra. Include relativo na forma válida passa nesta
+validação de forma, mas a compilação o recusa como
+`SHADER_INCLUDE_UNRESOLVED` (fatia 3 da #49): a API atual não recebe
+arquivos incluídos, então o include não entraria na proveniência —
+compilar omitindo-o é recusado em vez de fingir identidade completa
+(antes, ele falhava como `SHADER_COMPILE_FAILED` do compilador, já que
+o diretório de compilação nasce vazio). `import` de módulo Slang tem a
+mesma recusa (`SHADER_IMPORT_UNRESOLVED`).
 
 ## Descriptor sets: decisão
 
@@ -146,15 +155,35 @@ explícita de contrato.
 | `SHADER_TOOLCHAIN_SPAWN_FAILED` | outra falha ao executar o `slangc` |
 | `SHADER_SPIRV_TOO_LARGE` | SPIR-V acima de `MAX_SPIRV_BYTES` (16 MiB) |
 | `SHADER_REFLECTION_TOO_LARGE` | reflexão acima de `MAX_REFLECTION_BYTES` (4 MiB) |
-| `SHADER_TOOLCHAIN_VERSION` | `-version` não contém a versão pinada |
+| `SHADER_TOOLCHAIN_VERSION` | `-version` não é exatamente a versão pinada |
 | `SHADER_TOOLCHAIN_CHECKSUM` | SHA-256 do tarball ou do binário divergente |
 | `SHADER_INCLUDE_FORBIDDEN` | `#include` fora da raiz ou malformado |
+| `SHADER_INCLUDE_UNRESOLVED` | `#include "..."` relativo: a API não recebe includes, então ele não entraria na proveniência (#49) |
+| `SHADER_IMPORT_UNRESOLVED` | `import` de módulo: idem, módulo não recebido não entra na proveniência (#49) |
+| `SHADER_PROVENANCE_INVALID` | entry/stage vazios ou identidade rejeitada pelo contrato #49 |
 | `SHADER_COMPILE_TIMEOUT` | compilação (ou `-version`) acima do teto; detalhe diz se a árvore foi encerrada e confirmada ou não, e por quê |
 | `SHADER_COMPILE_FAILED` | compilador recusou a fonte (stderr na mensagem) |
 | `SHADER_MULTIPLE_DESCRIPTOR_SETS` | binding fora do descriptor set 0 |
 | `SHADER_REFLECTION_INVALID` | JSON de reflexão inesperado |
 | `SHADER_BINDING_MISMATCH` | bindings ≠ esperados pelo material |
 | `SHADER_IO` | falha de leitura/escrita local |
+
+## Proveniência (#49, fatia 3)
+
+Todo `CompiledShader` carrega `provenance: ArtifactProvenance`
+(contrato em `docs/architecture/05-artifact-contract.md`, crate folha
+`engine-artifact`), montada antes de compilar dos inputs exatos e da
+toolchain já verificada: `source` = `shader.slang` + SHA-256 dos bytes
+exatos da fonte, `options` = `entry`/`stage`, `target` = `spirv`,
+`toolchain` = `slangc` na versão pinada com checksum SHA-256 do
+executável verificado. `defines`/`includes`/`dependencies` são vazios
+porque a API atual não recebe defines, includes nem artefatos upstream
+— e fonte que precise de arquivo externo (`#include`/`import`) falha
+estruturado em vez de omiti-lo da identidade.
+`shader_provenance(source, entry, stage, &toolchain)` expõe o mesmo
+construtor para computar a chave de cache antes de compilar. Mudar
+fonte, entry, stage ou os bytes da toolchain muda o `artifact_hash`;
+mesmos inputs reproduzem o mesmo hash.
 
 ## CI com Slang real
 

@@ -472,10 +472,24 @@ mod tests {
     }
 
     fn compiled(bindings: Vec<Binding>) -> CompiledShader {
+        // Proveniência válida pelo mesmo construtor do pipeline (#49,
+        // fatia 3); o fallback é inalcançável para estes inputs fixos.
+        let provenance = engine_shaders::shader_provenance(
+            "float4 main() : SV_Target { return 0; }",
+            ENTRY_POINT,
+            STAGE,
+            &engine_shaders::ToolchainIdentity {
+                path: PathBuf::from("slangc-fake"),
+                version: engine_shaders::SLANG_VERSION.to_owned(),
+                sha256: "a".repeat(64),
+            },
+        )
+        .unwrap_or_else(|_| std::process::abort());
         CompiledShader {
             spirv: vec![0x03, 0x02, 0x23, 0x07],
             spirv_hash: format!("sha256:{}", "a".repeat(64)),
             bindings,
+            provenance,
         }
     }
 
@@ -493,6 +507,15 @@ mod tests {
             .as_array()
             .map(|items| items.iter().filter_map(|d| d["code"].as_str()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn compiled_fake_carries_valid_provenance() {
+        // Fatia 3 da #49: CompiledShader sempre carrega proveniência
+        // validável; o fake dos testes usa o construtor real.
+        let fake = compiled(Vec::new());
+        assert!(fake.provenance.validate().is_ok());
+        assert_eq!(fake.provenance.identity.target, "spirv");
     }
 
     #[test]

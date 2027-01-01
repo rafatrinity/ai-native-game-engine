@@ -117,7 +117,7 @@ fn toolchain_at_error_paths_are_structured() {
     let identity = verify_toolchain_at(&stderr_version, None, Duration::from_secs(5));
     assert!(identity.is_ok(), "versão em stderr: {identity:?}");
     if let Ok(identity) = identity {
-        assert!(identity.version.contains(SLANG_VERSION));
+        assert_eq!(identity.version, SLANG_VERSION);
         // Hash esperado com caixa/espaços diferentes também confere.
         let padded = format!("  {}  ", identity.sha256.to_uppercase());
         assert!(

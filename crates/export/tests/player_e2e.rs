@@ -175,6 +175,9 @@ fn exported_game_runs_isolated_and_hash_matches() {
     // — dependencies é reservado a hash de identidade de
     // dependência com proveniência própria.
     assert!(report.provenance.validate().is_ok());
+    // Encoding v1 preservado após a extração do contrato para
+    // engine-artifact (fatia 3 da #49).
+    assert_eq!(report.provenance.identity_version, 1);
     assert!(report.provenance.identity.dependencies.is_empty());
     assert_eq!(
         report

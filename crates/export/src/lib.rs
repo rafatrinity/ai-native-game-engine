@@ -38,11 +38,11 @@ pub use engine_ir::pak;
 pub use build::{
     export_project, pack_project, ExportError, ExportReport, GAME_PAK_NAME, PROVENANCE_NAME,
 };
-/// Tipos do contrato de artefatos (#49, `engine-core`) que compõem
+/// Tipos do contrato de artefatos (#49, `engine-artifact`) que compõem
 /// a proveniência exposta em [`ExportReport::provenance`],
 /// reexportados para o consumidor nomear/validar o manifesto sem
-/// depender diretamente de `engine-core`.
-pub use engine_core::{
+/// depender diretamente de `engine-artifact`.
+pub use engine_artifact::{
     ArtifactDependency, ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain,
 };
 pub use generated_crate::{

@@ -1,18 +1,19 @@
 {
-  "crates": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+  "crates": ["artifact", "ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
   "forbidden_edges": {
-    "ir": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "artifact": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "ir": ["artifact", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
     "core": ["physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
-    "physics": ["scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
-    "scene": ["physics", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
-    "render": ["physics", "runtime", "mcp", "export", "script"],
-    "runtime": ["mcp", "export", "shaders"],
-    "mcp": ["export"],
+    "physics": ["artifact", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "scene": ["artifact", "physics", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "render": ["artifact", "physics", "runtime", "mcp", "export", "script"],
+    "runtime": ["artifact", "mcp", "export", "shaders"],
+    "mcp": ["artifact", "export"],
     "export": ["mcp", "shaders"],
-    "script": ["physics", "scene", "render", "runtime", "mcp", "export", "shaders", "assets"],
-    "shaders": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "assets"],
+    "script": ["artifact", "physics", "scene", "render", "runtime", "mcp", "export", "shaders", "assets"],
+    "shaders": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "assets"],
     "assets": ["physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"]
   },
-  "core_crates": ["ir", "core", "physics", "scene"],
+  "core_crates": ["artifact", "ir", "core", "physics", "scene"],
   "isolation_banned": ["tokio", "reqwest", "hyper", "tonic", "prost", "webrtc", "nvenc", "aws", "gcp", "azure", "axum", "actix"]
 }
