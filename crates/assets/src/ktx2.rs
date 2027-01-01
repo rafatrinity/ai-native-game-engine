@@ -201,15 +201,18 @@ fn diag(code: &str, file: &str, message: String, suggestion: &str) -> Diagnostic
     }
 }
 
+// Sem `offset + N`: chamadores garantem os bytes (header/índice/DFD
+// já conferidos), e fatiar a partir do offset não soma nada que um
+// offset hostil possa estourar.
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     let mut raw = [0u8; 4];
-    raw.copy_from_slice(&bytes[offset..offset + 4]);
+    raw.copy_from_slice(&bytes[offset..][..4]);
     u32::from_le_bytes(raw)
 }
 
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     let mut raw = [0u8; 8];
-    raw.copy_from_slice(&bytes[offset..offset + 8]);
+    raw.copy_from_slice(&bytes[offset..][..8]);
     u64::from_le_bytes(raw)
 }
 
@@ -414,8 +417,16 @@ impl Ktx2Texture {
         let mut dfd_model: Option<u8> = None;
         let mut dfd_transfer: Option<u8> = None;
         let mut srgb = false;
-        let dfd_end = dfd_offset.saturating_add(dfd_length);
-        if dfd_length < 28 || dfd_end > file_len || dfd_offset < HEADER_LEN as u64 {
+        // checked_add em toda soma offset+comprimento (DFD/KVD/SGD/
+        // nível): overflow reprova fail-closed, nunca panic (debug)
+        // nem wrap (release) escapando da faixa. DFD/KVD são campos
+        // u32 e a soma cabe em u64 hoje; o checked mantém a
+        // invariante se o layout mudar.
+        let dfd_end = dfd_offset.checked_add(dfd_length);
+        if dfd_length < 28
+            || dfd_end.is_none_or(|end| end > file_len)
+            || dfd_offset < HEADER_LEN as u64
+        {
             push(
                 "ASSET_KTX2_INVALID_DFD",
                 format!(
@@ -424,7 +435,7 @@ impl Ktx2Texture {
                 "Regere o KTX2 com a ferramenta oficial (toktx).",
             );
         } else {
-            let dfd = &bytes[dfd_offset as usize..dfd_end as usize];
+            let dfd = &bytes[dfd_offset as usize..dfd_end.unwrap_or(0) as usize];
             let dfd_total = u32_at(dfd, 0) as u64;
             let block_size = u32::from_le_bytes([dfd[10], dfd[11], 0, 0]) as u64;
             if dfd_total != dfd_length
@@ -573,9 +584,8 @@ impl Ktx2Texture {
             }
             Some(_) | None => {}
         }
-        if (kvd_length == 0) != (kvd_offset == 0)
-            || kvd_offset.saturating_add(kvd_length) > file_len
-        {
+        let kvd_end = kvd_offset.checked_add(kvd_length);
+        if (kvd_length == 0) != (kvd_offset == 0) || kvd_end.is_none_or(|end| end > file_len) {
             push(
                 "ASSET_KTX2_INVALID_METADATA",
                 "KVD com offset/comprimento incoerentes ou fora do arquivo".into(),
@@ -585,21 +595,31 @@ impl Ktx2Texture {
 
         // Índice de níveis e faixas.
         let present_levels = declared_level_count.max(1) as usize;
-        let index_end = HEADER_LEN + present_levels * LEVEL_INDEX_ENTRY;
+        // checked: levelCount hostil não estoura a conta do índice
+        // (em 32 bits, 24 * u32::MAX nem cabe em usize).
+        let index_end = present_levels
+            .checked_mul(LEVEL_INDEX_ENTRY)
+            .and_then(|index| HEADER_LEN.checked_add(index));
         let mut levels: Vec<Ktx2Level> = Vec::new();
-        if index_end > bytes.len() {
+        if index_end.is_none_or(|end| end > bytes.len()) {
             push(
                 "ASSET_KTX2_TRUNCATED",
                 "índice de níveis além do fim do arquivo".into(),
                 "Forneça o arquivo KTX2 completo.",
             );
         } else {
-            let mut ranges: Vec<(u64, u64, String)> = vec![
-                (0, index_end as u64, "header+índice".into()),
-                (dfd_offset, dfd_end, "DFD".into()),
-            ];
+            let mut ranges: Vec<(u64, u64, String)> =
+                vec![(0, index_end.unwrap_or(0) as u64, "header+índice".into())];
+            // Faixa só entra com fim representável; overflow já foi
+            // diagnosticado (INVALID_DFD/METADATA/GLOBAL_DATA/LEVEL)
+            // e o parse reprova de qualquer forma.
+            if let Some(dfd_end) = dfd_end {
+                ranges.push((dfd_offset, dfd_end, "DFD".into()));
+            }
             if kvd_length > 0 {
-                ranges.push((kvd_offset, kvd_offset + kvd_length, "KVD".into()));
+                if let Some(kvd_end) = kvd_end {
+                    ranges.push((kvd_offset, kvd_end, "KVD".into()));
+                }
             }
             if sgd_length > 0 {
                 // checked_add: offset+comprimento hostis estouram
@@ -618,8 +638,8 @@ impl Ktx2Texture {
                     byte_length: u64_at(bytes, at + 8),
                     uncompressed_byte_length: u64_at(bytes, at + 16),
                 };
-                let end = entry.byte_offset.saturating_add(entry.byte_length);
-                if entry.byte_length == 0 || end > file_len {
+                let end = entry.byte_offset.checked_add(entry.byte_length);
+                if entry.byte_length == 0 || end.is_none_or(|end| end > file_len) {
                     push(
                         "ASSET_KTX2_INVALID_LEVEL",
                         format!(
@@ -678,16 +698,21 @@ impl Ktx2Texture {
                     _ => None,
                 };
                 if let (Some((bw, bh, block_bytes)), Some(declared)) = (block, declared) {
-                    let w = (width >> level).max(1);
+                    // checked_shr: levelCount hostil (>= 32) com
+                    // índice presente no arquivo não pode dar panic
+                    // de shift; já reprovou em INVALID_DIMENSIONS e
+                    // o tamanho esperado só soma diagnóstico.
+                    let shift = u32::try_from(level).unwrap_or(u32::MAX);
+                    let w = width.checked_shr(shift).unwrap_or(0).max(1);
                     let h = if height == 0 {
                         1
                     } else {
-                        (height >> level).max(1)
+                        height.checked_shr(shift).unwrap_or(0).max(1)
                     };
                     let d = if depth == 0 {
                         1
                     } else {
-                        (depth >> level).max(1)
+                        depth.checked_shr(shift).unwrap_or(0).max(1)
                     };
                     let expected = u64::from(w.div_ceil(bw))
                         .checked_mul(u64::from(h.div_ceil(bh)))
@@ -706,7 +731,9 @@ impl Ktx2Texture {
                         );
                     }
                 }
-                ranges.push((entry.byte_offset, end, format!("nível {level}")));
+                if let Some(end) = end {
+                    ranges.push((entry.byte_offset, end, format!("nível {level}")));
+                }
                 levels.push(entry);
             }
             ranges.sort();

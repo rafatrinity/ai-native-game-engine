@@ -774,3 +774,66 @@ fn sgd_com_overflow_de_offset_reprova_sem_panic() {
     // SGD valido continua parseando (sem regressao do caminho feliz).
     Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, true, &[3u8; 64])).must();
 }
+
+#[test]
+fn kvd_e_demais_offsets_hostis_reprovam_sem_panic() {
+    // Auditoria de todas as somas offset+comprimento: KVD/DFD são
+    // campos u32 (soma cabe em u64, mas fora do arquivo reprova),
+    // nível é u64 e estoura de verdade. Nenhuma faixa pode dar
+    // panic (debug) nem wrap (release) escapando da sobreposição.
+    let bc7 = || build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    // KVD no limite u32: offset+comprimento muito além do arquivo.
+    for (offset, length) in [(u32::MAX, u32::MAX), (u32::MAX, 1), (164, u32::MAX)] {
+        let mut bytes = bc7();
+        put32(&mut bytes, 56, offset);
+        put32(&mut bytes, 60, length);
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_METADATA".to_string()),
+            "kvd offset={offset} length={length}: {:?}",
+            codes(&bytes)
+        );
+    }
+    // KVD dentro do arquivo mas sobre o DFD: a faixa entra na
+    // detecção de sobreposição (checked_add, sem soma direta).
+    let mut bytes = bc7();
+    put32(&mut bytes, 56, 104); // início do DFD
+    put32(&mut bytes, 60, 8);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_OVERLAPPING_RANGES".to_string()));
+    // KVD válido ao fim continua parseando (sem regressão).
+    let mut bytes = bc7();
+    let end = bytes.len() as u32;
+    bytes.extend_from_slice(&[0u8; 8]);
+    put32(&mut bytes, 56, end);
+    put32(&mut bytes, 60, 8);
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
+
+    // DFD no limite u32 reprova INVALID_DFD sem panic.
+    let mut bytes = bc7();
+    put32(&mut bytes, 48, u32::MAX);
+    put32(&mut bytes, 52, u32::MAX);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_DFD".to_string()));
+
+    // Nível com offset+comprimento estourando u64 reprova
+    // INVALID_LEVEL sem panic nem faixa invertida.
+    for (offset, length) in [(u64::MAX - 10, 64u64), (u64::MAX, 1), (164, u64::MAX)] {
+        let mut bytes = bc7();
+        put64(&mut bytes, 80, offset);
+        put64(&mut bytes, 88, length);
+        put64(&mut bytes, 96, length);
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_LEVEL".to_string()),
+            "nível offset={offset} length={length}: {:?}",
+            codes(&bytes)
+        );
+    }
+
+    // levelCount hostil com índice presente no arquivo: sem panic
+    // de shift (>= 32) nem da conta do índice; reprova dimensões.
+    let mut bytes = bc7();
+    put32(&mut bytes, 40, 40);
+    bytes.resize(80 + 40 * 24, 0);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()));
+    let mut bytes = bc7();
+    put32(&mut bytes, 40, u32::MAX);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_TRUNCATED".to_string()));
+}
