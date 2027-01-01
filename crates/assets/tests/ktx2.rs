@@ -295,3 +295,73 @@ fn gltf_com_imagem_ktx2_valida_e_expoe_textura() {
         |e| e.code.starts_with("ASSET_KTX2") && e.json_pointer.as_deref() == Some("/images/0")
     ));
 }
+
+#[test]
+fn vk_format_desconhecido_reprova_no_plano_fail_closed() {
+    // Formato fora da tabela de suporte conhecida: nunca sobe direto
+    // por presunção, nem com todo suporte + fallback RGBA8 opt-in.
+    let bytes = build_ktx2(9999, 0, 0, true, &[5u8; 64]);
+    let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
+    let errors = texture
+        .plan(
+            "tex.ktx2",
+            DeviceTextureSupport {
+                bc7: true,
+                astc_4x4: true,
+                etc2_rgba: true,
+                allow_rgba8_fallback: true,
+            },
+        )
+        .must_err();
+    assert_eq!(errors[0].code, "ASSET_KTX2_DEVICE_UNSUPPORTED");
+}
+
+#[test]
+fn gltf_imagem_ktx2_em_bufferview_valida_e_expoe() {
+    use engine_artifact::ArtifactToolchain;
+    use engine_assets::GltfImporter;
+    let ktx2 = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+    let mut buffer = ktx2.clone();
+    buffer.extend_from_slice(&[0u8; 36]);
+    let document = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "images": [{"bufferView": 0, "mimeType": "image/ktx2"}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "accessors": [{
+            "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+        }],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": ktx2.len()},
+            {"buffer": 0, "byteOffset": ktx2.len(), "byteLength": 36}
+        ],
+        "buffers": [{"byteLength": buffer.len(), "uri": "all.bin"}]
+    });
+    let importer = GltfImporter::new(
+        ArtifactToolchain {
+            name: "engine-assets".into(),
+            version: "test".into(),
+            checksum: format!("sha256:{}", "0".repeat(64)),
+        },
+        "test",
+    );
+    let resolver = |uri: &str, _limit: usize| (uri == "all.bin").then(|| buffer.clone());
+    let asset = importer
+        .import("scene.gltf", document.to_string().as_bytes(), &resolver)
+        .must();
+    assert_eq!(asset.ktx2_textures.len(), 1);
+    assert_eq!(asset.ktx2_textures[0].storage, Ktx2Storage::BasisEtc1s);
+
+    // KTX2 corrompido dentro do bufferView reprova com pointer da imagem.
+    let mut corrupt = vec![1u8; ktx2.len()];
+    corrupt.extend_from_slice(&[0u8; 36]);
+    let resolver = |uri: &str, _limit: usize| (uri == "all.bin").then(|| corrupt.clone());
+    let errors = importer
+        .import("scene.gltf", document.to_string().as_bytes(), &resolver)
+        .must_err();
+    assert!(errors.iter().any(
+        |e| e.code.starts_with("ASSET_KTX2") && e.json_pointer.as_deref() == Some("/images/0")
+    ));
+}

@@ -117,11 +117,13 @@ confundem:
    universal; `Ktx2Texture::plan` escolhe BC7 → ASTC 4×4 → ETC2 RGBA →
    RGBA8 (fallback só com opt-in explícito) e reprova com
    `ASSET_KTX2_DEVICE_UNSUPPORTED` quando nenhum alvo serve. `VkFormat`
-   armazenado sem suporte no dispositivo também reprova — nunca finge
-   suporte nem cai em fallback silencioso.
+   armazenado sem suporte no dispositivo também reprova, e `VkFormat`
+   fora da tabela de suporte conhecida reprova fail-closed — nunca
+   finge suporte nem cai em fallback silencioso.
 
 Imagens glTF declaradas KTX2 (`mimeType: image/ktx2` ou URI `.ktx2`)
-são validadas na resolução e expostas em
+são validadas na resolução — via URI, data URI ou `bufferView`
+(embutida, ex.: GLB) — e expostas em
 `ImportedAsset::ktx2_textures`, endereçadas pelo SHA-256 do conteúdo
 (mesmo conteúdo ⇒ mesmo hash); KTX2 inválido reprova a importação com
 diagnóstico no pointer da imagem.

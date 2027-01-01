@@ -644,11 +644,13 @@ impl Ktx2Texture {
                     VK_FORMAT_ASTC_4X4_UNORM | VK_FORMAT_ASTC_4X4_SRGB => support.astc_4x4,
                     VK_FORMAT_ETC2_RGBA_UNORM | VK_FORMAT_ETC2_RGBA_SRGB => support.etc2_rgba,
                     VK_FORMAT_RGBA8_UNORM | VK_FORMAT_RGBA8_SRGB => true,
-                    // Formato fora da tabela de suporte: o chamador só
-                    // importa o que o dispositivo declarou suportar via
-                    // VkFormat concreto; sem tabela, não inventamos
-                    // nem suporte nem falta dele — sobe direto.
-                    _ => true,
+                    // Formato fora da tabela de suporte conhecida:
+                    // fail-closed. Sem saber o que o formato é, não
+                    // presumimos suporte do dispositivo nem capacidade
+                    // de decodificar para RGBA8.
+                    _ => {
+                        return Err(unsupported(&format!("VkFormat {format} desconhecido")));
+                    }
                 };
                 if supported {
                     Ok(base(TranscodeTarget::DirectVulkan(format), false))

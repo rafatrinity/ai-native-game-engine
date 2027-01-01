@@ -1064,7 +1064,50 @@ fn resolve_dependencies_with_limit(
                             Some("Use URI relativa sem '..' nem esquema.".into()),
                         )),
                     },
-                    None => {}
+                    None => {
+                        // Imagem KTX2 embutida via bufferView (GLB):
+                        // valida o contêiner nos bytes do buffer, como
+                        // nas URIs — nunca só hasheia bytes opacos.
+                        if image.get("mimeType").and_then(Value::as_str) == Some("image/ktx2") {
+                            let slice = (|| {
+                                let view_index =
+                                    usize::try_from(image.get("bufferView")?.as_u64()?).ok()?;
+                                let view = as_array(document, "bufferViews")?.get(view_index)?;
+                                let buffer_index =
+                                    usize::try_from(view.get("buffer")?.as_u64()?).ok()?;
+                                let offset = usize::try_from(
+                                    view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0),
+                                )
+                                .ok()?;
+                                let length =
+                                    usize::try_from(view.get("byteLength")?.as_u64()?).ok()?;
+                                buffers
+                                    .get(buffer_index)?
+                                    .get(offset..offset.checked_add(length)?)
+                            })();
+                            match slice {
+                                Some(data) => validate_ktx2_image(
+                                    source_path,
+                                    image,
+                                    &pointer,
+                                    data,
+                                    &mut ktx2_textures,
+                                    &mut diagnostics,
+                                ),
+                                None => diagnostics.push(diag(
+                                    "ASSET_KTX2_INVALID_BUFFER_VIEW",
+                                    source_path,
+                                    Some(format!("{pointer}/bufferView")),
+                                    "imagem KTX2 com bufferView ausente ou                                      fora do buffer resolvido"
+                                        .into(),
+                                    Some(
+                                        "Corrija bufferView/byteOffset/byteLength                                          da imagem."
+                                            .into(),
+                                    ),
+                                )),
+                            }
+                        }
+                    }
                 }
             }
         }
