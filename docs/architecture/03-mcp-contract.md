@@ -115,6 +115,21 @@ convenções que ele não expressa são estas, registradas na #91:
   `accelerationStructure` → `acceleration_structure`). Kind/forma fora
   do mapa é `SHADER_BINDING_KIND_UNSUPPORTED` com `valid: false` e o
   binding omitido — kind nunca é inventado.
+- **Diagnósticos de compilação (#10, fatia 2 restante):**
+  `SHADER_COMPILE_FAILED` com diagnósticos estruturados do compilador
+  expande para um diagnóstico por item em `diagnostics`, sem mudar o
+  schema v1: `code` continua `SHADER_COMPILE_FAILED` em todos,
+  severidade mapeada para o enum do schema (`fatal error`/`error` →
+  `error`, `warning` → `warning`, `note`/`info` → `info`), `file` é o
+  `shader_path` do projeto (nunca o caminho temporário do compilador),
+  `line` só quando declarada (localização nunca inventada), `message`
+  é a mensagem estruturada, `details` traz `column`/`compiler_code`
+  quando declarados e o `raw` do item — e, no primeiro item, também
+  `raw_output`/`truncated`/`omitted` da visão estruturada, com os
+  tetos do parser (64 itens / 64 KiB) valendo. `suggestion` não-vazia
+  e `retryable: false`. Falha sem formato reconhecível, e qualquer
+  outro código, mantém um único diagnóstico com `line: null` e a
+  mensagem bruta preservada, como antes.
 - **Erro de ferramenta × diagnóstico:** projeto inválido e caminho
   inseguro/inexistente são erro estruturado da chamada
   (`SHADER_PATH_UNSAFE`/`SHADER_NOT_FOUND` e os códigos de projeto

@@ -5,8 +5,8 @@ hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27);
 proveniência do contrato de artefatos na fatia 3 da #49 (única
 dependência interna: a crate folha `engine-artifact`); cache em disco
 endereçado pela identidade e diagnósticos completos na fatia 2 da #10
-(a integração dos diagnósticos estruturados à resposta do
-`shader_check` continua fatia seguinte).
+(inclusive a integração dos diagnósticos estruturados à resposta do
+`shader_check`, em `crates/mcp`).
 A fatia 3 da #71 (isolamento de build de código gerado por IA e
 autenticidade de artefatos como gate do M5) foi entregue no ADR 0011
 com validador em `engine-export`; não é coberta aqui.
@@ -114,11 +114,22 @@ Falha de compilação (`SHADER_COMPILE_FAILED`) preserva a saída bruta do
 `slangc` em `ShaderDiagnostic::message`: stderr como veio; stdout de
 uma falha nunca é descartado (sozinho, é a mensagem; junto ao stderr,
 é anexado rotulado `[stdout do compilador]`); sem saída alguma, a
-mensagem declara isso em vez de vir vazia. O contrato atual não muda —
-`ShaderDiagnostic` continua `code` + `message`, que é o que o
-`shader_check` consome hoje (ele ainda devolve um único diagnóstico MCP
-com `line: null`; mapear severidade/linha/coluna para a resposta é
-fatia própria, em `crates/mcp`).
+mensagem declara isso em vez de vir vazia. O contrato não muda —
+`ShaderDiagnostic` continua `code` + `message`. O `shader_check`
+(`crates/mcp`) consome a visão estruturada: `SHADER_COMPILE_FAILED`
+com diagnósticos reconhecidos expande para um diagnóstico MCP por
+item na lista `diagnostics` da resposta, sem mudar o schema v1 —
+`code` continua `SHADER_COMPILE_FAILED` em todos, severidade mapeada
+para o enum do schema (`fatal error`/`error` → `error`, `warning` →
+`warning`, `note`/`info` → `info`), `file` é o `shader_path` do
+projeto (nunca o caminho temporário do compilador), `line` só quando
+declarada, `details` com `column`/`compiler_code` quando declarados e
+o `raw` do item, e o primeiro item também com
+`raw_output`/`truncated`/`omitted` (bruto preservado, tetos do parser
+valendo). Falha sem formato reconhecível — e qualquer outro código —
+mantém um único diagnóstico MCP com `line: null` e a mensagem bruta,
+como antes. Detalhe do contrato em
+`docs/architecture/03-mcp-contract.md`.
 
 A visão estruturada sai de `ShaderDiagnostic::compiler_diagnostics()`
 (`Some` só para `SHADER_COMPILE_FAILED`) ou do parser público
@@ -152,7 +163,11 @@ consumidor.
 Verificação: `crates/shaders/tests/diagnostics.rs` cobre os três
 formatos, continuações, saída não reconhecida/inválida preservada sem
 campos inventados, tetos de contagem/bruto e a falha de compilação via
-fake determinístico (stderr, só stdout, ambos e silenciosa).
+fake determinístico (stderr, só stdout, ambos e silenciosa); os testes
+unitários de `crates/mcp/src/shader_check.rs` cobrem a expansão para a
+resposta MCP (severidades/linhas/coluna/código, `note`/`info` →
+`info`, tetos propagados, fallback sem formato e outro código sem
+expansão) com compilador fake injetado.
 
 ## `#include` restrito
 
