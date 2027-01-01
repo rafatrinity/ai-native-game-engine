@@ -1123,17 +1123,125 @@ fn recv_bounded(rx: &mpsc::Receiver<Vec<u8>>, budget: Duration) -> Option<Vec<u8
 /// pipes — tem deadline. No estouro (ou em erro de `try_wait`) a árvore
 /// inteira é morta, para descendente nenhum segurar pipe nem seguir
 /// rodando além do teto.
+/// Espera planejada antes de retentar spawn após ETXTBSY: só agenda
+/// espera se ela termina estritamente antes do deadline. Backoff maior
+/// ou igual ao restante é `None` (erro definitivo) — dormir o restante
+/// inteiro só acordaria no limite. Função pura para o teto da espera
+/// *planejada* ser provado sem depender de relógio de parede
+/// (sleep/escalonamento sob contenção estouram qualquer margem fixa).
+/// Não é garantia absoluta de nascimento antes do deadline: preempção
+/// entre a conferência e a syscall de spawn é janela que userspace não
+/// fecha (ver `spawn_with_etxtbsy_retry`).
+fn etxtbsy_retry_wait(backoff: Duration, remaining: Duration) -> Option<Duration> {
+    if backoff < remaining {
+        Some(backoff)
+    } else {
+        None
+    }
+}
+
+/// Deadline de spawn atingido (limite exato conta como esgotado).
+/// Conferido antes de cada retry e de novo logo após um retry que
+/// spawnou: overshoot de `sleep`, o tempo da tentativa anterior ou
+/// preempção entre a conferência e a syscall podem cruzar o limite.
+/// Best-effort por construção — não existe, em userspace, forma de
+/// impedir atomicamente que a syscall comece após o deadline se a
+/// thread for preemptida na janela entre conferir e spawnar.
+fn spawn_deadline_reached(deadline: std::time::Instant, now: std::time::Instant) -> bool {
+    now >= deadline
+}
+
+/// Loop de spawn com retry só para ETXTBSY (os error 26, Unix), dentro
+/// de `budget` a partir de `start`. Deadline **best-effort**, sem
+/// promessa absoluta: a espera planejada termina antes do limite e o
+/// limite é reconferido antes de cada retry, mas preempção entre essa
+/// conferência e a syscall pode fazer um retry começar depois do
+/// deadline — janela impossível de fechar em userspace. O que dá para
+/// garantir é o efeito observável: retry que só conseguiu spawnar com
+/// o orçamento já esgotado é descartado via `discard` (no chamador:
+/// árvore morta e colhida) e o erro ETXTBSY anterior é o resultado —
+/// nenhum processo de retry tardio segue rodando nem produz saída
+/// aceita. Ele pode, porém, ter existido brevemente antes do descarte;
+/// quem precisa de garantia absoluta de não-execução não a tem aqui.
+/// A primeira tentativa não é barrada pelo deadline (orçamento zero
+/// ainda tenta uma vez, como antes); o teto governa os retries.
+fn spawn_with_etxtbsy_retry<T>(
+    start: std::time::Instant,
+    budget: Duration,
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+    mut discard: impl FnMut(T),
+) -> Result<T, RunError> {
+    let deadline = start + budget;
+    let mut backoff = Duration::from_millis(5);
+    let mut last_etxtbsy: Option<std::io::Error> = None;
+    loop {
+        if spawn_deadline_reached(deadline, std::time::Instant::now()) {
+            if let Some(e) = last_etxtbsy.take() {
+                return Err(RunError::Spawn(e));
+            }
+        }
+        match attempt() {
+            Ok(value) => {
+                // Retry que nasceu com o orçamento esgotado (preempção
+                // na janela conferência→syscall): descarta e devolve o
+                // ETXTBSY anterior em vez de aceitar o processo tardio.
+                if spawn_deadline_reached(deadline, std::time::Instant::now()) {
+                    if let Some(e) = last_etxtbsy.take() {
+                        discard(value);
+                        return Err(RunError::Spawn(e));
+                    }
+                }
+                return Ok(value);
+            }
+            Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) => {
+                // Deadline monotônico: o tempo de cada tentativa conta
+                // e a espera planejada nunca passa do restante.
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let Some(wait) = etxtbsy_retry_wait(backoff, remaining) else {
+                    return Err(RunError::Spawn(e));
+                };
+                std::thread::sleep(wait);
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+                last_etxtbsy = Some(e);
+            }
+            Err(e) => return Err(RunError::Spawn(e)),
+        }
+    }
+}
+
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutput, RunError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(RunError::Spawn)?;
+    // ETXTBSY (os error 26) é transitório por construção: o executável
+    // está aberto para escrita em algum processo — em testes paralelos,
+    // um `fork` de outra thread herda o fd de escrita do fake recém
+    // criado e o `exec` falha até o filho fechar os descritores. Retry
+    // curto dentro do teto da chamada, em vez de diagnóstico definitivo
+    // por uma janela de milissegundos. O deadline do retry é
+    // best-effort (preempção conferência→syscall não é fechável em
+    // userspace); retry que spawnar já com o orçamento esgotado é
+    // morto/colhido e o ETXTBSY anterior é o resultado — ver
+    // `spawn_with_etxtbsy_retry` para o limite exato da garantia.
+    let spawn_budget = timeout.min(Duration::from_secs(2));
+    let spawn_start = std::time::Instant::now();
+    let grace = Duration::from_secs(2);
+    let mut child = spawn_with_etxtbsy_retry(
+        spawn_start,
+        spawn_budget,
+        || {
+            command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        },
+        |mut late| {
+            let _ = kill_process_tree(&mut late);
+            wait_bounded(&mut late, grace);
+        },
+    )?;
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
     let mut out_pipe = child.stdout.take();
@@ -1150,11 +1258,12 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
             .map_or_else(Vec::new, |pipe| read_capped(pipe, MAX_STREAM_BYTES));
         let _ = err_tx.send(buf);
     });
-    // Folga para colher pipes após matar a árvore / após o filho sair com
-    // descendente segurando o pipe: limitada, nunca join sem teto.
-    let grace = Duration::from_secs(2);
+    // `grace` (acima): folga para colher pipes após matar a árvore /
+    // após o filho sair com descendente segurando o pipe — limitada,
+    // nunca join sem teto.
     let poll = Duration::from_millis(5);
-    let mut elapsed = Duration::ZERO;
+    // O retry de spawn consome do mesmo teto da chamada.
+    let mut elapsed = spawn_start.elapsed();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -2507,8 +2616,9 @@ pub fn validate_bindings(
 #[cfg(test)]
 mod tests {
     use super::{
-        compile_with_toolchain, parse_reflection, pick_kill, read_capped, read_output_capped,
-        resolve_path, run_with_timeout, sha256_hex, shader_provenance, spawn_diag, unique_run_dir,
+        compile_with_toolchain, etxtbsy_retry_wait, parse_reflection, pick_kill, read_capped,
+        read_output_capped, resolve_path, run_with_timeout, sha256_hex, shader_provenance,
+        spawn_deadline_reached, spawn_diag, spawn_with_etxtbsy_retry, unique_run_dir,
         validate_bindings, validate_includes, verify_cached, verify_tarball_sha256, wait_bounded,
         Binding, Budget, RunError, ToolchainIdentity, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES,
         MAX_INCLUDE_TOTAL_BYTES, MAX_REFLECTION_BYTES, MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256,
@@ -3012,6 +3122,308 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(matches!(result, Err(RunError::Spawn(_))));
+    }
+
+    /// Teto da espera *planejada* ETXTBSY provado sem relógio de
+    /// parede: só agenda espera que termina antes do deadline — backoff
+    /// maior ou igual ao restante encerra o retry em vez de dormir até
+    /// o limite (sem isso, orçamento de 120 ms dormiria 5+10+20+40+45
+    /// e tentaria spawnar exatamente no limite). Isto não prova
+    /// nascimento antes do deadline sob preempção — essa janela é
+    /// best-effort e o efeito tardio é coberto em
+    /// `etxtbsy_retry_spawned_after_deadline_is_discarded`. Asserção de
+    /// parede com margem fixa seria flaky sob contenção do runner.
+    #[test]
+    fn etxtbsy_retry_wait_never_exceeds_remaining_budget() {
+        let ms = Duration::from_millis;
+        assert_eq!(etxtbsy_retry_wait(ms(5), ms(120)), Some(ms(5)));
+        assert_eq!(etxtbsy_retry_wait(ms(44), ms(45)), Some(ms(44)));
+        assert_eq!(etxtbsy_retry_wait(ms(45), ms(45)), None);
+        assert_eq!(etxtbsy_retry_wait(ms(80), ms(45)), None);
+        assert_eq!(etxtbsy_retry_wait(ms(100), ms(1)), None);
+        assert_eq!(etxtbsy_retry_wait(ms(5), Duration::ZERO), None);
+        // Sequência completa do orçamento de 120 ms: a última espera
+        // planejada termina estritamente antes do deadline.
+        let mut remaining = ms(120);
+        let mut backoff = ms(5);
+        let mut total = Duration::ZERO;
+        while let Some(wait) = etxtbsy_retry_wait(backoff, remaining) {
+            total += wait;
+            remaining -= wait;
+            backoff = (backoff * 2).min(ms(100));
+        }
+        assert_eq!(total, ms(75));
+        assert!(total < ms(120));
+    }
+
+    /// Overshoot de `sleep`/escalonamento pode acordar depois do
+    /// deadline mesmo com espera planejada dentro do orçamento: a
+    /// guarda antes de cada retry barra no limite exato quando a
+    /// thread roda a tempo de conferir (best-effort sob preempção).
+    #[test]
+    fn spawn_deadline_reached_at_exact_limit() {
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        assert!(!spawn_deadline_reached(
+            deadline,
+            start + Duration::from_millis(119)
+        ));
+        assert!(spawn_deadline_reached(
+            deadline,
+            start + Duration::from_millis(120)
+        ));
+        assert!(spawn_deadline_reached(
+            deadline,
+            start + Duration::from_millis(121)
+        ));
+    }
+
+    /// Simulação da janela que a revisão apontou: a conferência
+    /// pré-spawn passa, mas a tentativa só retorna sucesso depois do
+    /// deadline (preempção conferência→syscall). Não dá para impedir
+    /// a syscall tardia em userspace; o contrato é descartar o retry
+    /// tardio e devolver o ETXTBSY anterior. A tentativa injetada
+    /// dorme além do orçamento antes de "spawnar", o que reproduz
+    /// deterministicamente o retorno pós-deadline. Isto prova só a
+    /// recusa e a invocação do descarte — que o descarte mata/colhe
+    /// um processo real é provado em
+    /// `etxtbsy_late_real_process_is_killed_and_reaped`.
+    #[cfg(unix)]
+    #[test]
+    fn etxtbsy_retry_spawned_after_deadline_is_discarded() {
+        let mut attempts = 0;
+        let mut discarded = 0;
+        let result = spawn_with_etxtbsy_retry(
+            std::time::Instant::now(),
+            Duration::from_millis(120),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(26))
+                } else {
+                    // "Preemptida" até depois do deadline, então spawna.
+                    std::thread::sleep(Duration::from_millis(200));
+                    Ok(attempts)
+                }
+            },
+            |_| discarded += 1,
+        );
+        assert!(
+            matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
+            "retry tardio devia ser recusado com o ETXTBSY anterior"
+        );
+        assert_eq!(discarded, 1, "retry tardio devia ser descartado/morto");
+        // Dentro do orçamento, o mesmo retry é aceito sem descarte.
+        let mut attempts = 0;
+        let mut discarded = 0;
+        let result = spawn_with_etxtbsy_retry(
+            std::time::Instant::now(),
+            Duration::from_secs(5),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(26))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            |_| discarded += 1,
+        );
+        assert!(matches!(result, Ok(2)), "retry a tempo devia suceder");
+        assert_eq!(discarded, 0);
+    }
+
+    /// Processo real tardio (Unix): a segunda tentativa só spawna
+    /// depois do deadline e o filho comprovadamente executou
+    /// (marcador `started` + heartbeat de um descendente em segundo
+    /// plano) antes de o loop devolver o controle — ou seja, o
+    /// descarte recebe um processo vivo, não um inteiro simulado. O
+    /// descarte é o mesmo do chamador de produção
+    /// (`kill_process_tree` + `wait_bounded`): a árvore inteira
+    /// morre (grupo inexistente na sonda, heartbeat parado,
+    /// marcador `finished` nunca aparece) e o líder é colhido
+    /// (`try_wait` com status), com o ETXTBSY anterior como
+    /// resultado. Efeitos anteriores ao descarte podem ter ocorrido
+    /// — é o limite best-effort documentado, não garantia de
+    /// não-execução.
+    #[cfg(unix)]
+    #[test]
+    fn etxtbsy_late_real_process_is_killed_and_reaped() {
+        use super::{group_probe, kill_process_tree, GroupProbe, TreeKill};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-etxtbsy-late-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let script = dir.join("late-fake");
+        let started = dir.join("started");
+        let heartbeat = dir.join("heartbeat");
+        let finished = dir.join("finished");
+        // Líder marca execução, deixa descendente escrevendo
+        // heartbeat no mesmo grupo e dorme muito além do teste:
+        // matar só o líder não basta para o heartbeat parar.
+        let body = "#!/bin/sh\n\
+                    echo started > \"$1\"\n\
+                    ( while :; do echo tick >> \"$2\"; sleep 0.05; done ) &\n\
+                    sleep 30\n\
+                    echo finished > \"$3\"\n";
+        assert!(std::fs::write(&script, body).is_ok());
+        assert!(std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).is_ok());
+
+        let mut attempts = 0;
+        let mut discarded = 0;
+        let mut late_pid = 0;
+        let mut tree_confirmed = false;
+        let mut reaped = false;
+        let result = spawn_with_etxtbsy_retry(
+            std::time::Instant::now(),
+            Duration::from_millis(120),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(std::io::Error::from_raw_os_error(26));
+                }
+                // "Preemptida" até depois do deadline, então spawna
+                // de verdade, em grupo próprio como em produção.
+                std::thread::sleep(Duration::from_millis(200));
+                let mut child = std::process::Command::new(&script)
+                    .arg(&started)
+                    .arg(&heartbeat)
+                    .arg(&finished)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .process_group(0)
+                    .spawn()?;
+                // Só devolve com execução comprovada: sem isto o
+                // descarte poderia matar o filho antes de ele rodar
+                // e o teste não provaria nada sobre processo vivo.
+                let wait_start = std::time::Instant::now();
+                loop {
+                    let beating = std::fs::metadata(&heartbeat)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                    if started.is_file() && beating {
+                        break;
+                    }
+                    if wait_start.elapsed() >= Duration::from_secs(5) {
+                        let _ = kill_process_tree(&mut child);
+                        wait_bounded(&mut child, Duration::from_secs(2));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "processo tardio não marcou execução",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(child)
+            },
+            |mut late| {
+                discarded += 1;
+                late_pid = late.id();
+                tree_confirmed = matches!(kill_process_tree(&mut late), TreeKill::Confirmed);
+                wait_bounded(&mut late, Duration::from_secs(2));
+                reaped = matches!(late.try_wait(), Ok(Some(_)));
+            },
+        );
+
+        assert!(
+            matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
+            "retry tardio real devia ser recusado com o ETXTBSY anterior"
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(discarded, 1, "processo tardio devia ser descartado");
+        assert!(started.is_file(), "processo tardio devia ter executado");
+        assert!(
+            tree_confirmed,
+            "kill_process_tree devia confirmar a morte do grupo"
+        );
+        assert!(reaped, "wait_bounded devia colher o líder tardio");
+        let real_kill = pick_kill(&KILL_CANDIDATES, |c| c.is_file());
+        assert!(real_kill.is_some(), "kill real deve existir");
+        if let Some(real_kill) = real_kill {
+            assert!(
+                matches!(group_probe(real_kill, late_pid), GroupProbe::Gone),
+                "grupo do processo tardio devia estar inexistente"
+            );
+        }
+        // Descendente morto junto: heartbeat não cresce mais e o
+        // marcador de conclusão nunca aparece.
+        let beats_before = std::fs::metadata(&heartbeat).map(|m| m.len()).unwrap_or(0);
+        assert!(beats_before > 0, "heartbeat devia ter batido");
+        std::thread::sleep(Duration::from_millis(250));
+        let beats_after = std::fs::metadata(&heartbeat).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            beats_after, beats_before,
+            "descendente do processo tardio seguiu escrevendo após o descarte"
+        );
+        assert!(
+            !finished.exists(),
+            "processo tardio não devia ter concluído"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ETXTBSY (#116): executável aberto para escrita falha o `exec`
+    /// com os error 26 só enquanto o fd de escrita viver — em testes
+    /// paralelos um `fork` de outra thread herda esse fd do fake
+    /// recém-criado. O spawn deve retentar por janela curta em vez de
+    /// diagnóstico definitivo; ETXTBSY persistente segue erro.
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_retries_transient_etxtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-etxtbsy-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let script = dir.join("slangc-fake");
+        assert!(std::fs::write(&script, "#!/bin/sh\necho ok\n").is_ok());
+        assert!(std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).is_ok());
+        // Segura o executável aberto para escrita: exec agora é ETXTBSY.
+        let writer = std::fs::OpenOptions::new().write(true).open(&script);
+        assert!(writer.is_ok());
+        if let Ok(writer) = writer {
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(writer);
+            });
+            let result = run_with_timeout(
+                &mut std::process::Command::new(&script),
+                Duration::from_secs(5),
+            );
+            assert!(closer.join().is_ok());
+            assert!(
+                matches!(&result, Ok(out) if out.success),
+                "ETXTBSY transitório devia retentar e suceder"
+            );
+        }
+        // Persistente além do orçamento de retry: erro estruturado,
+        // sem espera infinita.
+        let writer = std::fs::OpenOptions::new().write(true).open(&script);
+        assert!(writer.is_ok());
+        let persistent_start = std::time::Instant::now();
+        let result = run_with_timeout(
+            &mut std::process::Command::new(&script),
+            Duration::from_millis(120),
+        );
+        let persistent_elapsed = persistent_start.elapsed();
+        assert!(
+            matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
+            "ETXTBSY persistente devia seguir Spawn(26)"
+        );
+        // Parede só como sanidade anti-loop-infinito, com margem larga:
+        // o teto da espera planejada é provado deterministicamente em
+        // `etxtbsy_retry_wait_never_exceeds_remaining_budget` — margem
+        // fixa sobre 120 ms flakaria com overshoot de escalonamento.
+        assert!(
+            persistent_elapsed < Duration::from_secs(2),
+            "retry não encerrou: {persistent_elapsed:?}"
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
