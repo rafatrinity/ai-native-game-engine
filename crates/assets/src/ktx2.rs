@@ -247,6 +247,28 @@ fn is_block_compressed(format: u32) -> bool {
     (131..=186).contains(&format)
 }
 
+/// `typeSize` que o `VkFormat` concreto conhecido impõe (KTX2: tamanho
+/// do tipo de dado para conversão de endian). Block-compressed e
+/// componentes de 8 bits (RGBA8/BGRA8) são sempre 1. Formato fora da
+/// tabela: `None` — a coerência não é inventada, só o conjunto de
+/// valores possíveis (1/2/4/8) é conferido, e o plano já reprova
+/// formato desconhecido fail-closed.
+fn expected_type_size(format: u32) -> Option<u32> {
+    if is_block_compressed(format)
+        || matches!(
+            format,
+            VK_FORMAT_RGBA8_UNORM
+                | VK_FORMAT_RGBA8_SRGB
+                | VK_FORMAT_BGRA8_UNORM
+                | VK_FORMAT_BGRA8_SRGB
+        )
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 /// Transferência que o `VkFormat` conhecido impõe: `Some(true)` =
 /// variante `_SRGB`, `Some(false)` = UNORM/SNORM/float (linear),
 /// `None` = formato fora da tabela (consistência não verificável aqui;
@@ -497,6 +519,27 @@ impl Ktx2Texture {
                 }
             }
         } else {
+            // typeSize em VkFormat concreto: só 1/2/4/8 existem (tipo
+            // de 8/16/32/64 bits); formato conhecido impõe o seu —
+            // block-compressed/RGBA8/BGRA8 com typeSize != 1 é header
+            // corrompido e faria conversão de endian sobre blocos.
+            if !matches!(type_size, 1 | 2 | 4 | 8) {
+                push(
+                    "ASSET_KTX2_INVALID_HEADER",
+                    format!("typeSize = {type_size} inválido (esperado 1, 2, 4 ou 8)"),
+                    "Regere o KTX2 com a ferramenta oficial (toktx).",
+                );
+            } else if let Some(expected) = expected_type_size(vk_format) {
+                if type_size != expected {
+                    push(
+                        "ASSET_KTX2_INVALID_HEADER",
+                        format!(
+                            "VkFormat {vk_format} exige typeSize = {expected}, veio {type_size}"
+                        ),
+                        "Regere o KTX2 com a ferramenta oficial (toktx).",
+                    );
+                }
+            }
             if supercompression == Some(Supercompression::BasisLz) {
                 push(
                     "ASSET_KTX2_SCHEME_MISMATCH",

@@ -652,3 +652,61 @@ fn transferencia_hdr_e_inconsistencia_vkformat_dfd_reprovam() {
         Ktx2Texture::parse("t.ktx2", &build_ktx2(format, 0, 0, srgb, &vec![1u8; level])).must();
     }
 }
+
+#[test]
+fn type_size_de_vkformat_concreto_e_validado() {
+    // Block-compressed (BC7/ASTC/ETC2/BC1) e 8 bits (RGBA8/BGRA8)
+    // exigem typeSize = 1: outro valor é header corrompido.
+    for (format, srgb, level) in [
+        (146u32, true, 64usize),
+        (145, false, 64),
+        (158, true, 64),
+        (152, true, 64),
+        (131, false, 32),
+        (43, true, 256),
+        (37, false, 256),
+        (50, true, 256),
+        (44, false, 256),
+    ] {
+        for type_size in [0u32, 2, 4, 8] {
+            let mut bytes = build_ktx2(format, 0, 0, srgb, &vec![1u8; level]);
+            put32(&mut bytes, 16, type_size);
+            assert!(
+                codes(&bytes).contains(&"ASSET_KTX2_INVALID_HEADER".to_string()),
+                "format={format} typeSize={type_size}: {:?}",
+                codes(&bytes)
+            );
+        }
+        // typeSize = 1 continua válido.
+        Ktx2Texture::parse("t.ktx2", &build_ktx2(format, 0, 0, srgb, &vec![1u8; level])).must();
+    }
+    // Valores fora de 1/2/4/8 não existem em formato nenhum.
+    for type_size in [3u32, 5, 16, u32::MAX] {
+        let mut bytes = build_ktx2(9999, 0, 0, true, &[5u8; 64]);
+        put32(&mut bytes, 16, type_size);
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_HEADER".to_string()),
+            "desconhecido typeSize={type_size}: {:?}",
+            codes(&bytes)
+        );
+    }
+    // Formato desconhecido com typeSize plausível (componente de
+    // 16/32 bits) parseia; quem reprova é o plano, fail-closed.
+    for type_size in [1u32, 2, 4, 8] {
+        let mut bytes = build_ktx2(9999, 0, 0, true, &[5u8; 64]);
+        put32(&mut bytes, 16, type_size);
+        let texture = Ktx2Texture::parse("t.ktx2", &bytes).must();
+        assert!(texture
+            .plan(
+                "t.ktx2",
+                DeviceTextureSupport {
+                    bc7: true,
+                    astc_4x4: true,
+                    etc2_rgba: true,
+                    bgra8: true,
+                    allow_rgba8_fallback: true,
+                }
+            )
+            .is_err());
+    }
+}
