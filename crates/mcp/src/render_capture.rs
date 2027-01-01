@@ -2481,6 +2481,19 @@ mod tests {
     }
 
     #[test]
+    fn scene_light_cast_shadow_warns_and_invalid_light_fails_closed() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","components":[{"type":"light","kind":"spot","color":[1.0,0.0,0.0,1.0],"intensity":2.0,"range":10.0,"angle_deg":60.0,"cast_shadow":true}]},{"id":"hero","components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+        let bad = scene.replace(r#""intensity":2.0"#, r#""intensity":-1.0"#);
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
+        assert!(fixture.capture(json!({})).is_err());
+    }
+
+    #[test]
     fn mesh_parent_light_and_containment_helpers() {
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
