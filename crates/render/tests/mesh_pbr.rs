@@ -330,3 +330,151 @@ fn teto_de_triangulos_e_material_invalido() {
         Err(MeshRenderError::InvalidDraw { .. })
     ));
 }
+
+#[test]
+fn vista_e_draw_invalidos_sem_frame() {
+    let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let draw = [MeshDraw {
+        asset: &asset,
+        transform: Transform::default(),
+    }];
+    for bad_view in [
+        OrthoView { width: 0, ..view() },
+        OrthoView {
+            height: 0,
+            ..view()
+        },
+        OrthoView {
+            pixels_per_meter: 0.0,
+            ..view()
+        },
+        OrthoView {
+            pixels_per_meter: f64::NAN,
+            ..view()
+        },
+        OrthoView {
+            center: [f64::INFINITY, 0.0],
+            ..view()
+        },
+    ] {
+        assert!(
+            render_meshes_ortho(&draw, bad_view).is_err(),
+            "{bad_view:?}"
+        );
+    }
+    // Display dos erros é factual.
+    assert!(MeshRenderError::InvalidView.to_string().contains("vista"));
+    assert!(MeshRenderError::InvalidDimensions {
+        width: 0,
+        height: 9
+    }
+    .to_string()
+    .contains("0x9"));
+    assert!(MeshRenderError::TooManyTriangles { count: 7 }
+        .to_string()
+        .contains('7'));
+}
+
+#[test]
+fn geometria_e_transform_invalidos() {
+    let base = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let mut cases: Vec<ImportedAsset> = Vec::new();
+    let mut a = base.clone();
+    a.meshes[0].primitives[0].indices = vec![0, 1];
+    cases.push(a);
+    let mut a = base.clone();
+    a.meshes[0].primitives[0].positions[0][0] = f32::NAN;
+    cases.push(a);
+    let mut a = base.clone();
+    a.meshes[0].primitives[0].normals = Some(vec![[0.0, 0.0, 1.0]; 2]);
+    cases.push(a);
+    let mut a = base.clone();
+    a.meshes[0].primitives[0].indices = vec![0, 1, 99];
+    cases.push(a);
+    let mut a = base.clone();
+    a.meshes[0].primitives[0].material = Some(9);
+    cases.push(a);
+    for asset in &cases {
+        assert!(matches!(
+            render_meshes_ortho(
+                &[MeshDraw {
+                    asset,
+                    transform: Transform::default()
+                }],
+                view()
+            ),
+            Err(MeshRenderError::InvalidDraw { index: 0, .. })
+        ));
+    }
+    for transform in [
+        Transform {
+            scale: [0.0, 1.0, 1.0],
+            ..Transform::default()
+        },
+        Transform {
+            position: [f64::NAN, 0.0, 0.0],
+            ..Transform::default()
+        },
+        Transform {
+            rotation: [0.0, 0.0, 0.0, 0.0],
+            ..Transform::default()
+        },
+    ] {
+        assert!(render_meshes_ortho(
+            &[MeshDraw {
+                asset: &base,
+                transform
+            }],
+            view()
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn sem_material_degenerado_e_fora_da_tela() {
+    // Sem material: padrão branco opaco.
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.meshes[0].primitives[0].material = None;
+    asset.materials.clear();
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 2);
+    assert!(center_pixel(&out.frame)[0] > 16);
+    // Degenerado (área zero) não pinta nem quebra.
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.meshes[0].primitives[0].positions = vec![[0.0, 0.0, 0.0]; 4];
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(center_pixel(&out.frame), [16, 24, 40, 255]);
+    // Fora da tela: frame só fundo.
+    let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform {
+                position: [100.0, 100.0, 0.0],
+                ..Transform::default()
+            },
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(center_pixel(&out.frame), [16, 24, 40, 255]);
+    // Sem draws: fundo determinístico.
+    let out = render_meshes_ortho(&[], view()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    assert!(out.warnings.is_empty());
+}
