@@ -1283,6 +1283,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn project_lock_excludes_second_holder_until_deadline() {
+        let fixture = Fixture::new();
+        let root = PathBuf::from(&fixture.dir);
+        let deadline = Deadline::from_request(&json!({"timeout_ms": 5_000}));
+        let first = acquire_project_lock(&root, &deadline);
+        assert!(first.is_ok(), "primeiro lock deveria travar");
+        // Segundo detentor (outro descritor, como outro processo)
+        // espera só até o deadline curto e falha retryable.
+        let short = Deadline::from_request(&json!({"timeout_ms": 30}));
+        match acquire_project_lock(&root, &short) {
+            Ok(_) => assert!(false, "segundo lock não pode travar sob o primeiro"),
+            Err(error) => {
+                assert_eq!(&*error.code, "SCENE_PROJECT_LOCKED");
+                assert!(error.retryable);
+            }
+        }
+        drop(first);
+        assert!(
+            acquire_project_lock(&root, &deadline).is_ok(),
+            "após liberar, o lock volta a travar"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinked_project_lock_is_refused_fail_closed() {
