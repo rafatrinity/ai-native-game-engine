@@ -332,6 +332,19 @@ mod tests {
     }
 
     #[test]
+    fn identity_version_and_hash_format_stay_v1_after_extraction() {
+        // Fatia 3 da #49: a extração para a crate folha não muda a
+        // versão do encoding nem o formato público do hash.
+        assert_eq!(ARTIFACT_IDENTITY_VERSION, 1);
+        let hash = identity().hash();
+        assert!(hash.is_ok());
+        if let Ok(hash) = hash {
+            assert!(hash.starts_with("sha256:"));
+            assert_eq!(hash.len(), 71);
+        }
+    }
+
+    #[test]
     fn every_identity_component_changes_the_hash() -> Result<(), ArtifactContractError> {
         let original = identity();
         let baseline = original.hash()?;

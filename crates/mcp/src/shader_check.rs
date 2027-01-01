@@ -510,6 +510,15 @@ mod tests {
     }
 
     #[test]
+    fn compiled_fake_carries_valid_provenance() {
+        // Fatia 3 da #49: CompiledShader sempre carrega proveniência
+        // validável; o fake dos testes usa o construtor real.
+        let fake = compiled(Vec::new());
+        assert!(fake.provenance.validate().is_ok());
+        assert_eq!(fake.provenance.identity.target, "spirv");
+    }
+
+    #[test]
     fn valid_shader_maps_every_schema_kind() {
         let fixture = Fixture::new();
         let compiler = |_: &str, _: &Path, _: Duration| {
