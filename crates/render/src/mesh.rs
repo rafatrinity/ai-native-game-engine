@@ -8,18 +8,26 @@
 //! câmera em `+z` olhando `-z`), backface culling respeitando
 //! `doubleSided`, normais interpoladas com inversa-transposta sob
 //! escala não-uniforme (fallback: normal da face) e sombreamento PBR por
-//! fatores (difuso Lambert escalado por `1 - metallic`, especular GGX
-//! simplificado com `roughness`/`metallic`, emissivo e `alphaMode`
+//! fatores e texturas PNG amostradas (fatia 2 da #135: baseColor,
+//! metallicRoughness, emissive e occlusion com UV0 interpolado,
+//! nearest/bilinear e wrap do sampler; difuso Lambert escalado por
+//! `1 - metallic`, especular GGX simplificado, `alphaMode`
 //! opaque/mask/blend, blend ordenado por profundidade sem escrever
 //! depth). Luz direcional fixa declarada em [`MESH_LIGHT_DIR`].
 //!
-//! Fora desta fatia (explícito, nunca silencioso): amostragem de
-//! texturas — material com textura declarada gera warning em
-//! [`MeshRender::warnings`] e sombreia só pelos fatores —, perspectiva,
-//! sombras e nós do documento glTF (todas as malhas do asset são
-//! desenhadas com o transform da entidade).
+//! Fora desta fatia (explícito, nunca silencioso): normal map,
+//! `texCoord != 0`, JPEG/KTX2 — geram warning em
+//! [`MeshRender::warnings`] e sombreiam só pelos fatores nesses
+//! slots —, mipmaps (usa `magFilter`), perspectiva, sombras e nós do
+//! documento glTF (todas as malhas do asset são desenhadas com o
+//! transform da entidade).
 
-use engine_assets::{AlphaMode, ImportedAsset, PbrMaterial};
+use std::rc::Rc;
+
+use engine_assets::{
+    AlphaMode, DecodedImage, FilterMode, ImportedAsset, PbrMaterial, Sampler, TextureImage,
+    TextureRef, WrapMode,
+};
 use engine_scene::Transform;
 
 use crate::png::MAX_PNG_DIMENSION;
@@ -212,6 +220,12 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     return Err(invalid("normais divergentes/não-finitas"));
                 }
             }
+            if let Some(uvs) = &prim.tex_coords {
+                if uvs.len() != prim.positions.len() || uvs.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(invalid("UV divergente/não-finito"));
+                }
+            }
             if prim
                 .indices
                 .iter()
@@ -225,6 +239,16 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 }
             }
             triangles += prim.indices.len() / 3;
+        }
+    }
+    for texture in &draw.asset.textures {
+        if let TextureImage::Decoded(image) = &texture.image {
+            let expected = (image.width as usize)
+                .checked_mul(image.height as usize)
+                .and_then(|p| p.checked_mul(4));
+            if image.width == 0 || image.height == 0 || expected != Some(image.pixels.len()) {
+                return Err(invalid("imagem decodificada divergente das dimensões"));
+            }
         }
     }
     for material in &draw.asset.materials {
@@ -258,30 +282,258 @@ fn default_material() -> PbrMaterial {
     }
 }
 
-fn has_texture(m: &PbrMaterial) -> bool {
-    m.base_color_texture.is_some()
-        || m.metallic_roughness_texture.is_some()
-        || m.normal_texture.is_some()
-        || m.occlusion_texture.is_some()
-        || m.emissive_texture.is_some()
+type Sampled = Option<(Rc<DecodedImage>, Sampler)>;
+
+/// Material resolvido uma vez por draw: slots amostrados com imagem
+/// compartilhada (`Rc`), sem clonar pixels por triângulo.
+struct ResolvedMaterial {
+    material: PbrMaterial,
+    base_color: Sampled,
+    metallic_roughness: Sampled,
+    emissive: Sampled,
+    occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
 }
 
-/// Sombreamento PBR por fatores: devolve RGB linear + alpha.
-fn shade(material: &PbrMaterial, normal: V3, light: V3) -> [f64; 4] {
-    let albedo = [
+fn resolve_slot(
+    asset: &ImportedAsset,
+    slot: Option<TextureRef>,
+    material_index: usize,
+    slot_name: &str,
+    warnings: &mut Vec<String>,
+) -> Sampled {
+    let texture_ref = slot?;
+    if texture_ref.tex_coord != 0 {
+        warnings.push(format!(
+            "material {material_index} slot {slot_name} usa texCoord {}; só UV0 amostrado, sombreado só pelos fatores",
+            texture_ref.tex_coord
+        ));
+        return None;
+    }
+    match asset.textures.get(texture_ref.texture) {
+        Some(texture) => match &texture.image {
+            TextureImage::Decoded(image) => Some((Rc::new(image.clone()), texture.sampler)),
+            TextureImage::Unsupported { format } => {
+                warnings.push(format!(
+                    "material {material_index} slot {slot_name} textura {format} não decodificada nesta fatia, sombreado só pelos fatores"
+                ));
+                None
+            }
+        },
+        None => {
+            warnings.push(format!(
+                "material {material_index} slot {slot_name} textura {} ausente no asset, sombreado só pelos fatores",
+                texture_ref.texture
+            ));
+            None
+        }
+    }
+}
+
+fn resolve_material(
+    asset: &ImportedAsset,
+    material_index: usize,
+    material: &PbrMaterial,
+    warnings: &mut Vec<String>,
+) -> Rc<ResolvedMaterial> {
+    if material.normal_texture.is_some() {
+        warnings.push(format!(
+            "material {material_index} declara normal map; amostragem fora desta fatia, normal geométrica usada"
+        ));
+    }
+    let occlusion = resolve_slot(
+        asset,
+        material.occlusion_texture,
+        material_index,
+        "occlusion",
+        warnings,
+    )
+    .map(|(image, sampler)| {
+        (
+            image,
+            sampler,
+            material
+                .occlusion_texture
+                .and_then(|t| t.strength)
+                .unwrap_or(1.0),
+        )
+    });
+    Rc::new(ResolvedMaterial {
+        material: material.clone(),
+        base_color: resolve_slot(
+            asset,
+            material.base_color_texture,
+            material_index,
+            "baseColor",
+            warnings,
+        ),
+        metallic_roughness: resolve_slot(
+            asset,
+            material.metallic_roughness_texture,
+            material_index,
+            "metallicRoughness",
+            warnings,
+        ),
+        emissive: resolve_slot(
+            asset,
+            material.emissive_texture,
+            material_index,
+            "emissive",
+            warnings,
+        ),
+        occlusion,
+    })
+}
+
+fn wrap_index(index: i64, dimension: i64, wrap: WrapMode) -> usize {
+    let wrapped = match wrap {
+        WrapMode::Repeat => index.rem_euclid(dimension),
+        WrapMode::ClampToEdge => index.clamp(0, dimension - 1),
+        WrapMode::MirroredRepeat => {
+            let period = dimension * 2;
+            let m = index.rem_euclid(period);
+            if m < dimension {
+                m
+            } else {
+                period - 1 - m
+            }
+        }
+    };
+    wrapped as usize
+}
+
+/// Amostra RGBA em `0..=1`: nearest ou bilinear conforme o filtro
+/// do regime — footprint UV (derivadas por pixel, em texels) > 1 é
+/// minificação e usa `minFilter`; senão `magFilter`. Sem mipmaps:
+/// minificação amostra o nível base com o filtro declarado.
+/// `srgb` converte RGB por texel para linear ANTES de interpolar
+/// (alpha nunca converte); slots de dados amostram crus.
+/// Wrap por eixo. Origem UV glTF: `v = 0` é o topo (linha 0).
+fn sample(
+    image: &DecodedImage,
+    sampler: Sampler,
+    uv: [f64; 2],
+    uv_derivs: [[f64; 2]; 2],
+    srgb: bool,
+) -> [f64; 4] {
+    let (w, h) = (i64::from(image.width), i64::from(image.height));
+    let texel = |x: i64, y: i64| -> [f64; 4] {
+        let xi = wrap_index(x, w, sampler.wrap_s);
+        let yi = wrap_index(y, h, sampler.wrap_t);
+        let i = (yi * image.width as usize + xi) * 4;
+        let mut rgba = [
+            f64::from(image.pixels[i]) / 255.0,
+            f64::from(image.pixels[i + 1]) / 255.0,
+            f64::from(image.pixels[i + 2]) / 255.0,
+            f64::from(image.pixels[i + 3]) / 255.0,
+        ];
+        if srgb {
+            for channel in &mut rgba[..3] {
+                *channel = srgb_to_linear(*channel);
+            }
+        }
+        rgba
+    };
+    // Footprint em texels/pixel: maior eixo das derivadas UV.
+    let rho = uv_derivs
+        .iter()
+        .map(|d| ((d[0] * w as f64).powi(2) + (d[1] * h as f64).powi(2)).sqrt())
+        .fold(0.0f64, f64::max);
+    let filter = if rho > 1.0 {
+        sampler.min_filter
+    } else {
+        sampler.mag_filter
+    };
+    match filter {
+        FilterMode::Nearest => texel(
+            (uv[0] * w as f64).floor() as i64,
+            (uv[1] * h as f64).floor() as i64,
+        ),
+        FilterMode::Linear => {
+            let x = uv[0] * w as f64 - 0.5;
+            let y = uv[1] * h as f64 - 0.5;
+            let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+            let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+            let corners = [
+                texel(x0, y0),
+                texel(x0 + 1, y0),
+                texel(x0, y0 + 1),
+                texel(x0 + 1, y0 + 1),
+            ];
+            let weights = [
+                (1.0 - fx) * (1.0 - fy),
+                fx * (1.0 - fy),
+                (1.0 - fx) * fy,
+                fx * fy,
+            ];
+            let mut out = [0.0; 4];
+            for (corner, weight) in corners.iter().zip(weights) {
+                for (channel, value) in out.iter_mut().zip(corner) {
+                    *channel += value * weight;
+                }
+            }
+            out
+        }
+    }
+}
+
+fn srgb_to_linear(channel: f64) -> f64 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Sombreamento PBR: fatores × texturas amostradas. Devolve RGB
+/// linear + alpha.
+fn shade(
+    resolved: &ResolvedMaterial,
+    normal: V3,
+    light: V3,
+    uv: Option<([f64; 2], [[f64; 2]; 2])>,
+) -> [f64; 4] {
+    let material = &resolved.material;
+    let mut albedo = [
         f64::from(material.base_color_factor[0]).clamp(0.0, 1.0),
         f64::from(material.base_color_factor[1]).clamp(0.0, 1.0),
         f64::from(material.base_color_factor[2]).clamp(0.0, 1.0),
     ];
-    let alpha = f64::from(material.base_color_factor[3]).clamp(0.0, 1.0);
-    let metallic = f64::from(material.metallic_factor).clamp(0.0, 1.0);
-    let roughness = f64::from(material.roughness_factor).clamp(0.05, 1.0);
+    let mut alpha = f64::from(material.base_color_factor[3]).clamp(0.0, 1.0);
+    let mut metallic = f64::from(material.metallic_factor).clamp(0.0, 1.0);
+    let mut roughness = f64::from(material.roughness_factor).clamp(0.0, 1.0);
+    let mut emissive = material.emissive_factor.map(|v| f64::from(v).max(0.0));
+    let mut occlusion = 1.0;
+    if let Some((uv, derivs)) = uv {
+        if let Some((image, sampler)) = &resolved.base_color {
+            // sRGB -> linear por texel dentro de sample(), antes do bilinear.
+            let texel = sample(image, *sampler, uv, derivs, true);
+            for i in 0..3 {
+                albedo[i] *= texel[i];
+            }
+            alpha *= texel[3];
+        }
+        if let Some((image, sampler)) = &resolved.metallic_roughness {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            roughness *= texel[1];
+            metallic *= texel[2];
+        }
+        if let Some((image, sampler)) = &resolved.emissive {
+            let texel = sample(image, *sampler, uv, derivs, true);
+            for i in 0..3 {
+                emissive[i] *= texel[i];
+            }
+        }
+        if let Some((image, sampler, strength)) = &resolved.occlusion {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            let strength = f64::from(*strength).clamp(0.0, 1.0);
+            occlusion = 1.0 - strength + strength * texel[0];
+        }
+    }
+    let roughness = roughness.clamp(0.05, 1.0);
     let n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
     let view = [0.0, 0.0, 1.0];
     let n_dot_l = dot(n, light).max(0.0);
     let n_dot_v = dot(n, view).max(0.0);
-    // GGX simplificado (sem termo de geometria completo): D * F com
-    // F0 metallic-roughness padrão do glTF.
     let half = normalize(add(light, view)).unwrap_or(view);
     let n_dot_h = dot(n, half).max(0.0);
     let a2 = (roughness * roughness).powi(2);
@@ -293,8 +545,8 @@ fn shade(material: &PbrMaterial, normal: V3, light: V3) -> [f64; 4] {
         let fresnel = f0 + (1.0 - f0) * (1.0 - n_dot_v).powi(5);
         let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
         let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l;
-        let ambient = albedo[i] * 0.15 * (1.0 - metallic * 0.5);
-        *out = ambient + diffuse + specular + f64::from(material.emissive_factor[i]).max(0.0);
+        let ambient = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion;
+        *out = ambient + diffuse + specular + emissive[i];
     }
     [rgb[0], rgb[1], rgb[2], alpha]
 }
@@ -307,7 +559,8 @@ fn encode_channel(linear: f64) -> u8 {
 struct Triangle {
     points: [V3; 3],
     normals: [V3; 3],
-    material: PbrMaterial,
+    uvs: Option<[[f64; 2]; 3]>,
+    material: Rc<ResolvedMaterial>,
     centroid_z: f64,
 }
 
@@ -380,18 +633,22 @@ pub fn render_meshes_ortho(
             .sqrt();
         let mut transform = draw.transform;
         transform.rotation = transform.rotation.map(|v| v / qlen);
-        for (mi, material) in draw.asset.materials.iter().enumerate() {
-            if has_texture(material) {
-                warnings.push(format!(
-                    "material {mi} declara textura; amostragem fora da fatia 1 da #127, sombreado só pelos fatores"
-                ));
-            }
-        }
+        let resolved_materials: Vec<Rc<ResolvedMaterial>> = draw
+            .asset
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(mi, material)| resolve_material(draw.asset, mi, material, &mut warnings))
+            .collect();
+        let default_resolved =
+            resolve_material(draw.asset, usize::MAX, &default_material(), &mut Vec::new());
         for mesh in &draw.asset.meshes {
             for prim in &mesh.primitives {
-                let material = prim
-                    .material
-                    .map_or_else(default_material, |m| draw.asset.materials[m].clone());
+                let resolved = prim.material.map_or_else(
+                    || Rc::clone(&default_resolved),
+                    |m| Rc::clone(&resolved_materials[m]),
+                );
+                let material = &resolved.material;
                 for tri in prim.indices.as_chunks::<3>().0 {
                     let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
                     let points = idx.map(|i| {
@@ -420,10 +677,15 @@ pub fn render_meshes_ortho(
                         }
                     });
                     let centroid_z = (points[0][2] + points[1][2] + points[2][2]) / 3.0;
+                    let uvs = prim
+                        .tex_coords
+                        .as_ref()
+                        .map(|uvs| idx.map(|i| [f64::from(uvs[i][0]), f64::from(uvs[i][1])]));
                     let triangle = Triangle {
                         points,
                         normals,
-                        material: material.clone(),
+                        uvs,
+                        material: Rc::clone(&resolved),
                         centroid_z,
                     };
                     if material.alpha_mode == AlphaMode::Blend {
@@ -495,9 +757,38 @@ pub fn render_meshes_ortho(
                     add(scale(tri.normals[0], w0), scale(tri.normals[1], w1)),
                     scale(tri.normals[2], w2),
                 );
-                let rgba = shade(&tri.material, normal, light);
-                if tri.material.alpha_mode == AlphaMode::Mask
-                    && rgba[3] < f64::from(tri.material.alpha_cutoff)
+                let uv = tri.uvs.map(|uvs| {
+                    // Derivadas UV por pixel via gradientes baricêntricos
+                    // (w linear na tela): footprint p/ mag/minFilter.
+                    let grad = [
+                        [
+                            (proj[1][1] - proj[2][1]) / area,
+                            (proj[2][0] - proj[1][0]) / area,
+                        ],
+                        [
+                            (proj[2][1] - proj[0][1]) / area,
+                            (proj[0][0] - proj[2][0]) / area,
+                        ],
+                    ];
+                    let deriv = |axis: usize| {
+                        [
+                            grad[0][axis] * (uvs[0][0] - uvs[2][0])
+                                + grad[1][axis] * (uvs[1][0] - uvs[2][0]),
+                            grad[0][axis] * (uvs[0][1] - uvs[2][1])
+                                + grad[1][axis] * (uvs[1][1] - uvs[2][1]),
+                        ]
+                    };
+                    (
+                        [
+                            w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0],
+                            w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1],
+                        ],
+                        [deriv(0), deriv(1)],
+                    )
+                });
+                let rgba = shade(&tri.material, normal, light, uv);
+                if tri.material.material.alpha_mode == AlphaMode::Mask
+                    && rgba[3] < f64::from(tri.material.material.alpha_cutoff)
                 {
                     continue;
                 }
@@ -505,7 +796,7 @@ pub fn render_meshes_ortho(
                     depth[pixel] = z;
                 }
                 let i = pixel * 4;
-                if tri.material.alpha_mode == AlphaMode::Blend {
+                if tri.material.material.alpha_mode == AlphaMode::Blend {
                     let a = rgba[3];
                     for (c, channel) in rgba.iter().take(3).enumerate() {
                         let src = encode_channel(*channel) as f64;
