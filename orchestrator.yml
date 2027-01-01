@@ -1,0 +1,68 @@
+# Perfil declarativo deste repositório para o orquestrador
+# (rafatrinity/ai-orchestrator). Validado pelo loader
+# orchestrator/profile.py daquele repositório: campo inválido ou
+# chave desconhecida falha fechado, nunca vira default silencioso.
+schema_version: 1
+repository: rafatrinity/ai-native-game-engine
+default_branch: main
+
+stack:
+  language: rust
+  runtime: "1.101.0"
+  dependencies: []
+
+verify:
+  command: cargo test --workspace --locked
+  # Os 8 checks required do ruleset protect-main, na ordem do
+  # ruleset. Nome exato do check-run, incluindo maiúsculas.
+  required_checks:
+    - policy-and-scope
+    - rust-checks
+    - opentofu-validate
+    - Anti-Regression Gate
+    - cargo-deny
+    - schema-fixtures
+    - golden-hashes
+    - coverage
+
+process:
+  cross_family_review: required
+  max_review_rounds: 5
+  review_items: REV-XXX
+  docs_sync_gate: true
+  # Allowlist de famílias é constante do núcleo do orquestrador;
+  # perfil de repo não inventa família.
+  family_allowlist: core_constant
+
+providers:
+  # Defaults do gateway do orquestrador; estado de cada canal vive
+  # no SQLite local, nunca neste arquivo.
+  default_quota_cooldown_seconds: 3600
+  latency_failure_threshold: 3
+  latency_cooldown_seconds: 300
+  default_lease_ttl_seconds: 3600
+
+autonomy:
+  # Objetivo: merge autônomo via GitHub App porteiro. Até o App
+  # estar instalado e ativado neste repositório, merge exige
+  # autorização humana por PR/onda, após revisão cruzada de
+  # família distinta aprovada e CI verde no head exato.
+  target: autonomous_merge_via_gatekeeper_app
+  current: human_merge_authorization
+  gatekeeper_app_installed: false
+  escalate_categories: []
+
+cron:
+  mode: resume_existing_missions_only
+  invents_work: false
+  general_review_on_milestone_resolved: true
+  round_table_triggers: [ten_merged_prs, milestone_closed]
+
+state:
+  # Estado operacional nunca é versionado neste repositório.
+  location: local_sqlite_outside_repo
+
+tools:
+  # Allowlist do harness de agente, imposta no código das
+  # ferramentas — nunca pelo prompt. Sem shell livre/push/merge.
+  allowed: [list_files, read_file, search_text, write_file, run_verify]
