@@ -232,6 +232,76 @@ fn to_camera(camera_position: V3, inv_rotation: [f64; 4], p: V3) -> V3 {
     rotate(inv_rotation, sub(p, camera_position))
 }
 
+/// Instâncias (mesh, transform de mundo) do draw: sem nós, legado
+/// (todas as meshes); com nós, só alcançáveis das raízes da cena,
+/// transform da entidade composto com a cadeia. Grafo inválido
+/// (referência, pai duplicado, ciclo, transform) reprova.
+fn resolve_instances(
+    index: usize,
+    draw: &MeshDraw<'_>,
+) -> Result<Vec<(usize, AffineTransform)>, MeshRenderError> {
+    let invalid = |reason: &str| MeshRenderError::InvalidDraw {
+        index,
+        reason: reason.to_owned(),
+    };
+    let asset = draw.asset;
+    if asset.nodes.is_empty() {
+        if !asset.scene_roots.is_empty() {
+            return Err(invalid("scene_roots sem nós"));
+        }
+        return Ok((0..asset.meshes.len())
+            .map(|m| (m, draw.transform))
+            .collect());
+    }
+    let mut parent = vec![usize::MAX; asset.nodes.len()];
+    for (i, node) in asset.nodes.iter().enumerate() {
+        if !(AffineTransform {
+            matrix: node.transform,
+        })
+        .is_valid()
+        {
+            return Err(invalid("transform de nó inválido"));
+        }
+        if node.mesh.is_some_and(|m| m >= asset.meshes.len()) {
+            return Err(invalid("mesh de nó fora da lista"));
+        }
+        for child in &node.children {
+            if *child >= asset.nodes.len() || parent[*child] != usize::MAX {
+                return Err(invalid("filho de nó inválido/duplicado"));
+            }
+            parent[*child] = i;
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited = vec![false; asset.nodes.len()];
+    for root in &asset.scene_roots {
+        if *root >= asset.nodes.len() || parent[*root] != usize::MAX || visited[*root] {
+            return Err(invalid("raiz de cena inválida/duplicada"));
+        }
+        let mut stack = vec![(*root, draw.transform)];
+        while let Some((i, parent_t)) = stack.pop() {
+            if visited[i] {
+                return Err(invalid("ciclo de nós"));
+            }
+            visited[i] = true;
+            let world = AffineTransform {
+                matrix: asset.nodes[i].transform,
+            }
+            .then(parent_t);
+            if !world.is_valid() {
+                return Err(invalid("transform de mundo do nó inválido"));
+            }
+            if let Some(mesh) = asset.nodes[i].mesh {
+                out.push((mesh, world));
+            }
+            for child in asset.nodes[i].children.iter().rev() {
+                stack.push((*child, world));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderError> {
     let invalid = |reason: &str| MeshRenderError::InvalidDraw {
         index,
@@ -241,8 +311,10 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
     if !t.is_valid() {
         return Err(invalid("transform afim não-finito ou determinante <= 0"));
     }
+    let instances = resolve_instances(index, draw)?;
     let mut triangles = 0usize;
-    for mesh in &draw.asset.meshes {
+    for (mesh_index, _) in &instances {
+        let mesh = &draw.asset.meshes[*mesh_index];
         for prim in &mesh.primitives {
             if prim.indices.len() % 3 != 0 {
                 return Err(invalid("índices não múltiplos de 3"));
@@ -961,8 +1033,8 @@ fn render_meshes(
     let mut warnings = light_warnings;
     let mut opaque: Vec<Triangle> = Vec::new();
     let mut blended: Vec<Triangle> = Vec::new();
-    for draw in draws {
-        let transform = draw.transform;
+    for (draw_index, draw) in draws.iter().enumerate() {
+        let instances = resolve_instances(draw_index, draw)?;
         let resolved_materials: Vec<Rc<ResolvedMaterial>> = draw
             .asset
             .materials
@@ -972,7 +1044,9 @@ fn render_meshes(
             .collect();
         let default_resolved =
             resolve_material(draw.asset, usize::MAX, &default_material(), &mut Vec::new());
-        for mesh in &draw.asset.meshes {
+        for (mesh_index, transform) in &instances {
+            let transform = *transform;
+            let mesh = &draw.asset.meshes[*mesh_index];
             for prim in &mesh.primitives {
                 let resolved = prim.material.map_or_else(
                     || Rc::clone(&default_resolved),

@@ -506,3 +506,34 @@ fn declared_external_uris_invalid_uri_fails_closed() {
     let bytes = document_bytes(&document);
     assert!(engine_assets::declared_external_uris(&bytes).is_err());
 }
+
+#[test]
+fn nodes_trs_matrix_e_cena_default_importados() {
+    let mut document = triangle_document();
+    document["nodes"] = json!([
+        {"name": "pai", "translation": [1.0, 2.0, 3.0], "children": [1]},
+        {"mesh": 0, "matrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0.5,0,0,1]}
+    ]);
+    let bytes = document_bytes(&document);
+    let asset = importer()
+        .import("assets/hero.gltf", &bytes, &hero_resolver())
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.scene_roots, vec![0]);
+    assert_eq!(asset.nodes.len(), 2);
+    assert_eq!(asset.nodes[0].transform[0][3], 1.0);
+    assert_eq!(asset.nodes[1].mesh, Some(0));
+    assert_eq!(asset.nodes[1].transform[0][3], 0.5);
+    // Pai duplicado e transform inválido reprovam.
+    for mutate in [
+        json!([{"children":[2]},{"children":[2]},{"mesh":0}]),
+        json!([{"mesh":0,"scale":[0.0,1.0,1.0]}]),
+        json!([{"mesh":0,"rotation":[0.0,0.0,0.0,0.0]}]),
+    ] {
+        let mut document = triangle_document();
+        document["nodes"] = mutate;
+        let bytes = document_bytes(&document);
+        assert!(importer()
+            .import("assets/hero.gltf", &bytes, &hero_resolver())
+            .is_err());
+    }
+}
