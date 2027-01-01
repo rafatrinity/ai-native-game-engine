@@ -305,8 +305,7 @@ fn metalico_emissivo_sem_normais_e_rotacao() {
 #[test]
 fn teto_de_triangulos_e_material_invalido() {
     let mut asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
-    asset.meshes[0].primitives[0].indices =
-        vec![0, 1, 2].repeat(engine_render::MAX_MESH_TRIANGLES + 1);
+    asset.meshes[0].primitives[0].indices = [0, 1, 2].repeat(engine_render::MAX_MESH_TRIANGLES + 1);
     assert!(matches!(
         render_meshes_ortho(
             &[MeshDraw {
