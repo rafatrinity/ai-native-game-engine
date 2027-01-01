@@ -137,15 +137,22 @@ jobs:
                               in_scope.append(val)
                       elif s and not s.startswith("#"):
                           capture = False
-              layer_match = re.search(r"^layer:\s*(\S+)\s*$", m_yaml.group(1), re.M)
-              declared_layer = layer_match.group(1) if layer_match else None
-              layer_labels = {x for x in labels if x.startswith("layer:")}
-              if not declared_layer:
-                  errors.append("[ESCOPO] bloco yaml sem `layer:` declarado.")
-              elif declared_layer not in layer_labels:
-                  errors.append(f"[ESCOPO] layer declarada `{declared_layer}` nao bate com as labels layer:* do PR: {sorted(layer_labels) or 'nenhuma'}.")
-              if len(layer_labels) != 1 and "allow-cross-layer" not in labels:
-                  errors.append(f"[ESCOPO] PR precisa de exatamente uma label layer:* (encontradas: {sorted(layer_labels) or 'nenhuma'}; excecao: label `allow-cross-layer`).")
+              # Tracking sem duplicacao (issue #129): a camada vive no campo
+              # Layer do Project 11 e e declarada aqui no bloco yaml do PR
+              # (valor puro, ex. `layer: ci`); nao existe label de camada.
+              known_layers = {"ai-mcp", "architecture", "assets", "audio", "ci", "cli", "cloud", "core", "export", "ir", "physics", "render", "runtime", "scene", "script", "shaders", "stream"}
+              layer_match = re.search(r"^layer:\s*(.+?)\s*$", m_yaml.group(1), re.M)
+              declared = []
+              if layer_match:
+                  raw = layer_match.group(1).strip().strip("[]")
+                  declared = [x.strip().strip('"').strip("'").removeprefix("layer:") for x in raw.split(",") if x.strip()]
+              if not declared:
+                  errors.append("[ESCOPO] bloco yaml sem `layer:` declarado (ex. `layer: ci`).")
+              for lay in declared:
+                  if lay not in known_layers:
+                      errors.append(f"[ESCOPO] layer declarada `{lay}` desconhecida; validas: {sorted(known_layers)}.")
+              if len(declared) > 1 and "allow-cross-layer" not in labels:
+                  errors.append(f"[ESCOPO] multiplas layers declaradas ({', '.join(declared)}) sem label `allow-cross-layer`.")
               if not in_scope:
                   errors.append("[ESCOPO] bloco yaml sem `in_scope` declarado.")
               if in_scope:

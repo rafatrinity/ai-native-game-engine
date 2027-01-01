@@ -1,30 +1,34 @@
 name: "Task"
 description: "Infra (OpenTofu/CI), docs ou ADR."
-labels: ["type:task"]
+type: "Task"
 body:
+  - type: "markdown"
+    attributes:
+      value: |
+        Tracking sem duplicacao: tipo nativo desta issue; `Status`/`Priority`/`Layer` somente nos campos do Project 11; labels somente funcionais (`allow-cross-layer`, `allow-test-change`, `docs-only`, `refactor-no-behavior`). Marque os criterios de aceite conforme forem atingidos; `Done` + fechar somente com todos marcados.
   - type: "dropdown"
     id: "layer"
     attributes:
-      label: "Camada (layer:*)"
-      description: "Exatamente uma camada autorizada."
+      label: "Camada (campo Layer do Project 11)"
+      description: "Exatamente uma camada autorizada. Registre o mesmo valor no campo Layer do Project 11 (sem label de camada). Defina tambem Status e Priority no Project 11 e a milestone da issue."
       options:
-        - "layer:ai-mcp"
-        - "layer:architecture"
-        - "layer:assets"
-        - "layer:audio"
-        - "layer:ci"
-        - "layer:cli"
-        - "layer:cloud"
-        - "layer:core"
-        - "layer:export"
-        - "layer:ir"
-        - "layer:physics"
-        - "layer:render"
-        - "layer:runtime"
-        - "layer:scene"
-        - "layer:script"
-        - "layer:shaders"
-        - "layer:stream"
+        - "ai-mcp"
+        - "architecture"
+        - "assets"
+        - "audio"
+        - "ci"
+        - "cli"
+        - "cloud"
+        - "core"
+        - "export"
+        - "ir"
+        - "physics"
+        - "render"
+        - "runtime"
+        - "scene"
+        - "script"
+        - "shaders"
+        - "stream"
     validations:
       required: true
   - type: "textarea"
@@ -49,5 +53,6 @@ body:
     id: "dod"
     attributes:
       label: "Critério verificável (DoD)"
+      description: "Liste como checkboxes markdown (- [ ] criterio), um por criterio verificavel; marque cada um conforme atingido."
     validations:
       required: true

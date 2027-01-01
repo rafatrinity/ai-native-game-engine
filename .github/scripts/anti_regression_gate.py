@@ -26,6 +26,19 @@ RM_ASSERT_RE = re.compile(
     r"^\s*(?:async\s+)?def\s+test_|^\s*fn\s+test_|^\s*func\s+Test|^\s*(?:it|test)\s*\("
 )
 ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\s+#\d+")
+# Tracking sem duplicacao (issue #129): camada = campo Layer do Project 11,
+# declarada no bloco yaml do corpo do PR (valor puro); sem label de camada.
+KNOWN_LAYERS = {"ai-mcp", "architecture", "assets", "audio", "ci", "cli", "cloud", "core", "export", "ir", "physics", "render", "runtime", "scene", "script", "shaders", "stream"}
+
+def parse_declared_layers(body: str) -> list[str]:
+    m = re.search(r"```yaml\s*(.*?)```", body, re.S | re.I)
+    if not m:
+        return []
+    lm = re.search(r"^layer:\s*(.+?)\s*$", m.group(1), re.M)
+    if not lm:
+        return []
+    raw = lm.group(1).strip().strip("[]")
+    return [x.strip().strip('"').strip("'").removeprefix("layer:") for x in raw.split(",") if x.strip()]
 
 def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], text=True)
@@ -53,7 +66,7 @@ def main() -> int:
     body, summary = os.environ.get("PR_BODY", ""), os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     labels = {x.strip() for x in os.environ.get("PR_LABELS", "").split(",") if x.strip()}
     allow_test, allow_cross = "allow-test-change" in labels, "allow-cross-layer" in labels
-    layers = sorted(x for x in labels if x.startswith("layer:"))
+    layers = parse_declared_layers(body)
     if not base or not head:
         print("ERRO: BASE_SHA/HEAD_SHA ausentes.", file=sys.stderr); return 2
 
@@ -71,8 +84,10 @@ def main() -> int:
     has_ref = bool(ISSUE_RE.search(body))
     is_dependabot = os.environ.get("PR_AUTHOR", "") == "dependabot[bot]"
     if not has_ref and not is_dependabot: (errs if non_doc else warns).append("PR sem vínculo de issue (`Closes`/`Fixes`/`Refs #N`).")
-    if len(layers) > 1 and not allow_cross: errs.append(f"Múltiplas `layer:*` ({', '.join(layers)}) sem `allow-cross-layer`.")
-    elif not layers and not is_dependabot: (errs if non_doc else warns).append("PR sem label `layer:*`.")
+    unknown = [x for x in layers if x not in KNOWN_LAYERS]
+    if unknown: errs.append(f"Layer declarada desconhecida ({', '.join(unknown)}); válidas: {', '.join(sorted(KNOWN_LAYERS))}.")
+    if len(layers) > 1 and not allow_cross: errs.append(f"Múltiplas layers declaradas ({', '.join(layers)}) sem `allow-cross-layer`.")
+    elif not layers and not is_dependabot: (errs if non_doc else warns).append("PR sem `layer:` declarado no bloco yaml do corpo (ex. `layer: ci`).")
 
     for p, lines in rem.items():
         if TEST_RE.search(p) and not allow_test:
@@ -84,7 +99,7 @@ def main() -> int:
             for name, pat in BYPASS:
                 if pat.search(s): errs.append(f"Bypass em `{p}` ({name}): `{s.strip()[:100]}`")
 
-    out = ["## Anti-Regression Gate", "", f"- Arquivos: {len(entries)} | `layer:*`: {', '.join(layers) or 'nenhuma'} | Issue: {'sim' if has_ref else 'não'}", ""]
+    out = ["## Anti-Regression Gate", "", f"- Arquivos: {len(entries)} | layer declarada: {', '.join(layers) or 'nenhuma'} | Issue: {'sim' if has_ref else 'não'}", ""]
     if prot: out += ["### Arquivos protegidos (CODEOWNERS)"] + [f"- {x}" for x in prot] + [""]
     if warns: out += ["### Avisos"] + [f"- {x}" for x in warns] + [""]
     out += (["### Falhas bloqueantes"] + [f"- {x}" for x in errs]) if errs else ["Nenhuma violação anti-regressão detectada."]
