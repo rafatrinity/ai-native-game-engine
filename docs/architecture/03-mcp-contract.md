@@ -193,8 +193,12 @@ ele não expressa são estas:
   não são compostos; para malhas glTF (fatia 5 da #141), o pass
   `color` usa pose/projeção reais da câmera nomeada (perspectiva com
   FOV/`near`/`far`, ortográfica com `ortho_size`). Cadeia de `parent`
-  não é composta nesta fatia: as posições são as declaradas, como no
-  `physics_step` (mesh com pai gera warning). Entidade nomeada
+  é composta como matriz afim de mundo para malha e câmera (fatia 6
+  da #143, shear exato); corpos AABB seguem posições declaradas, como
+  no `physics_step`. Hierarquia inválida da malha ou da câmera
+  (com `parent`) é `RENDER_HIERARCHY_INVALID`, sem PNG parcial e
+  sem fallback para pose local; hierarquia inválida de entidade
+  sem relação com malha/câmera não reprova a captura. Entidade nomeada
   sem componente `camera` captura mesmo assim, com warning
   `RENDER_CAMERA_COMPONENT_MISSING` — nunca em silêncio.
 - **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula

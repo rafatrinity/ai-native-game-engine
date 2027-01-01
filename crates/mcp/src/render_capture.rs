@@ -9,8 +9,8 @@
 //! com extensão vertical fixa de [`VIEW_HEIGHT_METERS`] metros (a largura
 //! em metros deriva do aspect da resolução pedida); rotação/projeção/FOV
 //! da câmera só valem para malhas glTF (fatia 5 da #141); corpos AABB
-//! seguem na vista legada e cadeia de `parent` não é composta — as
-//! posições são as declaradas, como no `physics_step`. Com
+//! seguem na vista legada e cadeia de `parent` é composta para malhas/câmera (fatia 6 da #143);
+//! corpos AABB seguem posições declaradas, como no `physics_step`. Com
 //! `mesh_renderer`, o pass `color` é o frame PBR CPU das malhas
 //! (importação contida no projeto) e corpos ficam fora dele com
 //! diagnóstico; debug segue AABB com diagnóstico explícito. Corpos são as
@@ -98,7 +98,7 @@ use engine_render::{
     render_meshes_ortho, render_meshes_perspective, CpuDebugView, MeshDraw, MeshPerspectiveView,
     MeshView, OrthoView, PngError, RasterError, SnapshotBody, SnapshotBodyKind,
 };
-use engine_scene::Transform;
+use engine_scene::{AffineTransform, Entity, Scene};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -954,7 +954,7 @@ fn deadline_error(deadline: &Deadline) -> ToolError {
 struct MeshSpec {
     path: String,
     sha256: Option<String>,
-    transform: Transform,
+    transform: AffineTransform,
     pointer: String,
 }
 
@@ -1271,6 +1271,15 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         .pointer("/scene_id"));
     }
 
+    // Hierarquia (fatia 6 da #143): mundo composto uma vez; inválida
+    // só reprova quando mesh/câmera dependem dela (legado AABB intacto).
+    let scene_model = Scene::from_entities(
+        entities
+            .iter()
+            .filter_map(|e| serde_json::from_value::<Entity>(e.clone()).ok())
+            .collect(),
+    );
+
     // Câmera: a entidade precisa existir na cena; o centro da vista é a
     // posição declarada dela. Sem componente camera é warning, não
     // silêncio — a vista continua ancorada na entidade nomeada.
@@ -1443,46 +1452,13 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                     .file(scene_path.clone())
                     .pointer(pointer));
                 };
-                if entity.get("parent").is_some_and(|v| !v.is_null()) {
-                    diagnostics.push(diagnostic(
-                        "RENDER_MESH_PARENT_IGNORED",
-                        "warning",
-                        Some(&scene_path),
-                        Some(&format!("/entities/{entity_index}/parent")),
-                        format!(
-                            "Entidade '{id}' tem pai; captura de mesh usa só o transform local nesta fatia."
-                        ),
-                        "Componha o transform no pai ou aguarde a fatia de hierarquia.",
-                        Some(json!({ "entity_id": id })),
-                    ));
-                }
                 mesh_specs.push(MeshSpec {
                     path: path.to_owned(),
                     sha256: mesh
                         .and_then(|m| m.get("sha256"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    transform: Transform {
-                        position: transform_vec3(
-                            entity,
-                            "position",
-                            [0.0, 0.0, 0.0],
-                            &scene_path,
-                            &format!("/entities/{entity_index}/transform/position"),
-                        )?,
-                        rotation: transform_rotation(
-                            entity,
-                            &scene_path,
-                            &format!("/entities/{entity_index}/transform/rotation"),
-                        )?,
-                        scale: transform_vec3(
-                            entity,
-                            "scale",
-                            [1.0, 1.0, 1.0],
-                            &scene_path,
-                            &format!("/entities/{entity_index}/transform/scale"),
-                        )?,
-                    },
+                    transform: scene_model.world_transform(id).ok_or_else(|| ToolError::new("RENDER_HIERARCHY_INVALID", format!("Hierarquia da entidade '{id}' inválida (ciclo, pai ausente ou transform inválido)."), Some("Corrija parent/transform dos ancestrais.")).file(scene_path.clone()).pointer(format!("/entities/{entity_index}/parent")))?,
                     pointer,
                 });
             }
@@ -1636,6 +1612,34 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                     .as_ref()
                     .and_then(|c| c.get("projection"))
                     .and_then(Value::as_str);
+                // Câmera com pai: pose de mundo obrigatória, sem
+                // fallback silencioso para a pose local. Sem pai,
+                // pose local declarada (legado).
+                let (camera_position, camera_rotation) = if camera
+                    .get("parent")
+                    .is_some_and(|p| !p.is_null())
+                {
+                    let hierarchy_error = || {
+                        ToolError::new(
+                                "RENDER_HIERARCHY_INVALID",
+                                format!("Hierarquia da câmera '{camera_entity}' inválida (ciclo, pai ausente ou transform inválido)."),
+                                Some("Corrija parent/transform dos ancestrais da câmera."),
+                            )
+                            .file(scene_path.clone())
+                            .pointer(format!("/entities/{camera_index}/parent"))
+                    };
+                    (
+                        scene_model
+                            .world_transform(camera_entity)
+                            .map(|w| w.transform_point([0.0, 0.0, 0.0]))
+                            .ok_or_else(hierarchy_error)?,
+                        scene_model
+                            .world_rotation(camera_entity)
+                            .ok_or_else(hierarchy_error)?,
+                    )
+                } else {
+                    (camera_position, camera_rotation)
+                };
                 let rendered = match projection {
                     Some("perspective") => {
                         let component = camera_component.as_ref().ok_or_else(|| {
@@ -2380,14 +2384,58 @@ mod tests {
     }
 
     #[test]
+    fn mesh_parent_cycle_fails_closed_without_publishing() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"a","parent":"b","components":[]},{"id":"b","parent":"a","components":[]},{"id":"hero","parent":"a","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert!(fixture.capture(json!({})).is_err());
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
+    }
+
+    #[test]
+    fn camera_parent_world_overflow_fails_closed_without_publishing() {
+        // Câmera dependente de hierarquia inválida nunca cai para a
+        // pose local em silêncio.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"rig","transform":{"scale":[1e308,1.0,1.0]},"components":[]},{"id":"main_camera","parent":"rig","transform":{"position":[0.0,0.0,8.0],"scale":[1e308,1.0,1.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_HIERARCHY_INVALID".to_owned())
+        );
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
+    }
+
+    #[test]
+    fn unrelated_parent_world_overflow_does_not_block_mesh_capture() {
+        // Hierarquia inválida sem relação com malha/câmera não reprova
+        // a captura: só dependentes da hierarquia inválida falham.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"a","transform":{"scale":[1e308,1.0,1.0]},"components":[]},{"id":"b","parent":"a","transform":{"scale":[1e308,1.0,1.0]},"components":[]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["images"].as_array().map(Vec::len), Some(1), "{value}");
+        assert_eq!(value["black_frame"], false, "{value}");
+    }
+
+    #[test]
     fn mesh_parent_light_and_containment_helpers() {
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
-        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","transform":{"position":[0.0,4.0,4.0]},"components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"hero","parent":"sun","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","transform":{"position":[2.0,0.0,0.0]},"components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"hero","parent":"sun","transform":{"position":[-2.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
         let value = fixture.capture(json!({})).unwrap_or(Value::Null);
         assert!(
-            codes(&value).contains(&"RENDER_MESH_PARENT_IGNORED"),
+            !codes(&value).contains(&"RENDER_MESH_PARENT_IGNORED"),
             "{value}"
         );
         assert!(

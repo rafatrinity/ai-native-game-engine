@@ -174,14 +174,15 @@ fn missing_or_invalid_mesh_fails_structured() {
 }
 
 #[test]
-fn camera_perspectiva_renderiza_e_luz_e_pai_geram_warnings() {
+fn camera_perspectiva_e_hierarquia_pai_compoem_frame() {
     let bin = quad_bin();
     let scene = SCENE
         .replace(r#""projection":"orthographic","ortho_size":4.0,"#, r#""projection":"perspective","fov_deg":60.0,"#)
         .replace(
             r#"{"id":"hero","transform""#,
-            r#"{"id":"sun","components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"hero","parent":"main_camera","transform""#,
-        );
+            r#"{"id":"sun","components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"rig","transform":{"position":[2.0,0.0,0.0]},"components":[]},{"id":"hero","parent":"rig","transform""#,
+        )
+        .replace(r#""position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]"#, r#""position":[-2.0,0.0,0.0],"scale":[1.0,1.0,1.0]"#);
     let pak = manual_pak(
         &scene,
         vec![
@@ -210,7 +211,7 @@ fn camera_perspectiva_renderiza_e_luz_e_pai_geram_warnings() {
         report.warnings
     );
     assert!(
-        report.warnings.iter().any(|w| w.contains("pai")),
+        !report.warnings.iter().any(|w| w.contains("pai")),
         "{:?}",
         report.warnings
     );

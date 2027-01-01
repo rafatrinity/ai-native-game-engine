@@ -170,7 +170,12 @@ consumidor executa com o decodificador da plataforma.
   mipmaps, sombras e nós do documento são fatias seguintes.
   Render no MCP: fatia 5 da #141 — `render_capture color` importa o
   glTF contido no projeto e desenha o mesmo frame PBR (debug segue
-  AABB com diagnóstico).
+  AABB com diagnóstico). Hierarquia: fatia 6 da #143 — player e MCP
+  compõem a cadeia de `parent` como matriz afim 3x4 de mundo
+  (`engine-scene::AffineTransform`, shear exato sem decomposição TRS;
+  normal pela inversa-transposta, tangente como direção, câmera pela
+  pose de mundo); ciclo/pai ausente/transform inválido falha
+  estruturado sem frame parcial.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

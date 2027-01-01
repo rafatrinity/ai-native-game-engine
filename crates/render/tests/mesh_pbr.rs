@@ -98,7 +98,7 @@ fn quad_pbr_sombreado_e_deterministico() {
     let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
     let draw = MeshDraw {
         asset: &asset,
-        transform: Transform::default(),
+        transform: Transform::default().into(),
     };
     let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
@@ -128,11 +128,11 @@ fn oclusao_por_depth_independe_da_ordem() {
     let draws = [
         MeshDraw {
             asset: &green,
-            transform: far,
+            transform: far.into(),
         },
         MeshDraw {
             asset: &red,
-            transform: near,
+            transform: near.into(),
         },
     ];
     let a = render_meshes_ortho(&draws, view()).unwrap_or_else(|_| std::process::abort());
@@ -150,7 +150,7 @@ fn backface_e_cullado_e_double_sided_desenha() {
     asset.meshes[0].primitives[0].indices = vec![0, 2, 1, 0, 3, 2];
     let draw = MeshDraw {
         asset: &asset,
-        transform: Transform::default(),
+        transform: Transform::default().into(),
     };
     let culled = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(culled.triangles_drawn, 0);
@@ -159,7 +159,7 @@ fn backface_e_cullado_e_double_sided_desenha() {
     asset.materials[0].double_sided = true;
     let draw = MeshDraw {
         asset: &asset,
-        transform: Transform::default(),
+        transform: Transform::default().into(),
     };
     let drawn = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(drawn.triangles_drawn, 2);
@@ -174,7 +174,7 @@ fn alpha_mask_descarta_e_blend_mistura() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -187,7 +187,7 @@ fn alpha_mask_descarta_e_blend_mistura() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -209,7 +209,7 @@ fn textura_declarada_gera_warning_explicito() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -251,7 +251,7 @@ fn invalidos_reprovam_sem_frame() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: bad_transform
+                transform: bad_transform.into()
             }],
             view()
         ),
@@ -263,7 +263,7 @@ fn invalidos_reprovam_sem_frame() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &broken,
-                transform: Transform::default()
+                transform: Transform::default().into()
             }],
             view()
         ),
@@ -282,7 +282,7 @@ fn transform_move_e_escala_o_quad() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: moved,
+            transform: moved.into(),
         }],
         view(),
     )
@@ -313,7 +313,7 @@ fn metalico_emissivo_sem_normais_e_rotacao() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: rotated,
+            transform: rotated.into(),
         }],
         view(),
     )
@@ -331,7 +331,7 @@ fn teto_de_triangulos_e_material_invalido() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: Transform::default()
+                transform: Transform::default().into()
             }],
             view()
         ),
@@ -344,7 +344,7 @@ fn teto_de_triangulos_e_material_invalido() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: Transform::default()
+                transform: Transform::default().into()
             }],
             view()
         ),
@@ -357,7 +357,7 @@ fn vista_e_draw_invalidos_sem_frame() {
     let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
     let draw = [MeshDraw {
         asset: &asset,
-        transform: Transform::default(),
+        transform: Transform::default().into(),
     }];
     for bad_ortho in [
         OrthoView {
@@ -427,7 +427,7 @@ fn geometria_e_transform_invalidos() {
             render_meshes_ortho(
                 &[MeshDraw {
                     asset,
-                    transform: Transform::default()
+                    transform: Transform::default().into()
                 }],
                 view()
             ),
@@ -451,7 +451,7 @@ fn geometria_e_transform_invalidos() {
         assert!(render_meshes_ortho(
             &[MeshDraw {
                 asset: &base,
-                transform
+                transform: transform.into(),
             }],
             view()
         )
@@ -468,7 +468,7 @@ fn sem_material_degenerado_e_fora_da_tela() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -481,7 +481,7 @@ fn sem_material_degenerado_e_fora_da_tela() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -495,7 +495,8 @@ fn sem_material_degenerado_e_fora_da_tela() {
             transform: Transform {
                 position: [100.0, 100.0, 0.0],
                 ..Transform::default()
-            },
+            }
+            .into(),
         }],
         view(),
     )
@@ -518,7 +519,7 @@ fn normal_escala_nao_uniforme_usa_inversa_transposta() {
     let plain = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -529,7 +530,8 @@ fn normal_escala_nao_uniforme_usa_inversa_transposta() {
             transform: Transform {
                 scale: [4.0, 1.0, 1.0],
                 ..Transform::default()
-            },
+            }
+            .into(),
         }],
         view(),
     )
@@ -554,7 +556,7 @@ fn camera_orientacao_gira_vista_e_culling() {
     let culled = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         turned,
     )
@@ -569,7 +571,8 @@ fn camera_orientacao_gira_vista_e_culling() {
             position: [0.75, 0.0, 0.0],
             scale: [0.5, 0.5, 0.5],
             ..Transform::default()
-        },
+        }
+        .into(),
     };
     let out = render_meshes_ortho(&[draw], turned).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 2);
@@ -647,7 +650,7 @@ fn base_color_texture_amostrada_com_uv_e_nearest() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -670,7 +673,7 @@ fn wrap_repeat_e_bilinear_sao_deterministicos() {
     let asset = textured_asset(sampler, 2.0);
     let draw = MeshDraw {
         asset: &asset,
-        transform: Transform::default(),
+        transform: Transform::default().into(),
     };
     let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
@@ -683,7 +686,7 @@ fn wrap_repeat_e_bilinear_sao_deterministicos() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -710,7 +713,7 @@ fn textura_jpeg_e_normal_geram_warning_explicito() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -744,7 +747,7 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -767,7 +770,7 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
         let asset = textured_asset(sampler, 3.0);
         let draw = MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         };
         let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
         let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
@@ -782,7 +785,7 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -807,7 +810,7 @@ fn bilinear_srgb_interpola_em_linear() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -835,7 +838,7 @@ fn min_filter_respeitado_sob_minificacao() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -858,7 +861,7 @@ fn min_filter_respeitado_sob_minificacao() {
     let out = render_meshes_ortho(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         view(),
     )
@@ -898,7 +901,7 @@ fn normal_map_perturba_com_tbn_e_handedness() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset,
-                transform: Transform::default(),
+                transform: Transform::default().into(),
             }],
             view(),
         )
@@ -966,7 +969,7 @@ fn normal_map_perturba_com_tbn_e_handedness() {
         let err = render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: Transform::default(),
+                transform: Transform::default().into(),
             }],
             view(),
         )
@@ -1002,7 +1005,8 @@ fn perspectiva_escala_com_distancia_e_clipa_near_far() {
                     position: [0.0, 0.0, z],
                     scale: [2.0, 2.0, 1.0],
                     ..Transform::default()
-                },
+                }
+                .into(),
             }],
             perspective_view(),
         )
@@ -1041,7 +1045,7 @@ fn perspectiva_escala_com_distancia_e_clipa_near_far() {
     let out = render_meshes_perspective(
         &[MeshDraw {
             asset: &crossing,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         perspective_view(),
     )
@@ -1113,7 +1117,7 @@ fn perspectiva_interpola_uv_perspective_correct() {
     let out = render_meshes_perspective(
         &[MeshDraw {
             asset: &asset,
-            transform: Transform::default(),
+            transform: Transform::default().into(),
         }],
         perspective_view(),
     )

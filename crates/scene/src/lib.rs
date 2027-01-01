@@ -86,6 +86,133 @@ impl Default for Transform {
     }
 }
 
+/// Transform afim de mundo (matriz 3x4, linhas): compõe hierarquia
+/// exatamente, inclusive shear de pai com escala não-uniforme +
+/// filho rotacionado — decomposição TRS aproximaria e erraria.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AffineTransform {
+    /// Linhas `[a b c tx]`, `[d e f ty]`, `[g h i tz]`.
+    pub matrix: [[f64; 4]; 3],
+}
+impl AffineTransform {
+    /// Identidade.
+    pub const IDENTITY: Self = Self {
+        matrix: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+    /// `pai ∘ local`: aplica `self` primeiro, depois `parent`.
+    #[must_use]
+    pub fn then(self, parent: Self) -> Self {
+        let mut m = [[0.0; 4]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                m[r][c] = (0..3)
+                    .map(|k| parent.matrix[r][k] * self.matrix[k][c])
+                    .sum();
+            }
+            m[r][3] = (0..3)
+                .map(|k| parent.matrix[r][k] * self.matrix[k][3])
+                .sum::<f64>()
+                + parent.matrix[r][3];
+        }
+        Self { matrix: m }
+    }
+    /// Ponto local -> mundo.
+    #[must_use]
+    pub fn transform_point(self, p: [f64; 3]) -> [f64; 3] {
+        self.matrix
+            .map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
+    }
+    /// Direção local -> mundo (sem translação).
+    #[must_use]
+    pub fn transform_direction(self, p: [f64; 3]) -> [f64; 3] {
+        self.matrix.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2])
+    }
+    /// Determinante da parte linear.
+    #[must_use]
+    pub fn determinant(self) -> f64 {
+        let m = self.matrix;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+    /// Normal pela inversa-transposta (coatores/det), sem normalizar.
+    #[must_use]
+    pub fn transform_normal(self, n: [f64; 3]) -> [f64; 3] {
+        let m = self.matrix;
+        let det = self.determinant();
+        let c = [
+            [
+                m[1][1] * m[2][2] - m[1][2] * m[2][1],
+                -(m[1][0] * m[2][2] - m[1][2] * m[2][0]),
+                m[1][0] * m[2][1] - m[1][1] * m[2][0],
+            ],
+            [
+                -(m[0][1] * m[2][2] - m[0][2] * m[2][1]),
+                m[0][0] * m[2][2] - m[0][2] * m[2][0],
+                -(m[0][0] * m[2][1] - m[0][1] * m[2][0]),
+            ],
+            [
+                m[0][1] * m[1][2] - m[0][2] * m[1][1],
+                -(m[0][0] * m[1][2] - m[0][2] * m[1][0]),
+                m[0][0] * m[1][1] - m[0][1] * m[1][0],
+            ],
+        ];
+        // (M^-1)^T = cofatores(M)/det
+        c.map(|r| (r[0] * n[0] + r[1] * n[1] + r[2] * n[2]) / det)
+    }
+    /// Finita e invertível com orientação preservada (det > 0).
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.matrix.iter().flatten().all(|v| v.is_finite())
+            && self.determinant().is_finite()
+            && self.determinant() > 0.0
+    }
+}
+impl From<Transform> for AffineTransform {
+    fn from(t: Transform) -> Self {
+        let qlen = t.rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !t.position.iter().chain(&t.scale).all(|v| v.is_finite())
+            || t.scale.iter().any(|v| *v <= 0.0)
+            || !qlen.is_finite()
+            || qlen <= 0.0
+        {
+            return Self {
+                matrix: [[f64::NAN; 4]; 3],
+            };
+        }
+        let [x, y, z, w] = t.rotation.map(|v| v / qlen);
+        let r = [
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - z * w),
+                2.0 * (x * z + y * w),
+            ],
+            [
+                2.0 * (x * y + z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - x * w),
+            ],
+            [
+                2.0 * (x * z - y * w),
+                2.0 * (y * z + x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ];
+        let mut matrix = [[0.0; 4]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                matrix[i][j] = r[i][j] * t.scale[j];
+            }
+            matrix[i][3] = t.position[i];
+        }
+        Self { matrix }
+    }
+}
+
 /// Projeção de câmera (IR v1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -316,6 +443,101 @@ impl Scene {
             .collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
+    }
+
+    /// Cadeia entidade→raiz; `None` se ID ausente/duplicado na
+    /// cadeia, pai ausente ou ciclo. Entidades fora da cadeia não
+    /// afetam o resultado.
+    fn ancestor_chain(&self, id: &str) -> Option<Vec<&Entity>> {
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut current_id = id;
+        loop {
+            if !seen.insert(current_id) {
+                return None;
+            }
+            let mut matches = self.entities.iter().filter(|e| e.id.as_str() == current_id);
+            let entity = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            chain.push(entity);
+            match &entity.parent {
+                None => return Some(chain),
+                Some(parent) => current_id = parent.as_str(),
+            }
+        }
+    }
+
+    /// Transform afim de mundo de uma entidade, composto pela cadeia
+    /// de pais. `None` se pai ausente, ciclo, ID duplicado na cadeia
+    /// ou transform inválido em qualquer ancestral — nunca pose
+    /// parcial. Hierarquia inválida de entidade sem relação não
+    /// invalida esta.
+    #[must_use]
+    pub fn world_transform(&self, id: &str) -> Option<AffineTransform> {
+        let chain = self.ancestor_chain(id)?;
+        let mut world = AffineTransform::IDENTITY;
+        for ancestor in chain.iter().rev() {
+            world = AffineTransform::from(ancestor.transform).then(world);
+            if !world.is_valid() {
+                return None;
+            }
+        }
+        Some(world)
+    }
+
+    /// Transform afim de mundo por entidade. `None` se qualquer
+    /// entidade tiver hierarquia inválida (ver
+    /// [`Scene::world_transform`]).
+    #[must_use]
+    pub fn world_transforms(&self) -> Option<BTreeMap<String, AffineTransform>> {
+        let mut out = BTreeMap::new();
+        for e in &self.entities {
+            out.insert(
+                e.id.as_str().to_owned(),
+                self.world_transform(e.id.as_str())?,
+            );
+        }
+        // ID duplicado já reprova em world_transform; tamanho confere.
+        (out.len() == self.entities.len()).then_some(out)
+    }
+
+    /// Rotação de mundo (quaternion) de uma entidade: produto dos
+    /// quaternions dos ancestrais (escala não gira câmera). `None`
+    /// nas mesmas condições de [`Scene::world_transform`].
+    #[must_use]
+    pub fn world_rotation(&self, id: &str) -> Option<[f64; 4]> {
+        self.world_transform(id)?;
+        let chain = self.ancestor_chain(id)?;
+        let mut q = [0.0, 0.0, 0.0, 1.0];
+        for a in chain.iter().rev() {
+            let l = a.transform.rotation;
+            let len = l.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let l = l.map(|v| v / len);
+            // q = q ⊗ l (aplica l primeiro)
+            q = [
+                q[3] * l[0] + q[0] * l[3] + q[1] * l[2] - q[2] * l[1],
+                q[3] * l[1] - q[0] * l[2] + q[1] * l[3] + q[2] * l[0],
+                q[3] * l[2] + q[0] * l[1] - q[1] * l[0] + q[2] * l[3],
+                q[3] * l[3] - q[0] * l[0] - q[1] * l[1] - q[2] * l[2],
+            ];
+        }
+        Some(q)
+    }
+
+    /// Rotação de mundo por entidade. `None` se qualquer entidade
+    /// tiver hierarquia inválida (ver [`Scene::world_rotation`]).
+    #[must_use]
+    pub fn world_rotations(&self) -> Option<BTreeMap<String, [f64; 4]>> {
+        let mut out = BTreeMap::new();
+        for e in &self.entities {
+            out.insert(
+                e.id.as_str().to_owned(),
+                self.world_rotation(e.id.as_str())?,
+            );
+        }
+        (out.len() == self.entities.len()).then_some(out)
     }
 
     /// Validação semântica completa (não para no primeiro erro).
@@ -1126,5 +1348,53 @@ mod tests {
                 .count(),
             4
         );
+    }
+    #[test]
+    fn world_transform_composes_parent_shear_exactly() {
+        let (mut parent, mut child) = (entity("parent"), entity("child"));
+        parent.transform = Transform {
+            position: [1.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [2.0, 1.0, 1.0],
+        };
+        let h = (std::f64::consts::FRAC_PI_4 / 2.0).sin();
+        let w = (std::f64::consts::FRAC_PI_4 / 2.0).cos();
+        // Rotação 45° em z: quaternion sin/cos(22.5°)
+        child.transform.rotation = [
+            0.0,
+            0.0,
+            (std::f64::consts::PI / 8.0).sin(),
+            (std::f64::consts::PI / 8.0).cos(),
+        ];
+        let _ = (h, w);
+        child.parent = Some(EntityId::from_raw("parent"));
+        let worlds = Scene::from_entities(vec![parent, child])
+            .world_transforms()
+            .unwrap_or_else(|| std::process::abort());
+        let p = worlds["child"].transform_point([1.0, 0.0, 0.0]);
+        // Pai escala x2 após rotação 45°: (1+2cos45, sin45, 0) — shear exato.
+        assert!(
+            (p[0] - (1.0 + 2.0 * std::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-12,
+            "{p:?}"
+        );
+        assert!((p[1] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        // Normal inversa-transposta perpendicular à tangente transformada.
+        let t = worlds["child"].transform_direction([1.0, 0.0, 0.0]);
+        let n = worlds["child"].transform_normal([0.0, 1.0, 0.0]);
+        assert!((t[0] * n[0] + t[1] * n[1] + t[2] * n[2]).abs() < 1e-12);
+        // Ciclo/pai ausente: None, sem pose parcial.
+        let mut orphan = entity("orphan");
+        orphan.parent = Some(EntityId::from_raw("ghost"));
+        assert!(Scene::from_entities(vec![orphan])
+            .world_transforms()
+            .is_none());
+        // Inválida sem relação não invalida a entidade consultada.
+        let mut orphan = entity("orphan");
+        orphan.parent = Some(EntityId::from_raw("ghost"));
+        let scene = Scene::from_entities(vec![entity("solo"), orphan]);
+        assert!(scene.world_transform("solo").is_some());
+        assert!(scene.world_rotation("solo").is_some());
+        assert!(scene.world_transform("orphan").is_none());
+        assert!(scene.world_transforms().is_none());
     }
 }
