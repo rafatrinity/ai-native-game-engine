@@ -506,3 +506,162 @@ fn declared_external_uris_invalid_uri_fails_closed() {
     let bytes = document_bytes(&document);
     assert!(engine_assets::declared_external_uris(&bytes).is_err());
 }
+
+#[test]
+fn nodes_trs_matrix_e_cena_default_importados() {
+    let mut document = triangle_document();
+    document["nodes"] = json!([
+        {"name": "pai", "translation": [1.0, 2.0, 3.0], "children": [1]},
+        {"mesh": 0, "matrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0.5,0,0,1]}
+    ]);
+    let bytes = document_bytes(&document);
+    let asset = importer()
+        .import("assets/hero.gltf", &bytes, &hero_resolver())
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.scene_roots, vec![0]);
+    assert_eq!(asset.nodes.len(), 2);
+    assert_eq!(asset.nodes[0].transform[0][3], 1.0);
+    assert_eq!(asset.nodes[1].mesh, Some(0));
+    assert_eq!(asset.nodes[1].transform[0][3], 0.5);
+    // Pai duplicado e transform inválido reprovam.
+    for mutate in [
+        json!([{"children":[2]},{"children":[2]},{"mesh":0}]),
+        json!([{"mesh":0,"scale":[0.0,1.0,1.0]}]),
+        json!([{"mesh":0,"rotation":[0.0,0.0,0.0,0.0]}]),
+    ] {
+        let mut document = triangle_document();
+        document["nodes"] = mutate;
+        let bytes = document_bytes(&document);
+        assert!(importer()
+            .import("assets/hero.gltf", &bytes, &hero_resolver())
+            .is_err());
+    }
+}
+
+#[test]
+fn raiz_pode_ser_reutilizada_em_cenas_distintas_e_ciclo_desconectado_reprova() {
+    let mut document = triangle_document();
+    document["nodes"] = json!([{"mesh": 0}]);
+    document["scenes"] = json!([
+        {"nodes": [0]},
+        {"nodes": [0]}
+    ]);
+    document["scene"] = json!(0);
+    let bytes = document_bytes(&document);
+    let imported = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+    assert!(
+        imported.is_ok(),
+        "raiz compartilhada entre cenas é válida: {imported:?}"
+    );
+    let Ok(asset) = imported else { return };
+    assert_eq!(asset.scene_roots, vec![0]);
+
+    // O componente cíclico não é alcançável pela cena default, mas
+    // continua sendo estruturalmente inválido no documento glTF inteiro.
+    document["nodes"] = json!([
+        {"mesh": 0},
+        {"children": [2]},
+        {"children": [1]}
+    ]);
+    let bytes = document_bytes(&document);
+    assert!(importer()
+        .import("assets/hero.gltf", &bytes, &hero_resolver())
+        .is_err());
+}
+
+#[test]
+fn node_com_matrix_e_trs_juntos_reprova() {
+    let matrix = json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    for extra in [
+        json!({"translation": [1.0, 0.0, 0.0]}),
+        json!({"rotation": [0.0, 0.0, 0.0, 1.0]}),
+        json!({"scale": [2.0, 1.0, 1.0]}),
+    ] {
+        let mut node = json!({"mesh": 0, "matrix": matrix});
+        node.as_object_mut()
+            .unwrap_or_else(|| std::process::abort())
+            .extend(
+                extra
+                    .as_object()
+                    .unwrap_or_else(|| std::process::abort())
+                    .clone(),
+            );
+        let mut document = triangle_document();
+        document["nodes"] = json!([node]);
+        let bytes = document_bytes(&document);
+        let result = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+        let Err(diagnostics) = result else {
+            std::process::abort()
+        };
+        assert!(
+            format!("{diagnostics:?}").contains("matrix e TRS"),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn scene_default_usa_primeira_e_scene_presente_exige_indice_valido() {
+    let mut document = triangle_document();
+    document["nodes"] = json!([{"mesh": 0}, {"mesh": 0}]);
+    document["scenes"] = json!([
+        {"nodes": [0]},
+        {"nodes": [1]}
+    ]);
+    // Campo ausente: a primeira cena é o default glTF.
+    document
+        .as_object_mut()
+        .unwrap_or_else(|| std::process::abort())
+        .remove("scene");
+    let bytes = document_bytes(&document);
+    let imported = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+    assert!(
+        imported.is_ok(),
+        "default ausente deveria selecionar scenes[0]: {imported:?}"
+    );
+    let Ok(asset) = imported else { return };
+    assert_eq!(asset.scene_roots, vec![0]);
+
+    // Campo presente precisa ser um índice inteiro não-negativo e dentro
+    // do array; nenhum tipo inválido pode cair silenciosamente em scene 0.
+    for invalid_scene in [
+        json!("1"),
+        json!(-1),
+        json!(1.5),
+        json!(2),
+        json!(u64::MAX),
+        Value::Null,
+    ] {
+        let mut invalid_document = document.clone();
+        invalid_document["scene"] = invalid_scene;
+        let bytes = document_bytes(&invalid_document);
+        let result = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+        assert!(
+            result.is_err(),
+            "scene inválida foi aceita: {:?}",
+            invalid_document["scene"]
+        );
+        let Err(diagnostics) = result else { return };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.json_pointer.as_deref() == Some("/scene")),
+            "diagnóstico de /scene ausente: {diagnostics:?}"
+        );
+    }
+
+    // A própria declaração scenes também não pode ser ignorada se tiver
+    // um tipo diferente de array.
+    let mut malformed_scenes = document;
+    malformed_scenes["scenes"] = json!({"nodes": [0]});
+    let bytes = document_bytes(&malformed_scenes);
+    let result = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+    assert!(result.is_err(), "scenes não-array foi aceita");
+    let Err(diagnostics) = result else { return };
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.json_pointer.as_deref() == Some("/scenes")),
+        "diagnóstico de /scenes ausente: {diagnostics:?}"
+    );
+}

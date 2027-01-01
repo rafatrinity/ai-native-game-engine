@@ -45,7 +45,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 4;
+pub const IMPORTER_VERSION: u32 = 5;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -247,6 +247,20 @@ pub struct Mesh {
     pub primitives: Vec<Primitive>,
 }
 
+/// Nó importado (`nodes[]`): transform local afim 3x4 (linhas),
+/// composto de TRS ou `matrix` na importação.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// Índice em [`ImportedAsset::meshes`], se o nó desenha mesh.
+    pub mesh: Option<usize>,
+    /// Filhos (`nodes[]`), na ordem declarada.
+    pub children: Vec<usize>,
+    /// Transform local: linhas `[a b c tx]`, `[d e f ty]`, `[g h i tz]`.
+    pub transform: [[f64; 4]; 3],
+}
+
 /// Dependência externa resolvida (buffer `.bin` ou imagem), endereçada
 /// pelo SHA-256 dos bytes efetivamente usados.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +296,13 @@ pub struct ImportedAsset {
     /// decodificado; JPEG/KTX2 como estado explícito.
     #[serde(default)]
     pub textures: Vec<Texture>,
+    /// Nós importados na ordem de `nodes[]` (fatia 8 da #147).
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    /// Raízes da cena default (`scene` ou primeira cena). Vazio sem
+    /// `nodes`/`scenes`: render legado desenha todas as meshes.
+    #[serde(default)]
+    pub scene_roots: Vec<usize>,
 }
 
 /// Importador glTF com a identidade de toolchain/target exigida pelo
@@ -393,6 +414,7 @@ impl GltfImporter {
         let materials = decode_materials(&prepared.document);
         let textures = decode_textures(&prepared)?;
         let meshes = decode_meshes(&prepared)?;
+        let (nodes, scene_roots) = decode_nodes(&prepared.document);
         Ok(ImportedAsset {
             content_hash: prepared.content_hash,
             provenance: prepared.provenance,
@@ -401,6 +423,8 @@ impl GltfImporter {
             materials,
             ktx2_textures: prepared.ktx2_textures,
             textures,
+            nodes,
+            scene_roots,
         })
     }
 }
@@ -1265,6 +1289,145 @@ fn push_diag(
     out.push(diag(code, source_path, Some(pointer), message, suggestion));
 }
 
+fn number_array<const N: usize>(value: Option<&Value>) -> Option<[f64; N]> {
+    let items = value?.as_array()?;
+    if items.len() != N {
+        return None;
+    }
+    let mut out = [0.0; N];
+    for (i, item) in items.iter().enumerate() {
+        out[i] = item.as_f64().filter(|v| v.is_finite())?;
+    }
+    Some(out)
+}
+
+/// Transform local do nó como matriz afim 3x4 (linhas), ou `None` se
+/// TRS/`matrix` fora do contrato (forma, finito, quaternion, última
+/// linha da matrix, determinante > 0).
+fn node_transform(node: &Value) -> Option<[[f64; 4]; 3]> {
+    let matrix = if let Some(raw) = node.get("matrix") {
+        let m = number_array::<16>(Some(raw))?;
+        if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+            return None;
+        }
+        // glTF: column-major.
+        [
+            [m[0], m[4], m[8], m[12]],
+            [m[1], m[5], m[9], m[13]],
+            [m[2], m[6], m[10], m[14]],
+        ]
+    } else {
+        let t = match node.get("translation") {
+            None => [0.0; 3],
+            Some(v) => number_array::<3>(Some(v))?,
+        };
+        let scale = match node.get("scale") {
+            None => [1.0; 3],
+            Some(v) => number_array::<3>(Some(v))?,
+        };
+        let q = match node.get("rotation") {
+            None => [0.0, 0.0, 0.0, 1.0],
+            Some(v) => number_array::<4>(Some(v))?,
+        };
+        let len = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !len.is_finite() || len <= 0.0 {
+            return None;
+        }
+        let [x, y, z, w] = q.map(|v| v / len);
+        let r = [
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - z * w),
+                2.0 * (x * z + y * w),
+            ],
+            [
+                2.0 * (x * y + z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - x * w),
+            ],
+            [
+                2.0 * (x * z - y * w),
+                2.0 * (y * z + x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ];
+        let mut out = [[0.0; 4]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = r[i][j] * scale[j];
+            }
+            out[i][3] = t[i];
+        }
+        out
+    };
+    let det = matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+        - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+        + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+    (matrix.iter().flatten().all(|v| v.is_finite()) && det.is_finite() && det > 0.0)
+        .then_some(matrix)
+}
+
+fn decode_nodes(document: &Value) -> (Vec<Node>, Vec<usize>) {
+    let Some(declared) = as_array(document, "nodes") else {
+        return (Vec::new(), Vec::new());
+    };
+    let nodes: Vec<Node> = declared
+        .iter()
+        .map(|node| Node {
+            name: node.get("name").and_then(Value::as_str).map(str::to_string),
+            mesh: node
+                .get("mesh")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok()),
+            children: node
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // Validação já reprovou transform inválido antes do decode.
+            transform: node_transform(node).unwrap_or([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ]),
+        })
+        .collect();
+    let scene_index = document
+        .get("scene")
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+        .unwrap_or(0);
+    let roots = match as_array(document, "scenes") {
+        Some(scenes) => scenes
+            .get(scene_index)
+            .and_then(|s| s.get("nodes"))
+            .and_then(Value::as_array)
+            .map(|r| {
+                r.iter()
+                    .filter_map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        // Sem scenes: raízes são nós sem pai.
+        None => {
+            let mut child = vec![false; nodes.len()];
+            for node in &nodes {
+                for c in &node.children {
+                    if *c < child.len() {
+                        child[*c] = true;
+                    }
+                }
+            }
+            (0..nodes.len()).filter(|i| !child[*i]).collect()
+        }
+    };
+    (nodes, roots)
+}
+
 /// Validação estrutural e de referências do documento inteiro.
 /// Coleta todos os diagnósticos (não para no primeiro).
 fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -> Vec<Diagnostic> {
@@ -1383,7 +1546,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         pointer: String,
     ) {
         match value.and_then(Value::as_u64) {
-            Some(index) if (index as usize) < target_len => {}
+            Some(index) if usize::try_from(index).is_ok_and(|index| index < target_len) => {}
             Some(index) => out.push(diag(
                 "ASSET_INVALID_REFERENCE",
                 source_path,
@@ -1867,6 +2030,19 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
 
     // scenes/nodes: referências e ciclo na hierarquia.
+    if document
+        .get("scenes")
+        .is_some_and(|value| !value.is_array())
+    {
+        push_diag(
+            &mut out,
+            source_path,
+            "ASSET_INVALID_DOCUMENT",
+            "/scenes".into(),
+            "scenes deve ser array".into(),
+            Some("Declare scenes como uma lista de cenas glTF.".into()),
+        );
+    }
     if let Some(scene) = document.get("scene") {
         let scenes_len = array_len(document, "scenes");
         check_ref(
@@ -1880,6 +2056,16 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
     if let Some(scenes) = as_array(document, "scenes") {
         for (index, scene) in scenes.iter().enumerate() {
+            if scene.get("nodes").is_some_and(|v| !v.is_array()) {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_DOCUMENT",
+                    format!("/scenes/{index}/nodes"),
+                    "nodes da cena deve ser array".into(),
+                    None,
+                );
+            }
             if let Some(nodes) = scene.get("nodes").and_then(Value::as_array) {
                 for (node_index, node) in nodes.iter().enumerate() {
                     check(
@@ -1914,6 +2100,19 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     Some("Use matrix ou translation/rotation/scale.".into()),
                 );
             }
+            if node_transform(node).is_none() {
+                push_diag(&mut out, source_path, "ASSET_INVALID_DOCUMENT", pointer.clone(), "transform do nó inválido (TRS/matrix finito, quaternion não-nulo, determinante > 0)".into(), None);
+            }
+            if node.get("children").is_some_and(|v| !v.is_array()) {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_DOCUMENT",
+                    format!("{pointer}/children"),
+                    "children deve ser array".into(),
+                    None,
+                );
+            }
             if let Some(children) = node.get("children").and_then(Value::as_array) {
                 for (child_index, child) in children.iter().enumerate() {
                     check(
@@ -1922,6 +2121,60 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         "nodes",
                         format!("{pointer}/children/{child_index}"),
                     );
+                }
+            }
+        }
+        // Pai único pertence à hierarquia children, não à associação
+        // de raízes: uma mesma raiz pode ser reutilizada por cenas distintas.
+        let mut child_parent = vec![false; nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for (ci, child) in children.iter().enumerate() {
+                    if let Some(child_index) = child
+                        .as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .filter(|i| *i < nodes.len())
+                    {
+                        if child_parent[child_index] {
+                            push_diag(
+                                &mut out,
+                                source_path,
+                                "ASSET_INVALID_DOCUMENT",
+                                format!("/nodes/{index}/children/{ci}"),
+                                "nó com mais de um pai".into(),
+                                None,
+                            );
+                        }
+                        child_parent[child_index] = true;
+                    }
+                }
+            }
+        }
+        // Cada cena mantém sua própria lista de raízes. Uma raiz não pode
+        // ser filha, nem aparecer duas vezes na mesma cena; pode, porém,
+        // aparecer em cenas diferentes.
+        if let Some(scenes) = as_array(document, "scenes") {
+            for (scene_index, scene) in scenes.iter().enumerate() {
+                let mut scene_roots = BTreeSet::new();
+                if let Some(roots) = scene.get("nodes").and_then(Value::as_array) {
+                    for (root_index, root) in roots.iter().enumerate() {
+                        if let Some(root_node) = root
+                            .as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|i| *i < nodes.len())
+                        {
+                            if child_parent[root_node] || !scene_roots.insert(root_node) {
+                                push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_DOCUMENT",
+                                    format!("/scenes/{scene_index}/nodes/{root_index}"),
+                                    "raiz de cena inválida, duplicada ou também declarada como filha".into(),
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

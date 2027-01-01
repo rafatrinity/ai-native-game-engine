@@ -3,8 +3,8 @@
 
 use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
 use engine_assets::{
-    AlphaMode, DecodedImage, FilterMode, ImportedAsset, Mesh, PbrMaterial, Primitive, Sampler,
-    Texture, TextureImage, TextureRef, WrapMode,
+    AlphaMode, DecodedImage, FilterMode, ImportedAsset, Mesh, Node, PbrMaterial, Primitive,
+    Sampler, Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
     render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
@@ -71,6 +71,8 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
         materials: vec![material],
         ktx2_textures: vec![],
         textures: vec![],
+        nodes: vec![],
+        scene_roots: vec![],
     }
 }
 
@@ -1292,4 +1294,203 @@ fn luzes_invalidas_e_perspectiva() {
     let lit = render_meshes_perspective_with_lights(&[draw], persp, &[base])
         .unwrap_or_else(|_| std::process::abort());
     assert!(center_pixel(&lit.frame)[0] > 100);
+}
+
+#[test]
+fn nos_gltf_deslocam_repetem_e_filtram_cena() {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let node = |mesh, children, tx| Node {
+        name: None,
+        mesh,
+        children,
+        transform: [
+            [1.0, 0.0, 0.0, tx],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+    // Pai desloca +0.5; filho mesh em -0.5 volta ao centro.
+    asset.nodes = vec![node(None, vec![1], 0.5), node(Some(0), vec![], -0.5)];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 2);
+    assert!(center_pixel(&out.frame)[0] > 100);
+    // Fora da cena: nada desenha.
+    asset.scene_roots = vec![];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    // Mesma mesh em 2 nós: desenha 2x.
+    asset.nodes = vec![node(Some(0), vec![], -0.5), node(Some(0), vec![], 0.5)];
+    asset.scene_roots = vec![0, 1];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 4);
+    // Ciclo/pai duplicado/transform inválido falham fechado.
+    asset.nodes[0].children = vec![1];
+    asset.nodes[1].children = vec![0];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_err());
+}
+
+#[test]
+fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let node = |mesh, children| Node {
+        name: None,
+        mesh,
+        children,
+        transform: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+    asset.nodes = vec![
+        node(Some(0), vec![]),
+        node(None, vec![2]),
+        node(None, vec![1]),
+    ];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_err());
+}
+
+#[test]
+fn nos_gltf_invalidos_falham_isoladamente() {
+    let node = |mesh, children, transform| Node {
+        name: None,
+        mesh,
+        children,
+        transform,
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let cases: Vec<Vec<Node>> = vec![
+        // Ciclo alcançável.
+        vec![node(None, vec![1], identity), node(None, vec![0], identity)],
+        // Pai duplicado.
+        vec![
+            node(None, vec![2], identity),
+            node(None, vec![2], identity),
+            node(Some(0), vec![], identity),
+        ],
+        // Transform NaN isolado (sem ciclo).
+        vec![node(
+            Some(0),
+            vec![],
+            [[f64::NAN, 0.0, 0.0, 0.0], identity[1], identity[2]],
+        )],
+        // Determinante zero.
+        vec![node(
+            Some(0),
+            vec![],
+            [[0.0, 0.0, 0.0, 0.0], identity[1], identity[2]],
+        )],
+        // Determinante negativo (espelho).
+        vec![node(
+            Some(0),
+            vec![],
+            [[-1.0, 0.0, 0.0, 0.0], identity[1], identity[2]],
+        )],
+    ];
+    for nodes in cases {
+        let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+        asset.scene_roots = (0..nodes.len()).collect();
+        asset.nodes = nodes;
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+        };
+        assert!(render_meshes_ortho(&[draw], view()).is_err());
+    }
+}
+
+#[test]
+fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
+    let red_pixels = |asset: &ImportedAsset| {
+        let draw = MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        out.frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] > 100)
+            .count()
+    };
+    let scaled = |factor: f64| {
+        let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+        asset.nodes = vec![Node {
+            name: None,
+            mesh: Some(0),
+            children: vec![],
+            transform: [
+                [factor, 0.0, 0.0, 0.0],
+                [0.0, factor, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        }];
+        asset.scene_roots = vec![0];
+        asset
+    };
+    assert!(red_pixels(&scaled(1.5)) > red_pixels(&scaled(0.5)) * 4);
+    // Pai rotaciona 90° em Z; filho desloca +0.75 em X local, que vira
+    // +0.75 em Y de mundo: centro vazio, topo pintado.
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.nodes = vec![
+        Node {
+            name: None,
+            mesh: None,
+            children: vec![1],
+            transform: [
+                [0.0, -1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        },
+        Node {
+            name: None,
+            mesh: Some(0),
+            children: vec![],
+            transform: [
+                [1.0, 0.0, 0.0, 0.75],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        },
+    ];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 2);
+    assert!(center_pixel(&out.frame)[0] <= 100);
+    let top = &out.frame.pixels[(4 * 32 + 16) * 4..(4 * 32 + 16) * 4 + 4];
+    assert!(top[0] > 100, "topo deveria estar pintado: {top:?}");
 }
