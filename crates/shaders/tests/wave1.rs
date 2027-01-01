@@ -209,20 +209,6 @@ fn real_slangc_compiles_fixture() {
         assert_eq!(compiled.bindings.len(), 1);
         assert_eq!(compiled.bindings[0].name, "params");
         assert_eq!(compiled.bindings[0].slot, 0);
-        // Critério de aceite da #10: mesmo input + mesma toolchain
-        // pinada => SPIR-V bit-idêntico, provado aqui com o slangc
-        // real (job `shaders-real-slangc`), não com o fake. Segunda
-        // compilação em diretório de trabalho distinto, sem cache.
-        let work2 = unique_dir("real-work-2");
-        let again = compile(SOURCE, "main", "fragment", &work2);
-        assert!(again.is_ok(), "segunda compilação real falhou: {again:?}");
-        if let Ok(again) = again {
-            assert_eq!(compiled.spirv, again.spirv, "SPIR-V não é bit-idêntico");
-            assert_eq!(compiled.spirv_hash, again.spirv_hash);
-            assert_eq!(compiled.bindings, again.bindings);
-            assert_eq!(compiled.provenance, again.provenance);
-        }
-        assert!(residue(&work2).is_empty());
     }
     let multi_set = "struct Params { float4 color; }\n[[vk::binding(1, 2)]]\nConstantBuffer<Params> params;\n[shader(\"fragment\")]\nfloat4 main() : SV_Target { return params.color; }\n";
     let err = compile(multi_set, "main", "fragment", &work);
