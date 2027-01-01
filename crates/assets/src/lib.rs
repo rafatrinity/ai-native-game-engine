@@ -1546,7 +1546,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         pointer: String,
     ) {
         match value.and_then(Value::as_u64) {
-            Some(index) if (index as usize) < target_len => {}
+            Some(index) if usize::try_from(index).map_or(false, |index| index < target_len) => {}
             Some(index) => out.push(diag(
                 "ASSET_INVALID_REFERENCE",
                 source_path,
