@@ -121,7 +121,7 @@ dinâmico×estático, gate visual por janela/canal e golden PNG em CPU.
 Contrato MCP v1 com 9 ferramentas declaradas e 9 implementadas
 (`project_validate`, `physics_step`, `scene_get`, `entity_list`,
 `scene_patch`, `shader_check`, `render_capture`, `regression_diff`,
-`export_build`) e nenhuma declarada sem implementação; ADRs 0001–0011.
+`export_build`) e nenhuma declarada sem implementação; ADRs 0001–0012.
 
 A política de fronteiras entre crates (arestas proibidas e isolamento do
 núcleo) tem fonte única em `architecture/crate-boundaries.json`, lida pelo

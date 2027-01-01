@@ -10,7 +10,7 @@
 > [!IMPORTANT]
 > **Status atual:** C0 e C1 fechados — loop vertical só-MCP provado (#69)
 > e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com
-> 12 crates implementadas (`engine-artifact`, `engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`, `engine-assets`), ADRs 0001–0011 e gates mecânicos de CI ativos.
+> 12 crates implementadas (`engine-artifact`, `engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`, `engine-assets`), ADRs 0001–0012 e gates mecânicos de CI ativos.
 > Contrato MCP v1 com 9 ferramentas declaradas, 9 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`, `render_capture`, `regression_diff`, `export_build`)
 > e nenhuma declarada sem implementação.
 > **Fonte da verdade:** esta Wiki é sincronizada automaticamente a partir de
@@ -117,7 +117,7 @@ Wiki:
 | [[Artefatos\|architecture-05-artifact-contract]] | `docs/architecture/05-artifact-contract.md` | Contrato de artefatos |
 | [[Shaders\|architecture-06-shaders-pipeline]] | `docs/architecture/06-shaders-pipeline.md` | Pipeline de shaders Slang |
 | [[Gate visual\|architecture-07-visual-gate]] | `docs/architecture/07-visual-gate.md` | Gate visual e golden frame do C1 |
-| ADRs (na barra lateral, prefixo `adr-`) | `docs/adr/` | Registros de Decisão Arquitetural 0001–0011 |
+| ADRs (na barra lateral, prefixo `adr-`) | `docs/adr/` | Registros de Decisão Arquitetural 0001–0012 |
 | [[Processo Scrum e fluxo no GitHub\|process-scrum-and-github-workflow]] | `docs/process/scrum-and-github-workflow.md` | Scrum, Milestones, Labels, Projects e DoD |
 
 ---

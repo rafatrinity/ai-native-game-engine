@@ -55,8 +55,8 @@ a6b782b9c375d2764625e811bfa09fde5737393c8ebfc81fcac52d0a0e7b6c06  schemas/mcp/v1
 5c33d7e173d85e3e23d43f570a44cf1cdd8b815b1836c0a8c3e6dc2425b96c5d  schemas/mcp/v1/fixtures/valid/scene-patch.response.json
 08f68e019bf5c8a29a17995d31dc0df10c61625faf917c08b626ff6ec5152c36  schemas/mcp/v1/fixtures/valid/shader-check.request.json
 cf56a003cb65ab4d13346c1dca24a6d1d15aa60a8564b96968d6b5f9d31b8518  schemas/mcp/v1/fixtures/valid/shader-check.response.json
-5659684b7cd1882bda60881536d959b46582d0699980147e37d0999bed2c8fdd  schemas/mcp/v1/physics-step.request.schema.json
-df66a693b935326ac77c81e33f5cc31ba3f2d99fbe89ae7c55399d2950a80e3f  schemas/mcp/v1/physics-step.response.schema.json
+b1d291f8eac0f9ab2c33aa1a1456a63f4228945d545dd8420613b4f244481415  schemas/mcp/v1/physics-step.request.schema.json
+89f0bb0e2c21c90b42e24f07e266cb34fd0b627af7976aaf948f5f65047f62d1  schemas/mcp/v1/physics-step.response.schema.json
 8bf31cc0f48a76f444f53280d5e37fb7f4ed9e06ea2e6c0605176109af3fcdd8  schemas/mcp/v1/project-validate.request.schema.json
 030213c780435aea3d23df61e77f9f077dbdc5c153ead45797a8519047904aff  schemas/mcp/v1/project-validate.response.schema.json
 6c55762d2ac442636439219eeee685ce52fba3c903bbd8d39d2a4a29d7785c33  schemas/mcp/v1/regression-diff.request.schema.json

@@ -24,7 +24,7 @@
     },
     "simulation_result_hash": {
       "$ref": "common.schema.json#/$defs/irHash",
-      "description": "Hash composto versionado da execução (ADR 0010): mundo + ir_hash + cena + rotações + parâmetros (seed, dt, ticks solicitado e simulado, substeps, gravidade). Com script na cena, composto simulation-result-v2 acrescenta identidade do artefato (script_module/script_hash) e inputs canônicos."
+      "description": "Hash composto versionado da execução (ADR 0010): mundo + ir_hash + cena + rotações + parâmetros (seed, dt, ticks solicitado e simulado, substeps, gravidade). Com script na cena, composto simulation-result-v2 acrescenta identidade do artefato (script_module/script_hash) e inputs canônicos. Com script_reload, composto simulation-result-v3 acrescenta candidato, ponto e desfecho da tentativa (ADR 0012)."
     },
     "script_module": {
       "type": "string",
@@ -33,6 +33,27 @@
     "script_hash": {
       "$ref": "common.schema.json#/$defs/irHash",
       "description": "sha256 dos bytes do módulo WASM executado; identidade do artefato no composto simulation-result-v2 (ADR 0010)."
+    },
+    "script_reload_module": {
+      "type": "string",
+      "description": "Módulo candidato do hot-reload pedido, presente só quando script_reload foi enviado."
+    },
+    "script_reload_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "sha256 dos bytes do candidato; entra no composto simulation-result-v3 (ADR 0012)."
+    },
+    "script_reload_after_ticks": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Ponto da simulação em que o reload foi agendado."
+    },
+    "script_reload_attempted": {
+      "type": "boolean",
+      "description": "Se o ponto de reload foi alcançado e a troca foi tentada (false em halt não-finito anterior)."
+    },
+    "script_reload_applied": {
+      "type": "boolean",
+      "description": "Se o candidato substituiu o módulo anterior; false mantém o anterior ativo."
     },
     "ticks_simulated": {
       "type": "integer",

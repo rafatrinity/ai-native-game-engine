@@ -358,7 +358,7 @@ fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
 pub fn list_tools() -> Value {
     json!({"tools":[
         {"name":"project_validate","description":"Carrega e valida os documentos IR v1 de um projeto local.","inputSchema":serde_json::from_str::<Value>(PROJECT_REQUEST).unwrap_or(Value::Null)},
-        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações; cena com componente script executa o módulo WASM pelo runtime (simulation-result-v2).","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)},
+        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações; cena com componente script executa o módulo WASM pelo runtime (simulation-result-v2; script_reload opcional pré-visualiza hot-reload transacional, simulation-result-v3).","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_get","description":"Lê uma cena validada com entidades, revisão global e hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SCENE_GET_REQUEST).unwrap_or(Value::Null)},
         {"name":"entity_list","description":"Lista resumidamente as entidades de uma cena validada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(ENTITY_LIST_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)},
@@ -1310,18 +1310,40 @@ struct SceneScript {
     hash: String,
 }
 
+/// Pedido de hot-reload já lido/identificado: candidato + ponto da
+/// simulação em que a troca transacional é tentada (ADR 0012).
+struct ScriptReload {
+    script: SceneScript,
+    after_ticks: u64,
+}
+
 /// Lê o módulo `.wasm` contido na raiz do projeto: caminho relativo,
 /// sem `..`/backslash, symlink em qualquer componente recusado e
 /// leitura limitada a [`MAX_SCRIPT_MODULE_BYTES`] (mesma postura do
 /// `shader_check`). Ausente é erro estruturado nomeando o módulo.
 fn read_script_module(root: &Path, module: &str) -> Result<Vec<u8>, ToolError> {
     let unsafe_path = |detail: &str| {
-        ToolError::new(
+        let error = ToolError::new(
             "PHYSICS_SCRIPT_PATH_UNSAFE",
             format!("Módulo de script inseguro ({detail}): {module}"),
             Some("Use um caminho relativo .wasm dentro do projeto, sem '..' e sem symlink."),
-        )
-        .file(module.to_owned())
+        );
+        // `file` do erro MCP é relativePath: caminho com traversal/
+        // absoluto/backslash não pode ir no campo sem quebrar o schema
+        // de erro; ele já vai nomeado na mensagem.
+        let relative = Path::new(module);
+        if module.contains('\\')
+            || relative.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            error
+        } else {
+            error.file(module.to_owned())
+        }
     };
     let relative = Path::new(module);
     if module.is_empty()
@@ -1350,8 +1372,8 @@ fn read_script_module(root: &Path, module: &str) -> Result<Vec<u8>, ToolError> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ToolError::new(
                     "PHYSICS_SCRIPT_NOT_FOUND",
-                    format!("Script '{module}' referenciado pela cena não encontrado no projeto."),
-                    Some("Inclua o módulo .wasm no caminho declarado ou corrija o componente script."),
+                    format!("Script '{module}' não encontrado no projeto."),
+                    Some("Inclua o módulo .wasm no caminho declarado ou corrija o caminho."),
                 )
                 .file(module.to_owned()));
             }
@@ -1457,6 +1479,7 @@ struct ScriptStep<'a> {
     rotations: &'a BTreeMap<String, Value>,
     warnings: Vec<Value>,
     script: SceneScript,
+    reload: Option<ScriptReload>,
     parameters: SimulationParameters,
     deadline: &'a Deadline,
 }
@@ -1471,6 +1494,7 @@ fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
         rotations,
         warnings,
         script,
+        reload,
         parameters,
         deadline,
     } = step;
@@ -1517,19 +1541,72 @@ fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
     runtime.attach_script(&script.wasm).map_err(runtime_error)?;
     let mut ticks_simulated = 0_u64;
     let mut nan_detected = false;
+    let mut reload_attempted = false;
+    let mut reload_applied = false;
+    let mut reload_diagnostics: Vec<Value> = Vec::new();
+    // Hot-reload como evento explícito da execução (ADR 0012): sem
+    // sessão escondida, a chamada segue pura/idempotente. Candidato
+    // inválido mantém o módulo anterior ativo (rollback do runtime) e
+    // vira diagnóstico; os ticks restantes executam com o anterior.
+    fn attempt_reload(
+        runtime: &mut engine_runtime::Runtime,
+        reload: &ScriptReload,
+        deadline: &Deadline,
+    ) -> Result<(bool, Option<Value>), ToolError> {
+        deadline.check()?;
+        let outcome = match runtime.reload_script(&reload.script.wasm) {
+            Ok(()) => (true, None),
+            Err(error) => (
+                false,
+                Some(json!({
+                    "code": "PHYSICS_SCRIPT_RELOAD_FAILED", "severity": "error",
+                    "file": reload.script.module, "line": null,
+                    "json_pointer": "/script_reload/module",
+                    "message": format!(
+                        "Hot-reload recusado; módulo anterior permanece ativo. {}: {}",
+                        error.code(),
+                        error.message()
+                    ),
+                    "suggestion": "Corrija o candidato (ABI/imports/região de estado) e repita; nada foi persistido.",
+                    "retryable": false
+                })),
+            ),
+        };
+        deadline.check()?;
+        Ok(outcome)
+    }
     for _ in 0..parameters.ticks_requested {
+        if let Some(reload) = &reload {
+            if !reload_attempted && ticks_simulated == reload.after_ticks {
+                reload_attempted = true;
+                let (applied, diagnostic) = attempt_reload(&mut runtime, reload, deadline)?;
+                reload_applied = applied;
+                reload_diagnostics.extend(diagnostic);
+            }
+        }
         deadline.check()?;
         match runtime.step() {
             Ok(_) => ticks_simulated += 1,
             Err(engine_runtime::RuntimeError::NonFiniteState) => {
                 // Tick não confirmado pelo runtime: o estado devolvido
-                // é o último confirmado, com halt declarado.
+                // é o último confirmado, com halt declarado. Se o halt
+                // veio antes do ponto de reload, ele não é tentado.
                 nan_detected = true;
                 break;
             }
             Err(error) => return Err(runtime_error(error)),
         }
         deadline.check()?;
+    }
+    if !nan_detected {
+        if let Some(reload) = &reload {
+            if !reload_attempted && ticks_simulated == reload.after_ticks {
+                reload_attempted = true;
+                let (applied, diagnostic) = attempt_reload(&mut runtime, reload, deadline)?;
+                reload_applied = applied;
+                reload_diagnostics.extend(diagnostic);
+            }
+        }
     }
     let entities: Vec<Value> = runtime
         .render_snapshot()
@@ -1550,7 +1627,7 @@ fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
     append_canonical_rotations(&mut hash_input, rotations)?;
     let state_hash = sha256_prefixed(&hash_input);
     let world_state_hash = runtime.state_hash();
-    let simulation_result_hash = simulation_result_hash_v2(&SimulationResultV2 {
+    let simulation_result = SimulationResultV2 {
         canonical_world: &canonical,
         ir_hash: &ir_hash,
         scene_id,
@@ -1562,7 +1639,13 @@ fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
         substeps: config.substeps,
         gravity: config.gravity,
         script: &script,
-    })?;
+    };
+    let simulation_result_hash = match &reload {
+        Some(reload) => {
+            simulation_result_hash_v3(&simulation_result, reload, reload_attempted, reload_applied)?
+        }
+        None => simulation_result_hash_v2(&simulation_result)?,
+    };
     let mut diagnostics: Vec<Value> = Vec::new();
     if nan_detected {
         diagnostics.push(json!({
@@ -1572,6 +1655,7 @@ fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
             "suggestion": "Reduza dt ou corrija o estado inicial do corpo.", "retryable": false
         }));
     }
+    diagnostics.extend(reload_diagnostics);
     diagnostics.extend(warnings);
     let mut response = json!({
         "state_hash": state_hash, "world_state_hash": world_state_hash,
@@ -1580,6 +1664,13 @@ fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
         "ticks_simulated": ticks_simulated, "nan_detected": nan_detected,
         "diagnostics": diagnostics
     });
+    if let Some(reload) = &reload {
+        response["script_reload_module"] = json!(reload.script.module);
+        response["script_reload_hash"] = json!(reload.script.hash);
+        response["script_reload_after_ticks"] = json!(reload.after_ticks);
+        response["script_reload_attempted"] = json!(reload_attempted);
+        response["script_reload_applied"] = json!(reload_applied);
+    }
     if !nan_detected {
         response["entities"] = json!(entities);
     }
@@ -1642,6 +1733,39 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
         )
         .pointer("/ticks"));
     }
+    let reload_request = match request.get("script_reload") {
+        None => None,
+        Some(value) => {
+            let module = value.get("module").and_then(Value::as_str).ok_or_else(|| {
+                ToolError::new(
+                    "PHYSICS_SCRIPT_RELOAD_INVALID",
+                    "script_reload.module ausente.",
+                    Some("Informe o caminho relativo do candidato .wasm."),
+                )
+                .pointer("/script_reload/module")
+            })?;
+            let after_ticks = value
+                .get("after_ticks")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "PHYSICS_SCRIPT_RELOAD_INVALID_TICK",
+                        "script_reload.after_ticks deve ser inteiro não negativo.",
+                        None,
+                    )
+                    .pointer("/script_reload/after_ticks")
+                })?;
+            if after_ticks > ticks {
+                return Err(ToolError::new(
+                    "PHYSICS_SCRIPT_RELOAD_INVALID_TICK",
+                    format!("script_reload.after_ticks ({after_ticks}) excede ticks ({ticks})."),
+                    Some("Use after_ticks entre 0 e ticks, inclusive."),
+                )
+                .pointer("/script_reload/after_ticks"));
+            }
+            Some((module.to_owned(), after_ticks))
+        }
+    };
     deadline.check()?;
     if request
         .get("inputs")
@@ -1704,7 +1828,28 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
     let (mut world, rotations, warnings) = build_mcp_world(scene, scene_path, scene_id, &config)?;
     // Cena com script roda pelo motor de passo do runtime (ADR 0010);
     // sem script, o caminho e os hashes v1 abaixo ficam intactos.
-    if let Some(script) = scene_script(&loaded.root, scene, scene_path)? {
+    let scene_script = scene_script(&loaded.root, scene, scene_path)?;
+    if scene_script.is_none() && reload_request.is_some() {
+        return Err(ToolError::new(
+            "PHYSICS_SCRIPT_RELOAD_WITHOUT_SCRIPT",
+            "script_reload exige componente script na cena.",
+            Some("Adicione o componente script à cena ou omita script_reload."),
+        )
+        .file(scene_path.to_owned())
+        .pointer("/script_reload"));
+    }
+    if let Some(script) = scene_script {
+        let reload = match reload_request {
+            None => None,
+            Some((module, after_ticks)) => {
+                let wasm = read_script_module(&loaded.root, &module)?;
+                let hash = sha256_prefixed(&wasm);
+                Some(ScriptReload {
+                    script: SceneScript { module, wasm, hash },
+                    after_ticks,
+                })
+            }
+        };
         return physics_step_with_script(ScriptStep {
             loaded: &loaded,
             scene,
@@ -1714,6 +1859,7 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
             rotations: &rotations,
             warnings,
             script,
+            reload,
             parameters: SimulationParameters {
                 seed,
                 dt,
@@ -1932,6 +2078,52 @@ fn simulation_result_hash_v2(result: &SimulationResultV2<'_>) -> Result<String, 
     );
     append_framed_field(&mut input, "script", &script_bytes);
     append_framed_field(&mut input, "inputs", &[]);
+    Ok(sha256_prefixed(&input))
+}
+
+/// Versão do composto com hot-reload (ADR 0012).
+const SIMULATION_RESULT_HASH_VERSION_V3: &str = "simulation-result-v3";
+
+/// Composto `simulation-result-v3` (ADR 0012): campos da v2 na mesma
+/// ordem, mais `script_reload` (candidato, ponto e desfecho da
+/// tentativa, com framing interno). Só existe quando a request pede
+/// `script_reload`; sem ele, o composto segue v2 byte a byte.
+fn simulation_result_hash_v3(
+    result: &SimulationResultV2<'_>,
+    reload: &ScriptReload,
+    attempted: bool,
+    applied: bool,
+) -> Result<String, ToolError> {
+    let mut rotation_bytes = Vec::new();
+    append_canonical_rotations(&mut rotation_bytes, result.rotations)?;
+    let mut script_bytes = Vec::new();
+    append_framed_field(&mut script_bytes, "module", result.script.module.as_bytes());
+    append_framed_field(&mut script_bytes, "hash", result.script.hash.as_bytes());
+    let mut reload_bytes = Vec::new();
+    append_framed_field(&mut reload_bytes, "module", reload.script.module.as_bytes());
+    append_framed_field(&mut reload_bytes, "hash", reload.script.hash.as_bytes());
+    append_framed_field(
+        &mut reload_bytes,
+        "after_ticks",
+        &reload.after_ticks.to_be_bytes(),
+    );
+    append_framed_field(&mut reload_bytes, "attempted", &[u8::from(attempted)]);
+    append_framed_field(&mut reload_bytes, "applied", &[u8::from(applied)]);
+    let mut input = Vec::new();
+    input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION_V3.as_bytes());
+    input.push(0);
+    append_framed_field(&mut input, "world", result.canonical_world);
+    append_framed_field(&mut input, "ir_hash", result.ir_hash.as_bytes());
+    append_framed_field(&mut input, "scene_id", result.scene_id.as_bytes());
+    append_framed_field(&mut input, "rotations", &rotation_bytes);
+    append_framed_field(
+        &mut input,
+        "parameters",
+        &simulation_parameter_bytes(result.parameters, result.substeps, result.gravity),
+    );
+    append_framed_field(&mut input, "script", &script_bytes);
+    append_framed_field(&mut input, "inputs", &[]);
+    append_framed_field(&mut input, "script_reload", &reload_bytes);
     Ok(sha256_prefixed(&input))
 }
 
