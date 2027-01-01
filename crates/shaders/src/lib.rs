@@ -1129,11 +1129,32 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(RunError::Spawn)?;
+    // ETXTBSY (os error 26) é transitório por construção: o executável
+    // está aberto para escrita em algum processo — em testes paralelos,
+    // um `fork` de outra thread herda o fd de escrita do fake recém
+    // criado e o `exec` falha até o filho fechar os descritores. Retry
+    // curto e limitado (nunca além do teto da chamada) em vez de
+    // diagnóstico definitivo por uma janela de milissegundos.
+    let spawn_budget = timeout.min(Duration::from_secs(2));
+    let mut spawn_elapsed = Duration::ZERO;
+    let mut spawn_backoff = Duration::from_millis(5);
+    let mut child = loop {
+        match command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(e)
+                if cfg!(unix) && e.raw_os_error() == Some(26) && spawn_elapsed < spawn_budget =>
+            {
+                std::thread::sleep(spawn_backoff);
+                spawn_elapsed += spawn_backoff;
+                spawn_backoff = (spawn_backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(e) => return Err(RunError::Spawn(e)),
+        }
+    };
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
     let mut out_pipe = child.stdout.take();
@@ -3012,6 +3033,55 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(matches!(result, Err(RunError::Spawn(_))));
+    }
+
+    /// ETXTBSY (#116): executável aberto para escrita falha o `exec`
+    /// com os error 26 só enquanto o fd de escrita viver — em testes
+    /// paralelos um `fork` de outra thread herda esse fd do fake
+    /// recém-criado. O spawn deve retentar por janela curta em vez de
+    /// diagnóstico definitivo; ETXTBSY persistente segue erro.
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_retries_transient_etxtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("engine-shaders-etxtbsy-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let script = dir.join("slangc-fake");
+        assert!(std::fs::write(&script, "#!/bin/sh\necho ok\n").is_ok());
+        assert!(std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).is_ok());
+        // Segura o executável aberto para escrita: exec agora é ETXTBSY.
+        let writer = std::fs::OpenOptions::new().write(true).open(&script);
+        assert!(writer.is_ok());
+        if let Ok(writer) = writer {
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(writer);
+            });
+            let result = run_with_timeout(
+                &mut std::process::Command::new(&script),
+                Duration::from_secs(5),
+            );
+            assert!(closer.join().is_ok());
+            assert!(
+                matches!(&result, Ok(out) if out.success),
+                "ETXTBSY transitório devia retentar e suceder"
+            );
+        }
+        // Persistente além do orçamento de retry: erro estruturado,
+        // sem espera infinita.
+        let writer = std::fs::OpenOptions::new().write(true).open(&script);
+        assert!(writer.is_ok());
+        let result = run_with_timeout(
+            &mut std::process::Command::new(&script),
+            Duration::from_millis(120),
+        );
+        assert!(
+            matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
+            "ETXTBSY persistente devia seguir Spawn(26)"
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

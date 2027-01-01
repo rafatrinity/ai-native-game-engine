@@ -43,6 +43,13 @@ divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
 2. Roda `slangc -version` com timeout e exige a saída exatamente igual à versão pinada (após aparar as bordas; conter a pinada como substring, ex. `2026.210`, reprova);
    divergência é `SHADER_TOOLCHAIN_VERSION`.
 
+O spawn do `slangc` (verificação e compilação) retenta por janela
+curta e limitada quando o SO responde ETXTBSY (os error 26,
+executável aberto para escrita — janela transitória típica de `fork`
+concorrente herdando fd de escrita, #116); persistindo além do teto
+da chamada, segue diagnóstico estruturado. Nenhum outro erro de
+spawn é retentado.
+
 `verify_toolchain_at(path, expected_sha256, timeout)` faz a mesma
 conferência sem cache. `compile_with_toolchain` recebe executável e teto
 explícitos e não lê o ambiente (sem `SLANGC_SHA256`), mas compartilha o
