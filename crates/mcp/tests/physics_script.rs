@@ -64,6 +64,26 @@ impl Fixture {
             }),
         )
     }
+
+    fn physics_step_reload(
+        &self,
+        ticks: u64,
+        module: &str,
+        after_ticks: u64,
+    ) -> Result<Value, Value> {
+        dispatch_tool(
+            "physics_step",
+            json!({
+                "contract_version": 1,
+                "project_path": self.dir,
+                "scene_id": "main_hall",
+                "seed": 99,
+                "dt": 1.0 / 60.0,
+                "ticks": ticks,
+                "script_reload": {"module": module, "after_ticks": after_ticks}
+            }),
+        )
+    }
 }
 
 fn hero_x(response: &Value) -> Option<f64> {
@@ -287,4 +307,265 @@ fn script_symlink_is_refused() {
     let error = fixture.physics_step(5).err().unwrap_or(Value::Null);
     let _ = fs::remove_file(&outside);
     assert_eq!(error["code"], "PHYSICS_SCRIPT_PATH_UNSAFE", "{error}");
+}
+
+/// Guest com região declarada de 1 byte: incrementa o contador a cada
+/// tick e aplica impulso `contador * multiplier`. Trocar o multiplier
+/// muda o código sem mudar o layout da região.
+fn guest_counter_impulse(multiplier: i32) -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    // Tipos: 0=(i32,f64,f64,f64)->i32, 1=(i32)->i32, 2=()->i32.
+    section(
+        &mut out,
+        1,
+        &[
+            3, 0x60, 4, 0x7f, 0x7c, 0x7c, 0x7c, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f,
+        ],
+    );
+    let mut imports = vec![1];
+    name(&mut imports, "engine_v1");
+    name(&mut imports, "apply_impulse");
+    imports.extend_from_slice(&[0x00, 0]);
+    section(&mut out, 2, &imports);
+    section(&mut out, 3, &[3, 1, 2, 2]);
+    section(&mut out, 5, &[1, 0x00, 0x01]);
+    let mut exports = vec![4];
+    name(&mut exports, "on_tick");
+    exports.extend_from_slice(&[0x00, 1]);
+    name(&mut exports, "memory");
+    exports.extend_from_slice(&[0x02, 0]);
+    name(&mut exports, "engine_state_ptr");
+    exports.extend_from_slice(&[0x00, 2]);
+    name(&mut exports, "engine_state_len");
+    exports.extend_from_slice(&[0x00, 3]);
+    section(&mut out, 7, &exports);
+
+    let mut code = vec![
+        0x41, 0x00, // endereço da região
+        0x41, 0x00, 0x2d, 0x00, 0x00, // i32.load8_u [0]
+        0x41, 0x01, 0x6a, // contador += 1
+        0x22, 0x00, // tee local 0 (tick, reutilizado como scratch)
+        0x3a, 0x00, 0x00, // i32.store8 [0]
+        0x41, 0x00, // entidade 0
+        0x20, 0x00, // contador
+        0x41,
+    ];
+    // i32.const multiplier (LEB assinado; valores do teste são pequenos).
+    let mut value = multiplier;
+    loop {
+        let mut byte = u8::try_from(value & 0x7f).unwrap_or(0);
+        value >>= 7;
+        let sign = byte & 0x40 != 0;
+        if (value == 0 && !sign) || (value == -1 && sign) {
+            code.push(byte);
+            break;
+        }
+        byte |= 0x80;
+        code.push(byte);
+    }
+    code.extend_from_slice(&[0x6c, 0xb7]); // contador * multiplier -> f64
+    for _ in 0..2 {
+        code.push(0x44);
+        code.extend_from_slice(&0.0_f64.to_le_bytes());
+    }
+    code.extend_from_slice(&[0x10, 0x00, 0x1a, 0x41, 0x00]);
+    let mut bodies = vec![3];
+    leb(&mut bodies, u32::try_from(code.len() + 2).unwrap_or(0));
+    bodies.push(0);
+    bodies.extend_from_slice(&code);
+    bodies.push(0x0b);
+    bodies.extend_from_slice(&[4, 0, 0x41, 0x00, 0x0b]); // ptr -> 0
+    bodies.extend_from_slice(&[4, 0, 0x41, 0x01, 0x0b]); // len -> 1
+    section(&mut out, 10, &bodies);
+    out
+}
+
+#[test]
+fn physics_step_hot_reload_preserves_world_and_declared_state() {
+    let fixture = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    fixture.write("logic/hero.wasm", &guest_counter_impulse(1));
+    fixture.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+
+    let reloaded = fixture.physics_step_reload(4, "logic/hero-v2.wasm", 2);
+    assert!(reloaded.is_ok(), "{reloaded:?}");
+    let Ok(reloaded) = reloaded else { return };
+    assert_eq!(
+        fixture.physics_step_reload(4, "logic/hero-v2.wasm", 2).ok(),
+        Some(reloaded.clone()),
+        "repetição idempotente"
+    );
+    assert_eq!(reloaded["script_reload_module"], "logic/hero-v2.wasm");
+    assert_eq!(reloaded["script_reload_after_ticks"], 2);
+    assert_eq!(reloaded["script_reload_attempted"], true);
+    assert_eq!(reloaded["script_reload_applied"], true);
+    assert!(
+        reloaded["script_reload_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71),
+        "{reloaded}"
+    );
+
+    // Sem reload e candidato do zero são mundos diferentes: só o reload
+    // preserva contador=2 ao trocar o multiplier no meio.
+    let old_only = fixture.physics_step(4);
+    assert!(old_only.is_ok(), "{old_only:?}");
+    let Ok(old_only) = old_only else { return };
+    assert_ne!(reloaded["world_state_hash"], old_only["world_state_hash"]);
+    assert!(old_only.get("script_reload_module").is_none());
+
+    let fresh = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero-v2.wasm","entry":"on_tick"}"#,
+    ));
+    fresh.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+    let fresh = fresh.physics_step(4);
+    assert!(fresh.is_ok(), "{fresh:?}");
+    let Ok(fresh) = fresh else { return };
+    assert_ne!(reloaded["world_state_hash"], fresh["world_state_hash"]);
+
+    // Paridade com o Runtime direto na mesma sequência.
+    let scene_document: Value =
+        serde_json::from_str(&scene(r#",{"type":"script","module":"logic/hero.wasm"}"#))
+            .unwrap_or(Value::Null);
+    let entities: Vec<Entity> = scene_document["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entity| serde_json::from_value(entity.clone()).ok())
+        .collect();
+    let config = RuntimeWorldConfig::new(1.0 / 60.0, 99)
+        .with_gravity(Vec3::new(0.0, -9.81, 0.0))
+        .with_substeps(4);
+    let runtime = Runtime::new_with_config(Scene::from_entities(entities), config);
+    assert!(runtime.is_ok());
+    let Ok(mut runtime) = runtime else { return };
+    assert!(runtime.attach_script(&guest_counter_impulse(1)).is_ok());
+    for _ in 0..2 {
+        assert!(runtime.step().is_ok());
+    }
+    assert!(runtime.reload_script(&guest_counter_impulse(100)).is_ok());
+    for _ in 0..2 {
+        assert!(runtime.step().is_ok());
+    }
+    assert_eq!(reloaded["world_state_hash"], runtime.state_hash());
+}
+
+#[test]
+fn physics_step_failed_hot_reload_keeps_previous_module() {
+    let fixture = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    fixture.write("logic/hero.wasm", &guest_counter_impulse(1));
+    // Candidato sem região declarada: state_mismatch no reload.
+    fixture.write("logic/hero-v2.wasm", &guest_apply_impulse(100.0, false));
+
+    let reloaded = fixture.physics_step_reload(4, "logic/hero-v2.wasm", 2);
+    assert!(reloaded.is_ok(), "{reloaded:?}");
+    let Ok(reloaded) = reloaded else { return };
+    assert_eq!(reloaded["script_reload_attempted"], true);
+    assert_eq!(reloaded["script_reload_applied"], false);
+    assert!(
+        reloaded["diagnostics"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["code"] == "PHYSICS_SCRIPT_RELOAD_FAILED")
+        }),
+        "{reloaded}"
+    );
+
+    let old_only = fixture.physics_step(4);
+    assert!(old_only.is_ok(), "{old_only:?}");
+    let Ok(old_only) = old_only else { return };
+    assert_eq!(reloaded["world_state_hash"], old_only["world_state_hash"]);
+    assert_ne!(
+        reloaded["simulation_result_hash"], old_only["simulation_result_hash"],
+        "tentativa de reload entra no composto v3"
+    );
+}
+
+#[test]
+fn physics_step_hot_reload_negatives_are_structured() {
+    let plain = Fixture::new(&scene(""));
+    plain.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+    let error = plain
+        .physics_step_reload(4, "logic/hero-v2.wasm", 2)
+        .err()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        error["code"], "PHYSICS_SCRIPT_RELOAD_WITHOUT_SCRIPT",
+        "{error}"
+    );
+
+    let fixture = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    fixture.write("logic/hero.wasm", &guest_counter_impulse(1));
+    let error = fixture
+        .physics_step_reload(4, "logic/hero-v2.wasm", 5)
+        .err()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        error["code"], "PHYSICS_SCRIPT_RELOAD_INVALID_TICK",
+        "{error}"
+    );
+
+    let error = fixture
+        .physics_step_reload(4, "logic/missing.wasm", 2)
+        .err()
+        .unwrap_or(Value::Null);
+    assert_eq!(error["code"], "PHYSICS_SCRIPT_NOT_FOUND", "{error}");
+
+    let error = fixture
+        .physics_step_reload(4, "../outside.wasm", 2)
+        .err()
+        .unwrap_or(Value::Null);
+    assert_eq!(error["code"], "PHYSICS_SCRIPT_PATH_UNSAFE", "{error}");
+}
+
+#[test]
+fn physics_step_hot_reload_edges_and_halt_before_reload() {
+    let fixture = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    fixture.write("logic/hero.wasm", &guest_counter_impulse(1));
+    fixture.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+
+    // Reload no início e no fim da simulação também aplicam.
+    for after_ticks in [0, 4] {
+        let response = fixture.physics_step_reload(4, "logic/hero-v2.wasm", after_ticks);
+        assert!(response.is_ok(), "{response:?}");
+        let Ok(response) = response else { return };
+        assert_eq!(response["script_reload_attempted"], true, "{response}");
+        assert_eq!(response["script_reload_applied"], true, "{response}");
+        assert_eq!(response["script_reload_after_ticks"], after_ticks);
+    }
+
+    // Halt não-finito antes do ponto: reload não é tentado nem fingido.
+    let halt = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    halt.write("logic/hero.wasm", &guest_counter_impulse(1));
+    halt.write(
+        "world.physics.json",
+        br#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-1e308,0.0]},"tick":{"rate_hz":60,"substeps":4}}"#,
+    );
+    halt.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+    let response = dispatch_tool(
+        "physics_step",
+        json!({
+            "contract_version": 1,
+            "project_path": halt.dir,
+            "scene_id": "main_hall",
+            "seed": 99,
+            "dt": 10.0,
+            "ticks": 4,
+            "script_reload": {"module": "logic/hero-v2.wasm", "after_ticks": 2}
+        }),
+    );
+    assert!(response.is_ok(), "{response:?}");
+    let Ok(response) = response else { return };
+    assert_eq!(response["nan_detected"], true, "{response}");
+    assert_eq!(response["script_reload_attempted"], false, "{response}");
+    assert_eq!(response["script_reload_applied"], false, "{response}");
 }

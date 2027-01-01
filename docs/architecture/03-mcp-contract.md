@@ -509,10 +509,24 @@ o `simulation_result_hash` usa o composto `simulation-result-v2`:
 campos da v1 na mesma ordem + `script` (módulo + hash do artefato,
 com framing) + `inputs` canônicos (vazio nesta fatia; `inputs`
 não-vazio segue `PHYSICS_UNSUPPORTED_INPUT`). Sem script, caminho,
-resposta e composto v1 ficam byte a byte como estavam. Hot-reload
-como experiência do agente (trocar módulo entre chamadas com estado
-preservado) segue residual da #8 — cada chamada anexa o módulo do
-zero, como o player.
+resposta e composto v1 ficam byte a byte como estavam.
+
+Hot-reload como experiência do agente (ADR 0012, residual final da
+#8): request opcional `script_reload: {module, after_ticks}` declara
+um evento determinístico dentro da chamada — anexa o módulo da cena,
+executa `after_ticks`, tenta `reload_script(candidato)` preservando
+mundo e região de estado declarada e executa os ticks restantes, sem
+sessão escondida entre chamadas (a chamada segue pura/idempotente).
+Candidato inválido mantém o módulo anterior ativo, os ticks restantes
+executam com ele e a resposta traz diagnóstico
+`PHYSICS_SCRIPT_RELOAD_FAILED` com código/mensagem do runtime;
+halt não-finito antes do ponto declara
+`script_reload_attempted: false`. A resposta ganha
+`script_reload_module`/`script_reload_hash`/
+`script_reload_after_ticks`/`script_reload_attempted`/
+`script_reload_applied` e o composto vira `simulation-result-v3`
+(campos da v2 + `script_reload` com candidato, ponto e desfecho).
+Sem `script_reload`, composto v2 byte a byte como estava.
 
 ## Limites do servidor local (hardening, issue #67)
 

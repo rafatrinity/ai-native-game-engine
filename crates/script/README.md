@@ -5,8 +5,10 @@ hot-reload com preservação de estado e medição de reload, binding mínimo
 `engine_v1` (tick/posição/impulso) integrado ao runtime, bateria golden de
 determinismo e exposição no MCP: cena com componente `script` executa no
 `physics_step` pelo mesmo motor de passo do runtime (hash
-`simulation-result-v2`, ADR 0010). Hot-reload como experiência do agente
-ainda não existe. O ADR cita
+`simulation-result-v2`, ADR 0010), incluindo pré-visualização de
+hot-reload transacional via `script_reload` (hash
+`simulation-result-v3`, ADR 0012): candidato inválido mantém o módulo
+anterior ativo e vira diagnóstico estruturado. O ADR cita
 `crates/engine-script`; o diretório é `crates/script`, pela convenção do
 workspace.
 

@@ -64,6 +64,27 @@
     },
     "timeout_ms": {
       "$ref": "common.schema.json#/$defs/timeoutMs"
+    },
+    "script_reload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "module",
+        "after_ticks"
+      ],
+      "description": "Evento opcional de hot-reload determinístico: após after_ticks ticks com o módulo da cena, troca transacionalmente para module preservando mundo e região de estado declarada; candidato inválido mantém o módulo anterior e vira diagnóstico.",
+      "properties": {
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caminho relativo .wasm do candidato, contido na raiz do projeto."
+        },
+        "after_ticks": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Ticks executados com o módulo da cena antes da tentativa de reload; deve ser <= ticks."
+        }
+      }
     }
   }
 }

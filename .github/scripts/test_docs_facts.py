@@ -36,7 +36,7 @@ class DocsFactsTest(unittest.TestCase):
 
     def test_stale_adr_range_fails(self) -> None:
         errors = docs_facts.check_docs(
-            ROOT, mutated("docs/wiki/Home.md", "ADRs 0001–0011", "ADRs 0001–0009")
+            ROOT, mutated("docs/wiki/Home.md", "ADRs 0001–0012", "ADRs 0001–0009")
         )
         self.assertTrue(any("maior ADR declara 9" in e for e in errors), errors)
 
