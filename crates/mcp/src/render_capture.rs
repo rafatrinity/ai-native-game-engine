@@ -99,7 +99,7 @@ use engine_render::{
     MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError,
     SnapshotBody, SnapshotBodyKind,
 };
-use engine_scene::{AffineTransform, Component, Entity, LightKind, Scene};
+use engine_scene::{AffineTransform, Component as SceneComponent, Entity, LightKind, Scene};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -1427,7 +1427,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         let mut lights: Vec<MeshLight> = Vec::new();
         for entity in &scene_model.entities {
             for component in &entity.components {
-                if let Component::Light {
+                if let SceneComponent::Light {
                     kind,
                     color,
                     intensity,
@@ -1442,7 +1442,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                             .ok_or_else(|| {
                                 ToolError::new(
                                     "RENDER_HIERARCHY_INVALID",
-                                    format!("Hierarquia da luz '{}' inválida.", entity.id),
+                                    format!("Hierarquia da luz '{}' inválida.", entity.id.as_str()),
                                     Some("Corrija parent/transform."),
                                 )
                                 .file(scene_path.clone())
