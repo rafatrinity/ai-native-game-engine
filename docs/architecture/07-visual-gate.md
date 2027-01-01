@@ -205,3 +205,40 @@ e normal +Z, fundos por frame, heatmap perto mais quente que longe,
 ordem declarada invertida executando igual e determinismo byte a byte
 dos cinco frames. RT/PBR/glTF e GPU física continuam alvo futuro;
 nível de evidência continua lavapipe (nível 2).
+
+## Passes de debug no tier CPU (fatia da #48)
+
+`rasterize_debug_ortho(bodies, CpuDebugView)` produz
+`CpuDebugFrames { color, albedo, normal, depth }` do mesmo snapshot
+ortográfico do gate, sem GPU e sem a feature `vulkan` — o tier CPU
+não precisa do backend lavapipe só para diagnosticar. Convenções
+declaradas, espelhando o graph Vulkan onde a semântica coincide:
+
+- Oclusão por **depth test da face frontal** (`z + half_extents[2]`,
+  câmera em `+z`), não pela ordem de pintura do `rasterize_ortho`:
+  permutar a entrada não muda frame algum; empate exato de `z`
+  frontal fica com o último corpo (determinístico).
+- `color` e `albedo` coincidem byte a byte: o raster CPU não
+  sombreia, então a cor é o albedo. Fundo `BACKGROUND_RGBA`.
+- `normal` é a normal da face frontal `(0, 0, 1)` codificada
+  `[128, 128, 255]`, fundo preto.
+- `depth` é cinza (perto claro, fundo preto) sobre o intervalo
+  declarado em `CpuDebugView` (`depth_near_z > depth_far_z`, ambos
+  finitos; fora do intervalo grampa na codificação, o depth test usa
+  o `z` real). Intervalo inválido reprova `InvalidView`.
+- Variante `_cancellable` com o mesmo checkpoint cooperativo do
+  raster; sem cancelamento, saída byte a byte igual.
+
+Prova: `crates/render/tests/cpu_debug_passes.rs` (codificação
+albedo/normal/depth, oclusão independente de ordem, empate, grampo
+fora do intervalo, cena vazia, intervalo/corpo/vista inválidos
+fail-closed, cancelamento e determinismo). Nível de evidência: CPU.
+
+Limite honesto: é o AABB ortográfico do gate, não geometria real —
+normal é sempre a da face frontal e roughness/metallic/motion não
+têm produtor (sem dado no snapshot). Ligar estes passes ao
+`render_capture` do MCP (hoje diagnóstico `RENDER_PASS_NOT_SUPPORTED`
+para passes de debug) é fatia própria, porque muda comportamento
+coberto por testes existentes. **LPIPS continua fora**: a issue o
+condiciona a modelo pinado e nenhum peso/rede está pinado neste
+repo; nenhuma métrica é fingida no lugar.
