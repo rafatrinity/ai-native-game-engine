@@ -84,4 +84,6 @@ extrema) e aninhamento profundo, mais entradas degeneradas. Propriedades
 por iteração, no CI existente: nunca panic; `Err` sempre com diagnóstico
 estruturado; mesmo resultado em duas execuções; `Ok` implica validação
 limpa. Orçamento fixo de iterações por tipo — subir é decisão revisada.
-JSON-RPC/`scene_patch` são a fatia 3b; libFuzzer (nightly) não é usado.
+JSON-RPC/`scene_patch` têm o mesmo tratamento na fatia 3b
+(`crates/mcp/tests/fuzz_properties.rs`, ver
+`03-mcp-contract.md`); libFuzzer (nightly) não é usado.
