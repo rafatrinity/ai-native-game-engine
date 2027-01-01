@@ -252,40 +252,202 @@ pub fn shader_provenance(
 }
 
 /// Recusa arquivo externo que a identidade não capturaria: `#include`
-/// relativo (forma proibida continua `SHADER_INCLUDE_FORBIDDEN`, via
-/// `parse_include`) e `import` de módulo Slang no início da linha. A
-/// API atual compila só o texto da fonte num diretório único vazio, sem
-/// receber includes/módulos — qualquer um deles seria input real fora
-/// da proveniência. Mesma postura conservadora linha-a-linha da
-/// validação de includes existente (comentário de bloco com a diretiva
-/// no início da linha também recusa; nunca aceita em silêncio).
+/// relativo (forma proibida continua `SHADER_INCLUDE_FORBIDDEN`) e
+/// `import` de módulo Slang em qualquer posição. A API atual compila
+/// só o texto da fonte num diretório único vazio, sem receber
+/// includes/módulos — qualquer um deles seria input real fora da
+/// proveniência.
+///
+/// Fail-closed contra escape por sintaxe (B1): a fonte é tokenizada
+/// inteira — splices de linha (`\` + newline) são removidos,
+/// comentários e literais viram espaço (preservando `""` como marca de
+/// string) — e só então procura-se o token `import` e a diretiva
+/// `#include`, que comentário antes/depois, modificador
+/// (`__exported import`), `;` anterior ou quebra de linha não
+/// escondem. Construções que poderiam montar a palavra sem escrevê-la
+/// (colagem de tokens `##`, trigrafo `??=`, escape universal `\u`)
+/// também recusam, assim como comentário/string não terminados:
+/// fonte que não dá para tokenizar nunca é aceita em silêncio.
+/// `import` dentro de comentário/string ou como parte de identificador
+/// maior (`imported_value`) não é diretiva e não recusa.
 fn ensure_no_unresolved_external_files(source: &str) -> Result<(), ShaderDiagnostic> {
-    for line in source.lines() {
-        if let Some(target) = parse_include(line) {
-            let target = target?;
-            return Err(diag(
-                "SHADER_INCLUDE_UNRESOLVED",
-                format!(
-                    "#include \"{target}\" não resolvido: a API de compilação não recebe includes, então ele não entraria na proveniência (#49)"
-                ),
-            ));
-        }
-        let trimmed = line.trim_start();
-        if trimmed == "import"
-            || trimmed.starts_with("import ")
-            || trimmed.starts_with("import\t")
-            || trimmed.starts_with("import\"")
-        {
-            return Err(diag(
-                "SHADER_IMPORT_UNRESOLVED",
-                format!(
-                    "import de módulo não resolvido: a API de compilação não recebe módulos, então ele não entraria na proveniência (#49): {}",
-                    trimmed.trim()
-                ),
-            ));
+    let code = strip_comments_and_literals(source)?;
+    for (token, rest) in tokens(&code) {
+        match token {
+            "import" => {
+                return Err(diag(
+                    "SHADER_IMPORT_UNRESOLVED",
+                    "import de módulo não resolvido: a API de compilação não recebe módulos, então ele não entraria na proveniência (#49)"
+                        .to_owned(),
+                ));
+            }
+            "#" => {
+                let after = rest.trim_start();
+                if let Some(include_rest) = strip_word(after, "include") {
+                    let target = include_rest.trim_start();
+                    if target.starts_with("\"\"") {
+                        return Err(diag(
+                            "SHADER_INCLUDE_UNRESOLVED",
+                            "#include não resolvido: a API de compilação não recebe includes, então ele não entraria na proveniência (#49)"
+                                .to_owned(),
+                        ));
+                    }
+                    return Err(include_forbidden(
+                        "#include fora da forma \"...\" restrita à raiz",
+                    ));
+                }
+            }
+            "##" => {
+                return Err(diag(
+                    "SHADER_IMPORT_UNRESOLVED",
+                    "colagem de tokens pode montar import/#include sem escrevê-lo; recusado fail-closed (#49)"
+                        .to_owned(),
+                ));
+            }
+            "??" => {
+                return Err(include_forbidden(
+                    "trigrafo pode montar #include sem escrevê-lo; recusado fail-closed (#49)",
+                ));
+            }
+            _ if token.starts_with("\\u") || token.starts_with("\\U") => {
+                return Err(diag(
+                    "SHADER_IMPORT_UNRESOLVED",
+                    "escape universal pode montar import/#include sem escrevê-lo; recusado fail-closed (#49)"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// `word` no início de `text` como token inteiro (o caractere seguinte
+/// não é de identificador); devolve o resto.
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Tokens simples da fonte já limpa: identificadores, `#`, `##`, `??`,
+/// escapes `\u`/`\U` e `""` (marca de string); o resto é separador.
+/// Cada item traz o resto do texto após o token.
+fn tokens(code: &str) -> Vec<(&str, &str)> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        match bytes[i] {
+            b'#' if bytes.get(i + 1) == Some(&b'#') => i += 2,
+            b'?' if bytes.get(i + 1) == Some(&b'?') => i += 2,
+            b'#' => i += 1,
+            b'\\' if matches!(bytes.get(i + 1), Some(b'u' | b'U')) => i += 2,
+            b'"' if bytes.get(i + 1) == Some(&b'"') => i += 2,
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        out.push((&code[start..i], &code[i..]));
+    }
+    out
+}
+
+/// Remove splices de linha e substitui comentários e literais de
+/// string/char por espaço (string vira `""`), preservando newlines.
+/// Comentário de bloco ou string não terminados são erro
+/// (`SHADER_PROVENANCE_INVALID`): fail-closed.
+fn strip_comments_and_literals(source: &str) -> Result<String, ShaderDiagnostic> {
+    let spliced = source.replace("\\\r\n", "").replace("\\\n", "");
+    let chars: Vec<char> = spliced.chars().collect();
+    let mut out = String::with_capacity(spliced.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('/', Some('/')) => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            ('/', Some('*')) => {
+                let start = i;
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    if chars[i] == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                if i + 1 >= chars.len() {
+                    let _ = start;
+                    return Err(diag(
+                        "SHADER_PROVENANCE_INVALID",
+                        "comentário de bloco não terminado: fonte não tokenizável, recusada fail-closed (#49)"
+                            .to_owned(),
+                    ));
+                }
+                i += 2;
+                out.push(' ');
+            }
+            ('"', _) => {
+                i += 1;
+                loop {
+                    match chars.get(i) {
+                        None | Some('\n') => {
+                            return Err(diag(
+                                "SHADER_PROVENANCE_INVALID",
+                                "string não terminada: fonte não tokenizável, recusada fail-closed (#49)"
+                                    .to_owned(),
+                            ));
+                        }
+                        Some('\\') => i += 2,
+                        Some('"') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(_) => i += 1,
+                    }
+                }
+                out.push_str("\"\"");
+            }
+            ('\'', _) => {
+                // Literal de char curto ('a', '\n'); apóstrofo sem fecho
+                // próximo é separador comum, não erro.
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'\\') {
+                    j += 2;
+                } else if chars.get(j).is_some_and(|c| *c != '\n' && *c != '\'') {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'\'') {
+                    i = j + 1;
+                    out.push(' ');
+                } else {
+                    out.push('\'');
+                    i += 1;
+                }
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Confere bytes de tarball contra [`SLANG_TARBALL_SHA256`].
@@ -2424,5 +2586,72 @@ mod tests {
             &fake_toolchain("nao-e-hash"),
         );
         assert!(matches!(&err, Err(e) if e.code == "SHADER_PROVENANCE_INVALID"));
+    }
+
+    #[test]
+    fn provenance_import_include_cannot_escape_via_comments_or_syntax() {
+        let toolchain = fake_toolchain(&"a".repeat(64));
+        // B1: `import`/`#include` fora do início da linha, separados por
+        // comentário, splice de linha ou macro não podem escapar da
+        // recusa — seriam input externo fora da proveniência.
+        for source in [
+            "/*c*/ import helpers;\n",
+            "float4 x; import helpers;\n",
+            "__exported import helpers;\n",
+            "import/*c*/helpers;\n",
+            "import\nhelpers;\n",
+            "imp\\\nort helpers;\n",
+            "#define X import\nX helpers;\n",
+            "#define CAT(a,b) a##b\nCAT(imp,ort) helpers;\n",
+            "\\u0069mport helpers;\n",
+        ] {
+            let err = shader_provenance(source, "main", "fragment", &toolchain);
+            assert!(
+                matches!(&err, Err(e) if e.code == "SHADER_IMPORT_UNRESOLVED"),
+                "import escapou: {source:?} -> {err:?}"
+            );
+        }
+        for source in [
+            "/*c*/ #include \"common.slang\"\n",
+            "#/*c*/include \"common.slang\"\n",
+            "#include/*c*/\"common.slang\"\n",
+            "#inc\\\nlude \"common.slang\"\n",
+            "??=include \"common.slang\"\n",
+        ] {
+            let err = shader_provenance(source, "main", "fragment", &toolchain);
+            assert!(
+                matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_UNRESOLVED"
+                    || e.code == "SHADER_INCLUDE_FORBIDDEN"),
+                "include escapou: {source:?} -> {err:?}"
+            );
+        }
+        // Forma proibida continua proibida mesmo com comentário no meio.
+        let err = shader_provenance(
+            "#/*c*/include <common.slang>\n",
+            "main",
+            "fragment",
+            &toolchain,
+        );
+        assert!(matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+        // Não é import/include de verdade: comentário, string e
+        // identificador que apenas contém a palavra não recusam.
+        for source in [
+            "// import helpers;\nfloat4 main() : SV_Target { return 0; }\n",
+            "/* import helpers; #include \"x\" */\nfloat4 main() : SV_Target { return 0; }\n",
+            "float4 main() : SV_Target { return imported_value; }\n",
+        ] {
+            assert!(
+                shader_provenance(source, "main", "fragment", &toolchain).is_ok(),
+                "falso positivo: {source:?}"
+            );
+        }
+        // Comentário/string não terminados: fail-closed, nunca aceita
+        // sem conseguir tokenizar.
+        for source in ["/* import helpers;\n", "float4 x = \"import;\n"] {
+            assert!(
+                shader_provenance(source, "main", "fragment", &toolchain).is_err(),
+                "não tokenizável aceito: {source:?}"
+            );
+        }
     }
 }
