@@ -44,7 +44,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use engine_core::{
+use engine_artifact::{
     ArtifactContractError, ArtifactIdentity, ArtifactInputFile, ArtifactProvenance,
     ArtifactToolchain,
 };

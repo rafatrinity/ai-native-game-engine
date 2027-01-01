@@ -48,6 +48,16 @@
 //!   [`MAX_REFLECTION_BYTES`]), conferidos por tamanho antes da leitura
 //!   e por leitura limitada: SPIR-V/reflexão acima do teto é diagnóstico
 //!   estruturado, nunca alocação sem limite.
+//! - Proveniência (issue #49, fatia 3): todo [`CompiledShader`] carrega o
+//!   [`ArtifactProvenance`] validável da identidade exata que o produziu —
+//!   SHA-256 dos bytes da fonte, entry/stage em `options`, target `spirv`
+//!   e toolchain `slangc` na versão pinada com o checksum SHA-256 do
+//!   executável verificado. A API atual não recebe defines, includes nem
+//!   dependências de artefato, então `defines`/`includes`/`dependencies`
+//!   são vazios por construção — e fonte com `#include`/`import` não
+//!   resolvido (arquivo externo que a identidade não capturaria) falha
+//!   com diagnóstico estruturado em vez de compilar sem proveniência
+//!   completa. Ver [`shader_provenance`].
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -57,6 +67,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
+
+/// Tipos do contrato de artefatos (#49, `engine-artifact` — única
+/// dependência interna deste crate) que compõem
+/// [`CompiledShader::provenance`], reexportados para o consumidor
+/// nomear/validar o manifesto sem depender diretamente de
+/// `engine-artifact` (e sem a aresta proibida para `engine-core`).
+pub use engine_artifact::{
+    ArtifactContractError, ArtifactDependency, ArtifactIdentity, ArtifactInputFile,
+    ArtifactProvenance, ArtifactToolchain,
+};
 
 /// Versão pinada do Slang.
 pub const SLANG_VERSION: &str = "2026.21";
@@ -73,6 +93,12 @@ pub const MAX_SPIRV_BYTES: u64 = 16 * 1024 * 1024;
 /// Teto de bytes do JSON de reflexão: acima disso é diagnóstico
 /// `SHADER_REFLECTION_TOO_LARGE`, sem leitura integral nem parse.
 pub const MAX_REFLECTION_BYTES: u64 = 4 * 1024 * 1024;
+/// Nome do arquivo-fonte materializado no diretório de compilação; é o
+/// `source.path` da proveniência (a API recebe o texto da fonte, sem
+/// caminho de projeto, então o caminho honesto é o arquivo compilado).
+const SHADER_SOURCE_NAME: &str = "shader.slang";
+/// Target de compilação (`-target` do slangc) e `target` da proveniência.
+const SHADER_TARGET: &str = "spirv";
 
 /// Diagnóstico estruturado do pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +149,13 @@ pub struct CompiledShader {
     pub spirv_hash: String,
     /// Bindings refletidos, ordenados por slot.
     pub bindings: Vec<Binding>,
+    /// Proveniência validável (contrato #49) da identidade exata que
+    /// produziu este SPIR-V: fonte, entry/stage, target `spirv` e
+    /// toolchain `slangc` pinada com checksum do executável verificado.
+    /// Mudar qualquer um desses inputs muda o `artifact_hash`; o
+    /// consumidor valida com [`ArtifactProvenance::validate`] antes de
+    /// reutilizar o artefato (hash identifica, não autentica o emissor).
+    pub provenance: ArtifactProvenance,
 }
 
 /// Identidade conferida do executável `slangc`.
@@ -139,6 +172,119 @@ pub struct ToolchainIdentity {
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Monta a proveniência (#49) da compilação de `source` para
+/// `entry`/`stage` com a toolchain já verificada `toolchain` — a mesma
+/// identidade que [`CompiledShader::provenance`] carrega, exposta para o
+/// consumidor computar a chave de cache antes de compilar.
+///
+/// Identidade adotada (nada inventado, conforme a API atual):
+///
+/// | Campo | Valor |
+/// |---|---|
+/// | `source` | `shader.slang` (arquivo materializado) + SHA-256 dos bytes exatos de `source` |
+/// | `includes` | vazio — a API não recebe arquivos incluídos; fonte com `#include`/`import` falha (abaixo) |
+/// | `defines` | vazio — nenhum `-D` é passado ao slangc (`#define` no texto já está no hash da fonte) |
+/// | `toolchain` | `slangc`, versão pinada [`SLANG_VERSION`] e `sha256:` + checksum do executável verificado |
+/// | `target` | `spirv` (o `-target` efetivamente passado) |
+/// | `options` | `entry` e `stage` exatos; defaults do compilador são os da toolchain pinada/checksummada |
+/// | `dependencies` | vazio — nenhum artefato upstream com manifesto próprio participa |
+///
+/// # Errors
+/// `SHADER_INCLUDE_FORBIDDEN` para `#include` fora da forma restrita,
+/// `SHADER_INCLUDE_UNRESOLVED` para `#include "..."` relativo e
+/// `SHADER_IMPORT_UNRESOLVED` para `import` de módulo: a API atual não
+/// recebe esses arquivos, então eles não entrariam na identidade e a
+/// proveniência ficaria incompleta — compilar assim é recusado em vez
+/// de omiti-los. `SHADER_PROVENANCE_INVALID` para entry/stage vazios ou
+/// identidade rejeitada pelo contrato.
+pub fn shader_provenance(
+    source: &str,
+    entry: &str,
+    stage: &str,
+    toolchain: &ToolchainIdentity,
+) -> Result<ArtifactProvenance, ShaderDiagnostic> {
+    ensure_no_unresolved_external_files(source)?;
+    if !toolchain.version.contains(SLANG_VERSION) {
+        return Err(diag(
+            "SHADER_PROVENANCE_INVALID",
+            format!(
+                "toolchain não é a pinada {SLANG_VERSION} (versão conferida: {}); proveniência não declara versão não verificada",
+                toolchain.version
+            ),
+        ));
+    }
+    for (field, value) in [("entry", entry), ("stage", stage)] {
+        if value.trim().is_empty() {
+            return Err(diag(
+                "SHADER_PROVENANCE_INVALID",
+                format!("{field} vazio não entra na identidade do artefato"),
+            ));
+        }
+    }
+    let identity = ArtifactIdentity {
+        source: ArtifactInputFile {
+            path: SHADER_SOURCE_NAME.to_owned(),
+            sha256: format!("sha256:{}", sha256_hex(source.as_bytes())),
+        },
+        includes: Vec::new(),
+        defines: BTreeMap::new(),
+        toolchain: ArtifactToolchain {
+            name: "slangc".to_owned(),
+            version: SLANG_VERSION.to_owned(),
+            checksum: format!("sha256:{}", toolchain.sha256),
+        },
+        target: SHADER_TARGET.to_owned(),
+        options: BTreeMap::from([
+            ("entry".to_owned(), entry.to_owned()),
+            ("stage".to_owned(), stage.to_owned()),
+        ]),
+        dependencies: Vec::new(),
+    };
+    ArtifactProvenance::new(identity).map_err(|error| {
+        diag(
+            "SHADER_PROVENANCE_INVALID",
+            format!("identidade do shader rejeitada pelo contrato #49: {error}"),
+        )
+    })
+}
+
+/// Recusa arquivo externo que a identidade não capturaria: `#include`
+/// relativo (forma proibida continua `SHADER_INCLUDE_FORBIDDEN`, via
+/// `parse_include`) e `import` de módulo Slang no início da linha. A
+/// API atual compila só o texto da fonte num diretório único vazio, sem
+/// receber includes/módulos — qualquer um deles seria input real fora
+/// da proveniência. Mesma postura conservadora linha-a-linha da
+/// validação de includes existente (comentário de bloco com a diretiva
+/// no início da linha também recusa; nunca aceita em silêncio).
+fn ensure_no_unresolved_external_files(source: &str) -> Result<(), ShaderDiagnostic> {
+    for line in source.lines() {
+        if let Some(target) = parse_include(line) {
+            let target = target?;
+            return Err(diag(
+                "SHADER_INCLUDE_UNRESOLVED",
+                format!(
+                    "#include \"{target}\" não resolvido: a API de compilação não recebe includes, então ele não entraria na proveniência (#49)"
+                ),
+            ));
+        }
+        let trimmed = line.trim_start();
+        if trimmed == "import"
+            || trimmed.starts_with("import ")
+            || trimmed.starts_with("import\t")
+            || trimmed.starts_with("import\"")
+        {
+            return Err(diag(
+                "SHADER_IMPORT_UNRESOLVED",
+                format!(
+                    "import de módulo não resolvido: a API de compilação não recebe módulos, então ele não entraria na proveniência (#49): {}",
+                    trimmed.trim()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Confere bytes de tarball contra [`SLANG_TARBALL_SHA256`].
@@ -1021,14 +1167,19 @@ fn compile_verified(
     entry: &str,
     stage: &str,
     work_dir: &Path,
-    slangc_path: &Path,
+    toolchain: &ToolchainIdentity,
     budget: &Budget,
 ) -> Result<CompiledShader, ShaderDiagnostic> {
     std::fs::create_dir_all(work_dir)
         .map_err(|e| diag("SHADER_IO", format!("criar diretório de trabalho: {e}")))?;
     let run_dir = unique_run_dir(work_dir)?;
     validate_includes(source, &run_dir.0)?;
-    let src = run_dir.0.join("shader.slang");
+    // Proveniência montada antes de compilar, dos inputs exatos e da
+    // toolchain já verificada: include/import não resolvido ou
+    // entry/stage inválidos recusam sem executar o compilador, nunca
+    // produzem SPIR-V sem identidade completa (#49, fatia 3).
+    let provenance = shader_provenance(source, entry, stage, toolchain)?;
+    let src = run_dir.0.join(SHADER_SOURCE_NAME);
     let spv = run_dir.0.join("shader.spv");
     let refl = run_dir.0.join("reflection.json");
     std::fs::write(&src, source).map_err(|e| diag("SHADER_IO", e.to_string()))?;
@@ -1036,11 +1187,19 @@ fn compile_verified(
     // identidade e a preparação consumiram sai do mesmo orçamento.
     let timeout = budget.remaining_or_timeout("compilar")?;
     let output = run_with_timeout(
-        Command::new(slangc_path)
+        Command::new(&toolchain.path)
             .arg(&src)
             .arg("-I")
             .arg(&run_dir.0)
-            .args(["-target", "spirv", "-entry", entry, "-stage", stage, "-o"])
+            .args([
+                "-target",
+                SHADER_TARGET,
+                "-entry",
+                entry,
+                "-stage",
+                stage,
+                "-o",
+            ])
             .arg(&spv)
             .arg("-reflection-json")
             .arg(&refl),
@@ -1077,6 +1236,7 @@ fn compile_verified(
         spirv_hash: format!("sha256:{}", sha256_hex(&spirv)),
         spirv,
         bindings,
+        provenance,
     })
 }
 
@@ -1088,7 +1248,10 @@ fn compile_verified(
 /// `SHADER_TOOLCHAIN_MISSING`/`SHADER_TOOLCHAIN_NOT_EXECUTABLE`/
 /// `SHADER_TOOLCHAIN_SPAWN_FAILED`/`SHADER_TOOLCHAIN_VERSION`/
 /// `SHADER_TOOLCHAIN_CHECKSUM` na identidade, `SHADER_INCLUDE_FORBIDDEN`,
-/// `SHADER_COMPILE_TIMEOUT`, `SHADER_COMPILE_FAILED` com a saída do
+/// `SHADER_INCLUDE_UNRESOLVED`/`SHADER_IMPORT_UNRESOLVED` para arquivo
+/// externo que a proveniência não capturaria, `SHADER_PROVENANCE_INVALID`
+/// para entry/stage vazios, `SHADER_COMPILE_TIMEOUT`,
+/// `SHADER_COMPILE_FAILED` com a saída do
 /// compilador, `SHADER_SPIRV_TOO_LARGE`/`SHADER_REFLECTION_TOO_LARGE`
 /// acima dos tetos de saída, `SHADER_MULTIPLE_DESCRIPTOR_SETS`,
 /// `SHADER_REFLECTION_INVALID` se o JSON não parsear, `SHADER_IO`.
@@ -1121,7 +1284,7 @@ pub fn compile_with_timeout(
     let budget = Budget::new(timeout);
     let identity =
         verify_toolchain_with_timeout(budget.remaining_or_timeout("conferir a toolchain")?)?;
-    compile_verified(source, entry, stage, work_dir, &identity.path, &budget)
+    compile_verified(source, entry, stage, work_dir, &identity, &budget)
 }
 
 /// Como [`compile`], mas com executável e teto explícitos (sem ler o
@@ -1145,7 +1308,7 @@ pub fn compile_with_toolchain(
         None,
         budget.remaining_or_timeout("conferir a toolchain")?,
     )?;
-    compile_verified(source, entry, stage, work_dir, &identity.path, &budget)
+    compile_verified(source, entry, stage, work_dir, &identity, &budget)
 }
 
 /// Extrai bindings do JSON de reflexão do Slang.
@@ -1237,10 +1400,11 @@ pub fn validate_bindings(
 mod tests {
     use super::{
         compile_with_toolchain, parse_reflection, pick_kill, read_capped, read_output_capped,
-        resolve_path, run_with_timeout, spawn_diag, unique_run_dir, validate_bindings,
-        validate_includes, verify_cached, verify_tarball_sha256, wait_bounded, Binding, Budget,
-        RunError, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES,
-        MAX_REFLECTION_BYTES, MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256, SLANG_VERSION,
+        resolve_path, run_with_timeout, sha256_hex, shader_provenance, spawn_diag, unique_run_dir,
+        validate_bindings, validate_includes, verify_cached, verify_tarball_sha256, wait_bounded,
+        Binding, Budget, RunError, ToolchainIdentity, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES,
+        MAX_INCLUDE_TOTAL_BYTES, MAX_REFLECTION_BYTES, MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256,
+        SLANG_VERSION,
     };
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -2098,5 +2262,148 @@ mod tests {
             "sem permissão de execução não é ausência: {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_toolchain(sha256: &str) -> ToolchainIdentity {
+        ToolchainIdentity {
+            path: std::path::PathBuf::from("slangc-fake"),
+            version: SLANG_VERSION.to_owned(),
+            sha256: sha256.to_owned(),
+        }
+    }
+
+    #[test]
+    fn provenance_identity_is_exact_and_validates() {
+        // #49 fatia 3: identidade honesta da API atual — fonte exata,
+        // entry/stage, target spirv, toolchain pinada com checksum do
+        // executável; defines/includes/dependencies vazios.
+        let source = "float4 main() : SV_Target { return 0; }\n";
+        let toolchain = fake_toolchain(&"a".repeat(64));
+        let provenance = shader_provenance(source, "main", "fragment", &toolchain);
+        assert!(provenance.is_ok(), "proveniência recusada: {provenance:?}");
+        if let Ok(provenance) = provenance {
+            assert!(provenance.validate().is_ok());
+            let identity = &provenance.identity;
+            assert_eq!(identity.source.path, "shader.slang");
+            assert_eq!(
+                identity.source.sha256,
+                format!("sha256:{}", sha256_hex(source.as_bytes()))
+            );
+            assert!(identity.includes.is_empty());
+            assert!(identity.defines.is_empty());
+            assert!(identity.dependencies.is_empty());
+            assert_eq!(identity.toolchain.name, "slangc");
+            assert_eq!(identity.toolchain.version, SLANG_VERSION);
+            assert_eq!(
+                identity.toolchain.checksum,
+                format!("sha256:{}", "a".repeat(64))
+            );
+            assert_eq!(identity.target, "spirv");
+            assert_eq!(
+                identity.options.get("entry").map(String::as_str),
+                Some("main")
+            );
+            assert_eq!(
+                identity.options.get("stage").map(String::as_str),
+                Some("fragment")
+            );
+            // Adulterar o hash quebra a validação do consumidor.
+            let mut tampered = provenance;
+            tampered.artifact_hash = format!("sha256:{}", "b".repeat(64));
+            assert!(tampered.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn provenance_hash_changes_with_source_entry_stage_and_toolchain() {
+        let source = "float4 main() : SV_Target { return 0; }\n";
+        let toolchain = fake_toolchain(&"a".repeat(64));
+        let baseline = shader_provenance(source, "main", "fragment", &toolchain)
+            .map(|provenance| provenance.artifact_hash);
+        assert!(baseline.is_ok());
+        // Mesmos inputs, mesmo hash (chave de cache estável).
+        assert_eq!(
+            baseline,
+            shader_provenance(source, "main", "fragment", &toolchain)
+                .map(|provenance| provenance.artifact_hash)
+        );
+        for changed in [
+            shader_provenance(
+                "float4 main() : SV_Target { return 1; }\n",
+                "main",
+                "fragment",
+                &toolchain,
+            ),
+            shader_provenance(source, "other_main", "fragment", &toolchain),
+            shader_provenance(source, "main", "vertex", &toolchain),
+            shader_provenance(source, "main", "fragment", &fake_toolchain(&"b".repeat(64))),
+        ] {
+            assert!(changed.is_ok());
+            assert_ne!(
+                baseline,
+                changed.map(|provenance| provenance.artifact_hash),
+                "mudar fonte/entry/stage/toolchain tem de mudar o artifact_hash"
+            );
+        }
+    }
+
+    #[test]
+    fn provenance_refuses_unresolved_external_files_and_empty_entry_stage() {
+        let toolchain = fake_toolchain(&"a".repeat(64));
+        // Include relativo válido na forma, mas a API não o recebe:
+        // compilar omitindo-o da identidade é recusado.
+        let err = shader_provenance(
+            "#include \"common.slang\"\nfloat4 main() : SV_Target { return 0; }\n",
+            "main",
+            "fragment",
+            &toolchain,
+        );
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_UNRESOLVED"),
+            "include não resolvido: {err:?}"
+        );
+        // Forma proibida continua proibida, não "não resolvida".
+        let err = shader_provenance("#include <common.slang>\n", "main", "fragment", &toolchain);
+        assert!(matches!(&err, Err(e) if e.code == "SHADER_INCLUDE_FORBIDDEN"));
+        let err = shader_provenance(
+            "import helpers;\nfloat4 main() : SV_Target { return 0; }\n",
+            "main",
+            "fragment",
+            &toolchain,
+        );
+        assert!(
+            matches!(&err, Err(e) if e.code == "SHADER_IMPORT_UNRESOLVED"),
+            "import não resolvido: {err:?}"
+        );
+        for (entry, stage) in [("", "fragment"), ("main", "  ")] {
+            let err = shader_provenance(
+                "float4 main() : SV_Target { return 0; }\n",
+                entry,
+                stage,
+                &toolchain,
+            );
+            assert!(
+                matches!(&err, Err(e) if e.code == "SHADER_PROVENANCE_INVALID"),
+                "entry/stage vazio: {err:?}"
+            );
+        }
+        // Toolchain fora da versão pinada não vira proveniência pinada.
+        let mut wrong_version = fake_toolchain(&"a".repeat(64));
+        wrong_version.version = "1999.1".to_owned();
+        let err = shader_provenance(
+            "float4 main() : SV_Target { return 0; }\n",
+            "main",
+            "fragment",
+            &wrong_version,
+        );
+        assert!(matches!(&err, Err(e) if e.code == "SHADER_PROVENANCE_INVALID"));
+        // Checksum de toolchain malformado é rejeitado pelo contrato.
+        let err = shader_provenance(
+            "float4 main() : SV_Target { return 0; }\n",
+            "main",
+            "fragment",
+            &fake_toolchain("nao-e-hash"),
+        );
+        assert!(matches!(&err, Err(e) if e.code == "SHADER_PROVENANCE_INVALID"));
     }
 }

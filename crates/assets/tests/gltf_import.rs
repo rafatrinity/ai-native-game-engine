@@ -5,8 +5,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use engine_artifact::ArtifactToolchain;
 use engine_assets::{AlphaMode, AssetCache, GltfImporter};
-use engine_core::ArtifactToolchain;
 use serde_json::{json, Value};
 
 fn importer() -> GltfImporter {

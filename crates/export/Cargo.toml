@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Empacotamento standalone independente da nuvem."
 
 [dependencies]
-engine-core = { path = "../core" }
+engine-artifact = { path = "../artifact" }
 engine-ir = { path = "../ir" }
 engine-runtime = { path = "../runtime" }
 engine-physics = { path = "../physics" }

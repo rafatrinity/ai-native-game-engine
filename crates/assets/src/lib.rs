@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine_core::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
+use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
 use engine_ir::pak::sha256_prefixed;
 use engine_ir::{Diagnostic, Severity};
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,6 @@
 # Contrato de identidade e proveniência de artefatos
 
-Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. A fatia 1 da #12 (`engine-assets`) é o primeiro consumidor: a identidade completa é a chave do cache de importação glTF e cada resultado carrega o manifesto de proveniência (ver [08-assets-gltf.md](08-assets-gltf.md)). Builds adotaram na fatia 2 da #49: o export standalone (`engine-export`) persiste a proveniência ao lado do artefato publicado, em `artifact-provenance.json`, e também a expõe no `ExportReport` (ver "Adoção por builds" abaixo). Shaders (#10) ainda não adotaram — a aresta `shaders -> core` é proibida pela política de fronteiras, então a adoção de shaders exige antes resolver onde o contrato mora para eles.
+Status: contrato v1 (issue #49). A fatia 1 definiu identidade, manifesto e validação; a fatia 1 da #12 (`engine-assets`) foi o primeiro consumidor (identidade completa como chave do cache de importação glTF, manifesto em cada resultado — ver [08-assets-gltf.md](08-assets-gltf.md)); builds adotaram na fatia 2 da #49 (export standalone persiste a proveniência ao lado do artefato, em `artifact-provenance.json`, e a expõe no `ExportReport` — ver "Adoção por builds"). A fatia 3 da #49 extraiu o contrato de `engine-core` para a crate folha `engine-artifact` (`crates/artifact`, sem mudar encoding nem hash v1; `engine-core` reexporta os mesmos tipos por compatibilidade) e shaders adotaram: cada `CompiledShader` carrega a proveniência validável da compilação (ver "Adoção por shaders"). `engine-assets` e `engine-export` passaram a depender diretamente de `engine-artifact`.
 
 ## Identidade
 
@@ -49,7 +49,7 @@ O hash é a chave de identidade. Se qualquer componente relevante mudar, o hash 
 
 ## API de referência
 
-Implementação: `crates/core/src/artifact.rs`.
+Implementação: `crates/artifact/src/lib.rs` (crate folha `engine-artifact`, fatia 3 da #49; extraído de `crates/core/src/artifact.rs` sem mudar encoding/hash v1 — o golden hash da fatia 1 continua congelando a codificação. `engine-core` reexporta os mesmos tipos em `engine_core::artifact::*` e na raiz, por compatibilidade).
 
 - `ArtifactIdentity::validate()`: valida completude e restrições canônicas.
 - `ArtifactIdentity::hash()`: retorna a chave SHA-256 canônica.
@@ -61,7 +61,7 @@ Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_I
 
 ## Verificações
 
-`cargo test -p engine-core` cobre:
+`cargo test -p engine-artifact` cobre (testes movidos de `engine-core` na fatia 3, sem mudança semântica):
 - mudança independente dos componentes de identidade;
 - golden hash estático para congelar a codificação canônica v1;
 - invariância à ordem de includes e defines;
@@ -71,7 +71,7 @@ Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_I
 
 ## Adoção por builds (fatia 2 da #49)
 
-O export standalone (`crates/export/src/build.rs`, aresta `export -> core` permitida) monta a proveniência do artefato executável + `game.pak` a partir do conjunto empacotado exato (sem reler o disco), **persiste o manifesto ao lado do artefato publicado** em `artifact-provenance.json` (JSON de `ArtifactProvenance`, relido pelo consumidor com `ArtifactProvenance::from_json`) e também o expõe em `ExportReport::provenance`/`provenance_path`. Os três arquivos são publicados no mesmo trio transacional (temporários+backups, rollback de todos em qualquer falha): não existe artefato novo com manifesto velho nem manifesto novo sobre artefato velho. Identidade adotada:
+O export standalone (`crates/export/src/build.rs`, aresta `export -> artifact` permitida; até a fatia 3 era `export -> core`, quando o contrato morava no core) monta a proveniência do artefato executável + `game.pak` a partir do conjunto empacotado exato (sem reler o disco), **persiste o manifesto ao lado do artefato publicado** em `artifact-provenance.json` (JSON de `ArtifactProvenance`, relido pelo consumidor com `ArtifactProvenance::from_json`) e também o expõe em `ExportReport::provenance`/`provenance_path`. Os três arquivos são publicados no mesmo trio transacional (temporários+backups, rollback de todos em qualquer falha): não existe artefato novo com manifesto velho nem manifesto novo sobre artefato velho. Identidade adotada:
 
 | Campo | Valor no build |
 |---|---|
@@ -94,6 +94,28 @@ O `export_build` do MCP não consome esta adoção: a aresta `mcp -> export` é 
 
 Verificação: `cargo test -p engine-export` cobre proveniência validável cobrindo cada input (inclusive checksum conferido contra os bytes do executável do processo), manifesto persistido ao lado do artefato e relido/validado via `from_json` (adulterado no disco é rejeitado), trio transacional (manifesto diretório recusa preservando os anteriores; falha forçada no terceiro rename restaura os três), `dependencies` vazio com o player em `options.player_content_sha256`, mudança de manifesto/documento/asset/player mudando o `artifact_hash`, renomear a saída não mudando, e falhas estruturadas sem proveniência inventada.
 
-## Limites desta fatia
+## Adoção por shaders (fatia 3 da #49)
 
-A fatia 1 estabelece o contrato de identidade, manifesto, validação e seus testes. A adoção começou na fatia 1 da #12 (cache de assets) e avançou para builds na fatia 2 da #49; shaders (#10) seguem sem consumir.
+O pipeline Slang (`crates/shaders`, única dependência interna `engine-artifact` — a aresta `shaders -> core` continua proibida) monta a proveniência antes de compilar, dos inputs exatos e da toolchain já verificada, e a expõe em `CompiledShader::provenance`. `engine_shaders::shader_provenance(source, entry, stage, &toolchain)` é o mesmo construtor, público para o consumidor computar a chave de cache antes de compilar. Identidade adotada:
+
+| Campo | Valor no shader |
+|---|---|
+| `source` | `shader.slang` (arquivo materializado no diretório de compilação; a API recebe o texto, sem caminho de projeto) + SHA-256 dos bytes exatos da fonte |
+| `includes` | vazio — a API atual não recebe arquivos incluídos (ver honestidade abaixo) |
+| `defines` | vazio — nenhum `-D` é passado ao slangc; `#define` no texto já está coberto pelo hash da fonte |
+| `toolchain` | `slangc`, versão pinada (`SLANG_VERSION`, conferida na saída de `-version`) e checksum SHA-256 do executável verificado (confrontado com `SLANGC_SHA256` quando definido) |
+| `target` | `spirv` (o `-target` efetivamente passado) |
+| `options` | `entry` e `stage` exatos; defaults do compilador são os da toolchain pinada e checksummada |
+| `dependencies` | vazio — nenhum artefato upstream com manifesto próprio participa da compilação |
+
+Decisões de honestidade (nada inventado):
+
+- Fonte com `#include "..."` relativo ou `import` de módulo **falha** (`SHADER_INCLUDE_UNRESOLVED`/`SHADER_IMPORT_UNRESOLVED`) em vez de compilar omitindo o arquivo externo da identidade: a API atual compila só o texto da fonte num diretório único vazio e não recebe includes/módulos, então não há conteúdo honesto para declarar em `includes`. Forma proibida de include continua `SHADER_INCLUDE_FORBIDDEN`. Quando a API passar a receber includes, eles entram em `includes` com path + SHA-256 e a recusa sai.
+- Entry/stage vazios são `SHADER_PROVENANCE_INVALID` antes de executar o compilador; identidade rejeitada pelo contrato também — nunca SPIR-V sem proveniência completa.
+- O caminho/nome lógico do shader no projeto não entra na identidade (a API não o recebe): mesmo texto + entry/stage + toolchain ⇒ mesmo `artifact_hash`, que é a semântica de chave de cache por conteúdo.
+
+Verificação: `cargo test -p engine-shaders` cobre identidade exata e validação (inclusive manifesto adulterado rejeitado), hash mudando com fonte/entry/stage/bytes da toolchain e estável para os mesmos inputs, recusa de include/import não resolvido e entry vazio, e compilação com o fake slangc existente carregando proveniência cujo checksum confere com o executável verificado.
+
+## Limites
+
+Assets (fatia 1 da #12), builds (fatia 2 da #49) e shaders (fatia 3 da #49) consomem o contrato. O `export_build` do MCP segue sem proveniência (fronteira `mcp -> export` e `mcp -> artifact` proibidas; fatia própria se decidida), e cache de shaders consumindo a identidade como chave é trabalho do pipeline (#10), não deste contrato.
