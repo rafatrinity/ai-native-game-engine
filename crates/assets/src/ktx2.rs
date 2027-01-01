@@ -380,7 +380,12 @@ impl Ktx2Texture {
             );
         }
         let max_levels = 32 - width.max(height).max(depth).max(1).leading_zeros();
-        if declared_level_count > max_levels {
+        // Rejeitar antes de alocar: levelCount acima do máximo já
+        // reprova aqui e o índice de níveis não é iterado depois —
+        // nada de Vec de níveis/faixas (uma String por nível)
+        // proporcional ao valor hostil declarado.
+        let level_count_valid = declared_level_count <= max_levels;
+        if !level_count_valid {
             push(
                 "ASSET_KTX2_INVALID_DIMENSIONS",
                 format!(
@@ -561,28 +566,28 @@ impl Ktx2Texture {
             }
             Some(Ktx2Storage::Vulkan(vk_format))
         };
-        match supercompression {
+        // SGD: offset e length validados em conjunto, em qualquer
+        // esquema. BasisLZ exige o par presente e dentro do arquivo;
+        // fora dele o par tem de ser 0/0 (offset órfão com length 0
+        // também é header corrompido, não ausência de SGD); esquema
+        // desconhecido não dispensa a coerência do par nem a faixa.
+        let sgd_end = sgd_offset.checked_add(sgd_length);
+        let sgd_invalid = match supercompression {
             Some(Supercompression::BasisLz) => {
-                if sgd_length == 0
-                    || sgd_offset
-                        .checked_add(sgd_length)
-                        .is_none_or(|end| end > file_len)
-                {
-                    push(
-                        "ASSET_KTX2_INVALID_GLOBAL_DATA",
-                        "BasisLZ sem dados globais (SGD) válidos".into(),
-                        "Regere o KTX2 com a ferramenta oficial (toktx).",
-                    );
-                }
+                sgd_offset == 0 || sgd_length == 0 || sgd_end.is_none_or(|end| end > file_len)
             }
-            Some(_) if sgd_length != 0 => {
-                push(
-                    "ASSET_KTX2_INVALID_GLOBAL_DATA",
-                    "SGD presente fora de BasisLZ".into(),
-                    "Remova os dados globais ou use BasisLZ/ETC1S.",
-                );
+            Some(_) => sgd_offset != 0 || sgd_length != 0,
+            None => {
+                (sgd_offset == 0) != (sgd_length == 0)
+                    || (sgd_length > 0 && sgd_end.is_none_or(|end| end > file_len))
             }
-            Some(_) | None => {}
+        };
+        if sgd_invalid {
+            push(
+                "ASSET_KTX2_INVALID_GLOBAL_DATA",
+                format!("SGD incoerente para o esquema (offset {sgd_offset}, {sgd_length} bytes)"),
+                "Regere o KTX2 com a ferramenta oficial (toktx).",
+            );
         }
         let kvd_end = kvd_offset.checked_add(kvd_length);
         if (kvd_length == 0) != (kvd_offset == 0) || kvd_end.is_none_or(|end| end > file_len) {
@@ -601,7 +606,18 @@ impl Ktx2Texture {
             .checked_mul(LEVEL_INDEX_ENTRY)
             .and_then(|index| HEADER_LEN.checked_add(index));
         let mut levels: Vec<Ktx2Level> = Vec::new();
-        if index_end.is_none_or(|end| end > bytes.len()) {
+        if !level_count_valid {
+            // Já reprovado em INVALID_DIMENSIONS: só registra o
+            // truncamento quando nem o índice cabe, sem iterar nem
+            // alocar por nível.
+            if index_end.is_none_or(|end| end > bytes.len()) {
+                push(
+                    "ASSET_KTX2_TRUNCATED",
+                    "índice de níveis além do fim do arquivo".into(),
+                    "Forneça o arquivo KTX2 completo.",
+                );
+            }
+        } else if index_end.is_none_or(|end| end > bytes.len()) {
             push(
                 "ASSET_KTX2_TRUNCATED",
                 "índice de níveis além do fim do arquivo".into(),
@@ -627,7 +643,7 @@ impl Ktx2Texture {
                 // sobreposição. Overflow já foi diagnosticado acima
                 // (INVALID_GLOBAL_DATA) e o parse reprova; a faixa só
                 // entra quando o fim é representável.
-                if let Some(sgd_end) = sgd_offset.checked_add(sgd_length) {
+                if let Some(sgd_end) = sgd_end {
                     ranges.push((sgd_offset, sgd_end, "SGD".into()));
                 }
             }

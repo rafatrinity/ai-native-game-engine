@@ -837,3 +837,55 @@ fn kvd_e_demais_offsets_hostis_reprovam_sem_panic() {
     put32(&mut bytes, 40, u32::MAX);
     assert!(codes(&bytes).contains(&"ASSET_KTX2_TRUNCATED".to_string()));
 }
+
+#[test]
+fn level_count_invalido_rejeita_antes_de_alocar_niveis() {
+    // levelCount acima do máximo já reprova em INVALID_DIMENSIONS;
+    // o parser não pode iterar/alocar Vec de níveis+faixas (uma
+    // String por nível) proporcional ao valor hostil antes de
+    // rejeitar. Prova observável: nenhum diagnóstico por nível é
+    // emitido para as entradas zeradas do índice presente.
+    let mut bytes = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    put32(&mut bytes, 40, 40);
+    bytes.resize(80 + 40 * 24, 0);
+    let found = codes(&bytes);
+    assert!(found.contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()));
+    assert!(
+        !found.contains(&"ASSET_KTX2_INVALID_LEVEL".to_string()),
+        "níveis não deveriam ser processados: {found:?}"
+    );
+    // Hostil sem índice no arquivo mantém TRUNCATED, sem alocar.
+    let mut bytes = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    put32(&mut bytes, 40, u32::MAX);
+    let found = codes(&bytes);
+    assert!(found.contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()));
+    assert!(found.contains(&"ASSET_KTX2_TRUNCATED".to_string()));
+}
+
+#[test]
+fn sgd_offset_e_length_validados_em_conjunto() {
+    // Par offset/length incoerente reprova em qualquer esquema:
+    // um zero e o outro não é header corrompido, mesmo fora de
+    // BasisLZ (onde SGD deve ser 0/0) e em esquema desconhecido.
+    // Fora de BasisLZ: offset presente com length 0.
+    let mut bytes = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    put64(&mut bytes, 64, 164);
+    put64(&mut bytes, 72, 0);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()));
+    // BasisLZ: length presente com offset 0.
+    let mut bytes = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+    put64(&mut bytes, 64, 0);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()));
+    // BasisLZ: offset presente com length 0.
+    let mut bytes = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+    put64(&mut bytes, 72, 0);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()));
+    // Esquema desconhecido: par incoerente também reprova SGD.
+    let mut bytes = build_ktx2(146, 9, 0, true, &[5u8; 64]);
+    put64(&mut bytes, 64, 164);
+    put64(&mut bytes, 72, 0);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()));
+    // Pares coerentes seguem válidos (sem regressão).
+    Ktx2Texture::parse("t.ktx2", &build_ktx2(146, 0, 0, true, &[5u8; 64])).must();
+    Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, true, &[3u8; 64])).must();
+}
