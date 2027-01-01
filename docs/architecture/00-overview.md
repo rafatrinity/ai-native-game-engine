@@ -52,7 +52,7 @@ localmente, sem streaming e sem custo contínuo de servidor; streaming
 
 ## Fronteiras Permanentes (Crates)
 
-Workspace Rust atual — 10 crates. A seta `A --> B` significa **A depende de
+Workspace Rust atual — 11 crates. A seta `A --> B` significa **A depende de
 B**. A direção das dependências é imposta mecanicamente pelo gate
 `policy-and-scope` no CI: o núcleo (`ir`, `core`, `physics`, `scene`) não
 conhece nuvem, renderização nem MCP, e `runtime`/`export` não dependem de
@@ -73,6 +73,7 @@ flowchart TB
     subgraph Apresentacao ["Apresentação"]
         RENDER["engine-render<br/>crates/render<br/>Gate visual CPU, raster, PNG e Vulkan lavapipe (feature)"]
         SHADERS["engine-shaders<br/>crates/shaders<br/>Slang pinado, checksum e reflexão"]
+        ASSETS["engine-assets<br/>crates/assets<br/>glTF 2.0, PBR básico, cache por hash"]
     end
 
     subgraph Entrega ["Entrega"]
@@ -104,9 +105,11 @@ flowchart TB
     EXPORT --> PHYSICS
     EXPORT --> RUNTIME
     EXPORT --> SCENE
+    ASSETS --> CORE
+    ASSETS --> IR
 ```
 
-Estado: as 10 crates têm implementação e testes. C0 fechado (#69): loop
+Estado: as 11 crates têm implementação e testes. C0 fechado (#69): loop
 vertical só-MCP com leitura de cena, patch, simulação com paridade
 MCP×runtime e script WASM no runtime. C1 fechado (#70): colisão mínima
 dinâmico×estático, gate visual por janela/canal e golden PNG em CPU.
@@ -144,14 +147,13 @@ permitida pela política vigente — `forbidden_edges.mcp` só contém
 ```mermaid
 flowchart LR
     subgraph Planejados ["Planejados — fronteiras reservadas"]
-        ASSETS["engine-assets<br/>glTF 2.0, KTX2/BC7/ASTC,<br/>cache por hash e .pak — M3"]
         AUDIO["engine-audio<br/>Áudio espacial — M6"]
         STREAM["engine-stream<br/>NVENC + WebRTC opcional<br/>(fora do runtime final) — M6"]
         CLI["engine-cli<br/>Entrada headless única<br/>(CI, agentes e humanos) — M1"]
     end
 
     classDef planned stroke-dasharray: 5 5
-    class ASSETS,SHADERS,AUDIO,STREAM,CLI planned
+    class SHADERS,AUDIO,STREAM,CLI planned
 ```
 
 - `crates/ir` (`engine-ir`): parser, validador e migrações do IR (sem GPU, zero I/O) e o formato `.pak` v1 determinístico do jogo exportado (manifesto path/size/sha256 + payload, writer/reader puros com verificação de integridade; mora no IR por ser contrato e porque a aresta `mcp -> export` é proibida). ✓ implementado
@@ -164,4 +166,5 @@ flowchart LR
 - `crates/mcp` (`engine-mcp`): servidor MCP stdio local para autoria por agentes; 9 ferramentas implementadas de 9 declaradas no contrato v1, composition root que depende de `engine-shaders` para o `shader_check` e de `engine-render` para o `render_capture`/`regression_diff` (#91), sem depender de `engine-runtime` nem de `engine-export` em produção — o `export_build` escreve o `.pak` pelo formato de `engine-ir` e copia o player standalone localizado por `ENGINE_PLAYER_BIN` ou irmão do executável.
 - `crates/export` (`engine-export`): pipeline IR → binário nativo standalone — empacota o projeto (`project.toml`, cenas/física/materiais e `.wasm` referenciados; asset ausente é falha) em `game.pak` determinístico e copia o player como executável do jogo; o binário `engine-player` lê o `game.pak` ao lado do executável, verifica hashes, roda ticks do runtime (com script WASM empacotado) e imprime o hash final, sem rede/MCP/workspace. Também o validador local do template de crate gerado por IA (`validate_generated_crate`, ADR 0011) — sem `build.rs`/proc-macro, dependências só vendorizadas, sem `[patch]`/`links`, fail-closed. É pré-requisito do M5: nenhum build de código gerado roda em worker cloud sem esse template validado, isolamento forte (gVisor/microVM, sem rede/segredos, limites duros, FS descartável) e o gate de autenticidade/proveniência (identidade do produtor, integridade, vínculo fonte→artefato, assinatura verificada antes de aceitar; hash sozinho identifica, não autentica).
 - `crates/script` (`engine-script`): sandbox WASM (Wasmtime, ADR 0009) com binding `engine_v1` (tick/posições/impulsos) integrado ao `engine-runtime` (fatia 2 da #69). Ver [README](../../crates/script/README.md).
-- Planejados: `engine-assets` (glTF 2.0, KTX2/BC7/ASTC, `.pak`), `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).
+- `crates/assets` (`engine-assets`): ingestão de assets — fatia 1 da #12 importa glTF 2.0 simples (`.gltf`/`.glb`: geometria triangular + materiais PBR metallic-roughness básicos), valida referências do documento inteiro com diagnósticos estruturados e endereça por conteúdo com cache SHA-256 pela identidade do contrato #49; zero I/O (dependências externas entram por resolver do chamador). KTX2/BC7/ASTC é a fatia 2 da #12. Ver [08-assets-gltf.md](08-assets-gltf.md).
+- Planejados: `engine-audio` (áudio espacial), `engine-stream` (NVENC + WebRTC opcional) e `engine-cli` (entrada headless única).

@@ -1,16 +1,17 @@
 {
-  "crates": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
+  "crates": ["ir", "core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
   "forbidden_edges": {
-    "ir": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
-    "core": ["physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"],
-    "physics": ["scene", "render", "runtime", "mcp", "export", "script", "shaders"],
-    "scene": ["physics", "render", "runtime", "mcp", "export", "script", "shaders"],
+    "ir": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "core": ["physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "physics": ["scene", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
+    "scene": ["physics", "render", "runtime", "mcp", "export", "script", "shaders", "assets"],
     "render": ["physics", "runtime", "mcp", "export", "script"],
     "runtime": ["mcp", "export", "shaders"],
     "mcp": ["export"],
     "export": ["mcp", "shaders"],
-    "script": ["physics", "scene", "render", "runtime", "mcp", "export", "shaders"],
-    "shaders": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script"]
+    "script": ["physics", "scene", "render", "runtime", "mcp", "export", "shaders", "assets"],
+    "shaders": ["core", "physics", "scene", "render", "runtime", "mcp", "export", "script", "assets"],
+    "assets": ["physics", "scene", "render", "runtime", "mcp", "export", "script", "shaders"]
   },
   "core_crates": ["ir", "core", "physics", "scene"],
   "isolation_banned": ["tokio", "reqwest", "hyper", "tonic", "prost", "webrtc", "nvenc", "aws", "gcp", "azure", "axum", "actix"]

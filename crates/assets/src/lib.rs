@@ -1,0 +1,2634 @@
+//! `engine-assets` — ingestão de assets (fatia 1 da issue #12).
+//!
+//! Importação glTF 2.0 simples (`.gltf` JSON e `.glb` binário): geometria
+//! (posições, normais, UV0 e índices de primitivas triangulares) e
+//! materiais PBR metallic-roughness básicos, com validação de referências
+//! e diagnósticos estruturados ([`Diagnostic`] do `engine-ir`, mesmo
+//! formato do erro MCP v1). Zero I/O: os bytes da fonte e das dependências
+//! externas (`.bin`, imagens) entram em memória pelo chamador via
+//! [`DependencyResolver`]; este crate nunca toca disco ou rede.
+//!
+//! Endereçamento por conteúdo e cache seguem o contrato de artefatos
+//! (issue #49, `docs/architecture/05-artifact-contract.md`): a identidade
+//! completa (fonte, includes externos, toolchain do importador, target
+//! e opções) produz o `artifact_hash` SHA-256 canônico que é a chave do
+//! [`AssetCache`], e cada resultado carrega o [`ArtifactProvenance`]
+//! correspondente. Além dele, [`ImportedAsset::content_hash`] endereça só
+//! o conteúdo (fonte + dependências), independente de caminho/toolchain:
+//! mesmo conteúdo ⇒ mesmo `content_hash`.
+//!
+//! Fora desta fatia (explícito, nunca silencioso): KTX2/transcodificação
+//! (fatia 2 da #12), decodificação de imagens (texturas são validadas e
+//! referenciadas, não decodificadas), animação/skinning (referências são
+//! validadas, dados não são importados), primitivas não triangulares,
+//! accessors sparse e qualquer `extensionsRequired`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use engine_core::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
+use engine_ir::pak::sha256_prefixed;
+use engine_ir::{Diagnostic, Severity};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// Versão do importador materializada nas opções da identidade (#49):
+/// mudar a semântica da importação exige incrementar, para o cache nunca
+/// entregar resultado de uma semântica antiga sob a mesma chave.
+pub const IMPORTER_VERSION: u32 = 1;
+/// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+/// Teto de bytes somados dos buffers resolvidos.
+pub const MAX_BUFFER_BYTES_TOTAL: usize = 256 * 1024 * 1024;
+/// Teto de memória de dependências resolvidas (buffers + imagens),
+/// imposto incrementalmente durante a resolução: buffer cujo
+/// `byteLength` declarado já estoura o orçamento restante nem é
+/// resolvido, e nenhuma dependência seguinte é resolvida após o teto.
+pub const MAX_DEPENDENCY_BYTES_TOTAL: usize = MAX_BUFFER_BYTES_TOTAL;
+/// Teto de elementos por accessor (protege contra accessor sem bufferView
+/// declarando contagem absurda e forçando alocação).
+pub const MAX_ACCESSOR_COUNT: u64 = 16_777_216;
+
+const CONTENT_HASH_DOMAIN: &[u8] = b"engine-asset-content-v1\0";
+
+/// Resolve uma dependência externa do glTF (URI relativa já validada e
+/// percent-decodificada) para os bytes dela. `None` = dependência ausente,
+/// que reprova a importação com `ASSET_MISSING_DEPENDENCY`.
+///
+/// O segundo argumento é o orçamento restante de dependências
+/// ([`MAX_DEPENDENCY_BYTES_TOTAL`] menos o já resolvido): o resolver
+/// nunca deve materializar mais que `limite + 1` bytes — o byte extra é
+/// a sentinela que distingue "exatamente no teto" de "acima do teto"
+/// sem ler/alocar a dependência inteira. Devolver mais que o limite
+/// reprova com `ASSET_LIMIT_EXCEEDED` e os bytes são descartados.
+pub type DependencyResolver<'a> = dyn Fn(&str, usize) -> Option<Vec<u8>> + 'a;
+
+/// Modo de alpha do material (glTF `alphaMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMode {
+    /// Opaco (default do glTF).
+    Opaque,
+    /// Recorte por `alpha_cutoff`.
+    Mask,
+    /// Mistura (blend).
+    Blend,
+}
+
+/// Referência a uma textura do documento glTF (índice validado).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TextureRef {
+    /// Índice em `textures[]` do documento.
+    pub texture: usize,
+    /// Conjunto de UV (`texCoord`, default 0).
+    pub tex_coord: u32,
+    /// Escala do mapa normal (`normalTexture.scale`, default 1);
+    /// `None` nos demais slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// Força da oclusão (`occlusionTexture.strength`, default 1);
+    /// `None` nos demais slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f32>,
+}
+
+/// Material PBR metallic-roughness básico importado, com os defaults do
+/// glTF 2.0 já materializados.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PbrMaterial {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// `pbrMetallicRoughness.baseColorFactor` (RGBA linear, default branco).
+    pub base_color_factor: [f32; 4],
+    /// `pbrMetallicRoughness.metallicFactor` (default 1).
+    pub metallic_factor: f32,
+    /// `pbrMetallicRoughness.roughnessFactor` (default 1).
+    pub roughness_factor: f32,
+    /// `emissiveFactor` (RGB, default preto).
+    pub emissive_factor: [f32; 3],
+    /// `alphaMode` (default opaco).
+    pub alpha_mode: AlphaMode,
+    /// `alphaCutoff` (default 0.5).
+    pub alpha_cutoff: f32,
+    /// `doubleSided` (default `false`).
+    pub double_sided: bool,
+    /// Textura de cor base, se declarada.
+    pub base_color_texture: Option<TextureRef>,
+    /// Textura metallic-roughness, se declarada.
+    pub metallic_roughness_texture: Option<TextureRef>,
+    /// Textura normal, se declarada.
+    pub normal_texture: Option<TextureRef>,
+    /// Textura de oclusão, se declarada.
+    pub occlusion_texture: Option<TextureRef>,
+    /// Textura emissiva, se declarada.
+    pub emissive_texture: Option<TextureRef>,
+}
+
+/// Primitiva triangular importada. Índices sempre presentes (primitiva sem
+/// `indices` no glTF ganha a sequência `0..n`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Primitive {
+    /// Posições `POSITION` (metros, Y-up como no glTF).
+    pub positions: Vec<[f32; 3]>,
+    /// Normais `NORMAL`, se declaradas (mesma contagem das posições).
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// UVs `TEXCOORD_0`, se declarados (mesma contagem das posições).
+    pub tex_coords: Option<Vec<[f32; 2]>>,
+    /// Índices de triângulos (contagem múltipla de 3, todos < vértices).
+    pub indices: Vec<u32>,
+    /// Índice em [`ImportedAsset::materials`], se a primitiva declara material.
+    pub material: Option<usize>,
+}
+
+/// Malha importada (`meshes[]` do documento, na ordem declarada).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mesh {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// Primitivas da malha (pelo menos uma).
+    pub primitives: Vec<Primitive>,
+}
+
+/// Dependência externa resolvida (buffer `.bin` ou imagem), endereçada
+/// pelo SHA-256 dos bytes efetivamente usados.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedDependency {
+    /// URI relativa normalizada (percent-decodificada).
+    pub uri: String,
+    /// `sha256:<hex>` dos bytes usados.
+    pub sha256: String,
+    /// Quantidade de bytes usados.
+    pub byte_len: u64,
+}
+
+/// Resultado validado da importação, endereçado por hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportedAsset {
+    /// Hash só do conteúdo (fonte + dependências), independente de
+    /// caminho, toolchain e target: mesmo conteúdo ⇒ mesmo hash.
+    pub content_hash: String,
+    /// Manifesto de proveniência do contrato #49; `artifact_hash` é a
+    /// chave do cache (identidade completa, inclui caminho e toolchain).
+    pub provenance: ArtifactProvenance,
+    /// Dependências externas resolvidas, ordenadas por URI.
+    pub dependencies: Vec<ResolvedDependency>,
+    /// Malhas importadas.
+    pub meshes: Vec<Mesh>,
+    /// Materiais PBR importados.
+    pub materials: Vec<PbrMaterial>,
+}
+
+/// Importador glTF com a identidade de toolchain/target exigida pelo
+/// contrato #49. Quem compõe o processo (CLI/MCP/export) materializa o
+/// checksum real do binário importador; este crate não inventa proveniência.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GltfImporter {
+    toolchain: ArtifactToolchain,
+    target: String,
+}
+
+impl GltfImporter {
+    /// Cria o importador para uma toolchain e target estáveis.
+    pub fn new(toolchain: ArtifactToolchain, target: impl Into<String>) -> Self {
+        Self {
+            toolchain,
+            target: target.into(),
+        }
+    }
+
+    /// Importa e valida um glTF 2.0 (`.gltf` ou `.glb`) em memória.
+    ///
+    /// `source_path` é o caminho relativo ao projeto (entra na identidade
+    /// #49). Referências quebradas e conteúdo inválido reprovam com a
+    /// lista completa de diagnósticos estruturados, ordenada
+    /// deterministicamente; nunca há fallback silencioso.
+    pub fn import(
+        &self,
+        source_path: &str,
+        source_bytes: &[u8],
+        resolver: &DependencyResolver<'_>,
+    ) -> Result<ImportedAsset, Vec<Diagnostic>> {
+        let prepared = self.prepare(source_path, source_bytes, resolver)?;
+        self.finish(prepared)
+    }
+
+    fn prepare(
+        &self,
+        source_path: &str,
+        source_bytes: &[u8],
+        resolver: &DependencyResolver<'_>,
+    ) -> Result<Prepared, Vec<Diagnostic>> {
+        if source_bytes.len() > MAX_SOURCE_BYTES {
+            return Err(vec![diag(
+                "ASSET_LIMIT_EXCEEDED",
+                source_path,
+                None,
+                format!(
+                    "fonte com {} bytes excede o teto de {MAX_SOURCE_BYTES}",
+                    source_bytes.len()
+                ),
+                Some("Reduza o asset ou divida-o em arquivos menores.".into()),
+            )]);
+        }
+        let (document, glb_binary) = parse_container(source_path, source_bytes)?;
+        let resolved =
+            resolve_dependencies(source_path, &document, glb_binary.as_deref(), resolver)?;
+        let identity = ArtifactIdentity {
+            source: ArtifactInputFile {
+                path: source_path.to_string(),
+                sha256: sha256_prefixed(source_bytes),
+            },
+            includes: resolved
+                .dependencies
+                .iter()
+                .map(|dep| ArtifactInputFile {
+                    path: dep.uri.clone(),
+                    sha256: dep.sha256.clone(),
+                })
+                .collect(),
+            defines: BTreeMap::new(),
+            toolchain: self.toolchain.clone(),
+            target: self.target.clone(),
+            options: BTreeMap::from([
+                ("gltf_version".to_string(), "2.0".to_string()),
+                ("importer".to_string(), "engine-assets".to_string()),
+                ("importer_version".to_string(), IMPORTER_VERSION.to_string()),
+            ]),
+            dependencies: Vec::new(),
+        };
+        let provenance = ArtifactProvenance::new(identity).map_err(|error| {
+            vec![diag(
+                &error.code,
+                source_path,
+                Some(format!("/provenance/{}", error.field.replace('.', "/"))),
+                error.message,
+                Some("Corrija caminho da fonte, toolchain (nome/versão/checksum) e target.".into()),
+            )]
+        })?;
+        let content_hash = content_hash(source_bytes, &resolved.dependencies);
+        Ok(Prepared {
+            source_path: source_path.to_string(),
+            document,
+            buffers: resolved.buffers,
+            dependencies: resolved.dependencies,
+            provenance,
+            content_hash,
+        })
+    }
+
+    fn finish(&self, prepared: Prepared) -> Result<ImportedAsset, Vec<Diagnostic>> {
+        let diagnostics =
+            validate_document(&prepared.source_path, &prepared.document, &prepared.buffers);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        let materials = decode_materials(&prepared.document);
+        let meshes = decode_meshes(&prepared)?;
+        Ok(ImportedAsset {
+            content_hash: prepared.content_hash,
+            provenance: prepared.provenance,
+            dependencies: prepared.dependencies,
+            meshes,
+            materials,
+        })
+    }
+}
+
+/// Resultado de uma importação via cache.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedImport {
+    /// Asset importado (clonado da entrada do cache em caso de hit).
+    pub asset: ImportedAsset,
+    /// `true` se a identidade já estava no cache e a decodificação foi
+    /// reutilizada sem revalidar/redecodificar a geometria.
+    pub cache_hit: bool,
+}
+
+/// Estatísticas do [`AssetCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Importações servidas do cache.
+    pub hits: u64,
+    /// Importações que precisaram decodificar.
+    pub misses: u64,
+    /// Entradas armazenadas.
+    pub entries: usize,
+}
+
+/// Cache em memória endereçado pelo `artifact_hash` do contrato #49.
+///
+/// A chave é a identidade completa: mesma fonte, mesmas dependências,
+/// mesma toolchain/target/opções ⇒ hit. Mudar qualquer componente muda a
+/// chave e força reimportação (invalidação por construção, sem TTL).
+/// Antes de reutilizar, a proveniência armazenada é revalidada; entrada
+/// inconsistente nunca vira hit.
+#[derive(Debug, Default)]
+pub struct AssetCache {
+    entries: BTreeMap<String, ImportedAsset>,
+    hits: u64,
+    misses: u64,
+}
+
+impl AssetCache {
+    /// Cache vazio.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Importa reutilizando o cache quando a identidade já foi importada.
+    ///
+    /// Para computar a identidade, a fonte é parseada e as dependências
+    /// externas são resolvidas e hasheadas mesmo num hit (é o que prova
+    /// que o conteúdo é o mesmo); o que o hit evita é revalidar e
+    /// redecodificar geometria/materiais.
+    pub fn import_cached(
+        &mut self,
+        importer: &GltfImporter,
+        source_path: &str,
+        source_bytes: &[u8],
+        resolver: &DependencyResolver<'_>,
+    ) -> Result<CachedImport, Vec<Diagnostic>> {
+        let prepared = importer.prepare(source_path, source_bytes, resolver)?;
+        let key = prepared.provenance.artifact_hash.clone();
+        if let Some(cached) = self.entries.get(&key) {
+            if cached.provenance.validate().is_ok() && cached.content_hash == prepared.content_hash
+            {
+                self.hits += 1;
+                return Ok(CachedImport {
+                    asset: cached.clone(),
+                    cache_hit: true,
+                });
+            }
+            // Entrada inconsistente com a própria proveniência: descarta e
+            // reimporta; nunca serve artefato sem proveniência válida (#49).
+            self.entries.remove(&key);
+        }
+        self.misses += 1;
+        let asset = importer.finish(prepared)?;
+        self.entries.insert(key, asset.clone());
+        Ok(CachedImport {
+            asset,
+            cache_hit: false,
+        })
+    }
+
+    /// Hits, misses e tamanho atual.
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            entries: self.entries.len(),
+        }
+    }
+}
+
+struct Prepared {
+    source_path: String,
+    document: Value,
+    buffers: Vec<Vec<u8>>,
+    dependencies: Vec<ResolvedDependency>,
+    provenance: ArtifactProvenance,
+    content_hash: String,
+}
+
+#[derive(Debug)]
+struct Resolved {
+    buffers: Vec<Vec<u8>>,
+    dependencies: Vec<ResolvedDependency>,
+}
+
+fn diag(
+    code: &str,
+    file: &str,
+    json_pointer: Option<String>,
+    message: String,
+    suggestion: Option<String>,
+) -> Diagnostic {
+    Diagnostic {
+        code: code.to_string(),
+        severity: Severity::Error,
+        file: Some(file.to_string()),
+        line: None,
+        json_pointer,
+        message,
+        suggestion,
+        retryable: false,
+    }
+}
+
+fn sort_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.sort_by(|a, b| {
+        a.json_pointer
+            .cmp(&b.json_pointer)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    diagnostics.dedup();
+}
+
+fn content_hash(source_bytes: &[u8], dependencies: &[ResolvedDependency]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(CONTENT_HASH_DOMAIN);
+    hasher.update(sha256_prefixed(source_bytes).as_bytes());
+    for dep in dependencies {
+        hasher.update(b"\0");
+        hasher.update(dep.uri.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(dep.sha256.as_bytes());
+        hasher.update(dep.byte_len.to_be_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("sha256:");
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Parseia `.gltf` (JSON) ou `.glb` (container binário glTF 2.0).
+fn parse_container(
+    source_path: &str,
+    bytes: &[u8],
+) -> Result<(Value, Option<Vec<u8>>), Vec<Diagnostic>> {
+    let parse_error = |message: String| {
+        vec![diag(
+            "ASSET_PARSE_ERROR",
+            source_path,
+            None,
+            message,
+            Some("Exporte novamente como glTF 2.0 (.gltf ou .glb) válido.".into()),
+        )]
+    };
+    if bytes.starts_with(b"glTF") {
+        let read_u32 = |offset: usize| -> Option<u32> {
+            bytes
+                .get(offset..offset + 4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        };
+        let version = read_u32(4).ok_or_else(|| parse_error("GLB truncado no cabeçalho".into()))?;
+        if version != 2 {
+            return Err(vec![diag(
+                "ASSET_UNSUPPORTED_VERSION",
+                source_path,
+                None,
+                format!("GLB versão {version} não suportada (esperado 2)"),
+                Some("Exporte como glTF 2.0.".into()),
+            )]);
+        }
+        let declared_len =
+            read_u32(8).ok_or_else(|| parse_error("GLB truncado no cabeçalho".into()))? as usize;
+        if declared_len != bytes.len() {
+            return Err(parse_error(format!(
+                "GLB declara {declared_len} bytes, fonte tem {}",
+                bytes.len()
+            )));
+        }
+        let mut offset = 12usize;
+        let mut json: Option<Value> = None;
+        let mut binary: Option<Vec<u8>> = None;
+        while offset < bytes.len() {
+            let chunk_len = read_u32(offset)
+                .ok_or_else(|| parse_error("GLB truncado em chunk".into()))?
+                as usize;
+            let chunk_type = bytes
+                .get(offset + 4..offset + 8)
+                .ok_or_else(|| parse_error("GLB truncado em chunk".into()))?;
+            let data_start = offset + 8;
+            let data_end = data_start
+                .checked_add(chunk_len)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| parse_error("chunk GLB excede o arquivo".into()))?;
+            let data = &bytes[data_start..data_end];
+            if json.is_none() && chunk_type != b"JSON" {
+                return Err(parse_error("primeiro chunk do GLB deve ser JSON".into()));
+            }
+            match chunk_type {
+                b"JSON" => {
+                    if json.is_some() {
+                        return Err(parse_error("GLB com dois chunks JSON".into()));
+                    }
+                    json = Some(
+                        serde_json::from_slice(data)
+                            .map_err(|e| parse_error(format!("JSON do GLB inválido: {e}")))?,
+                    );
+                }
+                b"BIN\0" => {
+                    if binary.is_some() {
+                        return Err(parse_error("GLB com dois chunks BIN".into()));
+                    }
+                    binary = Some(data.to_vec());
+                }
+                // Chunks desconhecidos são ignorados por especificação.
+                _ => {}
+            }
+            offset = data_end;
+        }
+        let document = json.ok_or_else(|| parse_error("GLB sem chunk JSON".into()))?;
+        if !document.is_object() {
+            return Err(parse_error("documento glTF não é um objeto JSON".into()));
+        }
+        Ok((document, binary))
+    } else {
+        let document: Value = serde_json::from_slice(bytes)
+            .map_err(|e| parse_error(format!("JSON glTF inválido: {e}")))?;
+        if !document.is_object() {
+            return Err(parse_error("documento glTF não é um objeto JSON".into()));
+        }
+        Ok((document, None))
+    }
+}
+
+fn as_array<'a>(document: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+    document.get(key).and_then(Value::as_array)
+}
+
+fn array_len(document: &Value, key: &str) -> usize {
+    as_array(document, key).map_or(0, Vec::len)
+}
+
+/// Valida e normaliza uma URI externa: relativa, sem esquema, sem `..`,
+/// percent-decodificada. Devolve o caminho normalizado ou a mensagem.
+fn normalize_uri(uri: &str) -> Result<String, String> {
+    if uri.is_empty() {
+        return Err("URI vazia".into());
+    }
+    if uri.contains('\\') {
+        return Err("URI com barra invertida".into());
+    }
+    if uri.starts_with('/') || uri.contains("://") {
+        return Err("URI absoluta ou com esquema não é dependência local".into());
+    }
+    // Percent-decodificação (RFC 3986): %XX hex, resultado UTF-8.
+    let raw = uri.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = raw
+                .get(i + 1..i + 3)
+                .ok_or("percent-encoding truncado na URI")?;
+            let text = std::str::from_utf8(hex).map_err(|_| "percent-encoding inválido")?;
+            let byte = u8::from_str_radix(text, 16).map_err(|_| "percent-encoding inválido")?;
+            decoded.push(byte);
+            i += 3;
+        } else {
+            decoded.push(raw[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).map_err(|_| "URI não é UTF-8 após decodificar")?;
+    if path.contains(':') {
+        return Err("URI com ':' (esquema/drive) não é dependência local".into());
+    }
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("URI com segmento vazio, '.' ou '..'".into());
+    }
+    Ok(path)
+}
+
+/// Falha ao decodificar uma data URI: conteúdo inválido ou payload que
+/// decodificaria acima do orçamento restante (detectado pelo tamanho
+/// do payload, antes de alocar qualquer byte decodificado).
+enum DataUriError {
+    Invalid(String),
+    OverLimit { decoded_len: usize },
+}
+
+/// Decodifica o payload base64 de uma data URI (`data:...;base64,...`),
+/// recusando antes de alocar se o tamanho decodificado exceder
+/// `max_bytes` (orçamento restante de dependências).
+fn decode_data_uri(uri: &str, max_bytes: usize) -> Result<Vec<u8>, DataUriError> {
+    let (meta, payload) = uri.split_once(',').ok_or_else(|| {
+        DataUriError::Invalid("data URI sem ',' separando metadados e payload".into())
+    })?;
+    if !meta.ends_with(";base64") {
+        return Err(DataUriError::Invalid(
+            "data URI sem ';base64' não é suportada nesta fatia".into(),
+        ));
+    }
+    decode_base64(payload, max_bytes)
+}
+
+fn decode_base64(payload: &str, max_bytes: usize) -> Result<Vec<u8>, DataUriError> {
+    let invalid = |message: &str| DataUriError::Invalid(message.into());
+    let bytes = payload.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return Err(invalid("base64 com comprimento inválido"));
+    }
+    let value = |byte: u8| -> Result<u32, DataUriError> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(invalid("caractere inválido em base64")),
+        }
+    };
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 || (padding > 0 && bytes.len() % 4 != 0) {
+        return Err(invalid("padding base64 inválido"));
+    }
+    let body = &bytes[..bytes.len() - padding];
+    if body.contains(&b'=') {
+        return Err(invalid("'=' fora do fim do base64"));
+    }
+    // Tamanho decodificado exato a partir do payload, conferido contra
+    // o orçamento restante ANTES de alocar: payload acima do teto não
+    // materializa vetor nenhum.
+    let decoded_len = body.len() / 4 * 3
+        + match body.len() % 4 {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            _ => return Err(invalid("base64 com comprimento inválido")),
+        };
+    if decoded_len > max_bytes {
+        return Err(DataUriError::OverLimit { decoded_len });
+    }
+    let mut out = Vec::with_capacity(decoded_len);
+    for chunk in body.chunks(4) {
+        let mut acc: u32 = 0;
+        for (index, byte) in chunk.iter().enumerate() {
+            acc |= value(*byte)? << (18 - 6 * index);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    if padding > 0 && out.len() < padding {
+        return Err(invalid("padding base64 inválido"));
+    }
+    Ok(out)
+}
+
+/// Resolve buffers e imagens externas, coletando diagnósticos.
+fn resolve_dependencies(
+    source_path: &str,
+    document: &Value,
+    glb_binary: Option<&[u8]>,
+    resolver: &DependencyResolver<'_>,
+) -> Result<Resolved, Vec<Diagnostic>> {
+    resolve_dependencies_with_limit(
+        source_path,
+        document,
+        glb_binary,
+        resolver,
+        MAX_DEPENDENCY_BYTES_TOTAL,
+    )
+}
+
+/// Orçamento de memória incremental (B3): buffers e imagens dividem o
+/// mesmo teto, cobrado a cada dependência resolvida — nunca depois de
+/// resolver tudo, e nenhuma alocação passa do orçamento restante:
+/// buffer cujo `byteLength` declarado já estoura o restante não é
+/// resolvido (o resolver nem é chamado); data URI cujo payload
+/// decodificaria acima do restante é recusada pelo tamanho do payload,
+/// antes de decodificar; chunk BIN maior que o restante não é copiado;
+/// o resolver externo recebe o restante como limite (contrato em
+/// [`DependencyResolver`]) e bytes devolvidos acima dele são
+/// descartados sem registrar/reter. Após o teto, nenhuma dependência
+/// seguinte é resolvida.
+fn resolve_dependencies_with_limit(
+    source_path: &str,
+    document: &Value,
+    glb_binary: Option<&[u8]>,
+    resolver: &DependencyResolver<'_>,
+    limit: usize,
+) -> Result<Resolved, Vec<Diagnostic>> {
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut dependencies: BTreeMap<String, ResolvedDependency> = BTreeMap::new();
+    let mut register =
+        |uri: &str, used: &[u8], pointer: &str, diagnostics: &mut Vec<Diagnostic>| {
+            let entry = ResolvedDependency {
+                uri: uri.to_string(),
+                sha256: sha256_prefixed(used),
+                byte_len: used.len() as u64,
+            };
+            match dependencies.get(uri) {
+                Some(existing) if *existing != entry => diagnostics.push(diag(
+                    "ASSET_INVALID_DOCUMENT",
+                    source_path,
+                    Some(pointer.to_string()),
+                    format!("dependência '{uri}' resolvida com conteúdos diferentes"),
+                    Some("Use uma URI por conteúdo.".into()),
+                )),
+                Some(_) => {}
+                None => {
+                    dependencies.insert(uri.to_string(), entry);
+                }
+            }
+        };
+
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    let mut total_dependency_bytes: usize = 0;
+    let mut limit_exceeded = false;
+    // Diagnóstico único de teto, para cobrança e para recusas
+    // pré-alocação (data URI/BIN) falarem a mesma língua.
+    macro_rules! limit_diag {
+        ($bytes:expr, $pointer:expr) => {
+            diag(
+                "ASSET_LIMIT_EXCEEDED",
+                source_path,
+                Some($pointer.to_string()),
+                format!(
+                    "dependências (buffers + imagens) excedem o teto de {limit} bytes \
+                     ({} já resolvidos, próxima com {})",
+                    total_dependency_bytes, $bytes
+                ),
+                Some("Reduza ou divida o asset.".into()),
+            )
+        };
+    }
+    // Cobra `bytes` do orçamento; `false` (e diagnóstico) se estourar.
+    macro_rules! charge {
+        ($bytes:expr, $pointer:expr) => {{
+            let bytes: usize = $bytes;
+            if bytes > limit.saturating_sub(total_dependency_bytes) {
+                diagnostics.push(limit_diag!(bytes, $pointer));
+                limit_exceeded = true;
+                false
+            } else {
+                total_dependency_bytes += bytes;
+                true
+            }
+        }};
+    }
+
+    if let Some(declared) = as_array(document, "buffers") {
+        for (index, buffer) in declared.iter().enumerate() {
+            if limit_exceeded {
+                break;
+            }
+            let pointer = format!("/buffers/{index}");
+            let byte_length = buffer.get("byteLength").and_then(Value::as_u64);
+            let byte_length = match byte_length {
+                Some(len) if len > 0 => len,
+                _ => {
+                    diagnostics.push(diag(
+                        "ASSET_INVALID_BUFFER",
+                        source_path,
+                        Some(format!("{pointer}/byteLength")),
+                        "buffer sem byteLength positivo".into(),
+                        Some("Declare byteLength com o tamanho real do buffer.".into()),
+                    ));
+                    buffers.push(Vec::new());
+                    continue;
+                }
+            };
+            // Pré-cobrança pelo tamanho declarado: estourar aqui significa
+            // não resolver (nem decodificar data URI, nem copiar o BIN).
+            let declared_len = usize::try_from(byte_length).unwrap_or(usize::MAX);
+            if !charge!(declared_len, format!("{pointer}/byteLength")) {
+                buffers.push(Vec::new());
+                break;
+            }
+            // A cobrança declarada é substituída pelos bytes efetivamente
+            // devolvidos (resolver pode entregar mais que o declarado).
+            total_dependency_bytes -= declared_len;
+            let uri = buffer.get("uri").and_then(Value::as_str);
+            let data: Option<Vec<u8>> = match uri {
+                None => {
+                    if index == 0 {
+                        match glb_binary {
+                            // Chunk maior que o orçamento restante não é
+                            // copiado: o tamanho já é conhecido, recusar
+                            // antes de alocar.
+                            Some(binary)
+                                if binary.len() > limit.saturating_sub(total_dependency_bytes) =>
+                            {
+                                diagnostics.push(limit_diag!(
+                                    binary.len(),
+                                    format!("{pointer}/byteLength")
+                                ));
+                                limit_exceeded = true;
+                                None
+                            }
+                            Some(binary) => Some(binary.to_vec()),
+                            None => {
+                                diagnostics.push(diag(
+                                    "ASSET_INVALID_BUFFER",
+                                    source_path,
+                                    Some(pointer.clone()),
+                                    "buffer sem uri fora de GLB (sem chunk BIN)".into(),
+                                    Some("Declare uri ou exporte como .glb.".into()),
+                                ));
+                                None
+                            }
+                        }
+                    } else {
+                        diagnostics.push(diag(
+                            "ASSET_INVALID_BUFFER",
+                            source_path,
+                            Some(pointer.clone()),
+                            "só buffers[0] pode omitir uri (chunk BIN do GLB)".into(),
+                            Some("Declare uri para este buffer.".into()),
+                        ));
+                        None
+                    }
+                }
+                Some(uri) if uri.starts_with("data:") => {
+                    match decode_data_uri(uri, limit.saturating_sub(total_dependency_bytes)) {
+                        Ok(data) => Some(data),
+                        Err(DataUriError::OverLimit { decoded_len }) => {
+                            diagnostics.push(limit_diag!(decoded_len, format!("{pointer}/uri")));
+                            limit_exceeded = true;
+                            None
+                        }
+                        Err(DataUriError::Invalid(message)) => {
+                            diagnostics.push(diag(
+                                "ASSET_INVALID_BUFFER",
+                                source_path,
+                                Some(format!("{pointer}/uri")),
+                                message,
+                                Some("Use data URI base64 válida.".into()),
+                            ));
+                            None
+                        }
+                    }
+                }
+                Some(uri) => match normalize_uri(uri) {
+                    Ok(normalized) => {
+                        match resolver(&normalized, limit.saturating_sub(total_dependency_bytes)) {
+                            Some(data) => {
+                                // Só registra dentro do orçamento: registrar
+                                // hasheia e retém metadados de bytes que serão
+                                // descartados pelo teto.
+                                if data.len() <= limit.saturating_sub(total_dependency_bytes) {
+                                    let used_len = declared_len.min(data.len());
+                                    register(
+                                        &normalized,
+                                        &data[..used_len],
+                                        &format!("{pointer}/uri"),
+                                        &mut diagnostics,
+                                    );
+                                }
+                                Some(data)
+                            }
+                            None => {
+                                diagnostics.push(diag(
+                                    "ASSET_MISSING_DEPENDENCY",
+                                    source_path,
+                                    Some(format!("{pointer}/uri")),
+                                    format!("dependência não resolvida: {normalized}"),
+                                    Some(
+                                        "Forneça o arquivo ao lado do glTF ou corrija a URI."
+                                            .into(),
+                                    ),
+                                ));
+                                None
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        diagnostics.push(diag(
+                            "ASSET_INVALID_URI",
+                            source_path,
+                            Some(format!("{pointer}/uri")),
+                            message,
+                            Some("Use URI relativa sem '..' nem esquema.".into()),
+                        ));
+                        None
+                    }
+                },
+            };
+            if limit_exceeded {
+                // Recusa pré-alocação (data URI/BIN acima do restante):
+                // diagnóstico já emitido, nada mais é resolvido.
+                buffers.push(Vec::new());
+                break;
+            }
+            match data {
+                Some(mut data) => {
+                    if !charge!(data.len(), format!("{pointer}/byteLength")) {
+                        // Descarta sem reter; nada mais é resolvido.
+                        buffers.push(Vec::new());
+                        break;
+                    }
+                    if (data.len() as u64) < byte_length {
+                        diagnostics.push(diag(
+                            "ASSET_INVALID_BUFFER",
+                            source_path,
+                            Some(format!("{pointer}/byteLength")),
+                            format!(
+                                "buffer declara {byte_length} bytes, resolvidos {}",
+                                data.len()
+                            ),
+                            Some("Corrija byteLength ou o arquivo do buffer.".into()),
+                        ));
+                        buffers.push(Vec::new());
+                    } else {
+                        // Bytes além de byteLength (padding de GLB, por
+                        // exemplo) não fazem parte do buffer.
+                        data.truncate(declared_len);
+                        buffers.push(data);
+                    }
+                }
+                None => buffers.push(Vec::new()),
+            }
+        }
+    }
+
+    // Imagens externas também são dependências resolvidas e hasheadas,
+    // mesmo sem decodificação nesta fatia: referência quebrada reprova.
+    // Sem tamanho declarado, a cobrança é pelos bytes devolvidos, antes
+    // de registrar/reter qualquer coisa.
+    if !limit_exceeded {
+        if let Some(images) = as_array(document, "images") {
+            for (index, image) in images.iter().enumerate() {
+                if limit_exceeded {
+                    break;
+                }
+                let pointer = format!("/images/{index}");
+                match image.get("uri").and_then(Value::as_str) {
+                    Some(uri) if uri.starts_with("data:") => {
+                        match decode_data_uri(uri, limit.saturating_sub(total_dependency_bytes)) {
+                            Ok(data) => {
+                                charge!(data.len(), format!("{pointer}/uri"));
+                            }
+                            Err(DataUriError::OverLimit { decoded_len }) => {
+                                diagnostics
+                                    .push(limit_diag!(decoded_len, format!("{pointer}/uri")));
+                                limit_exceeded = true;
+                            }
+                            Err(DataUriError::Invalid(message)) => diagnostics.push(diag(
+                                "ASSET_INVALID_DOCUMENT",
+                                source_path,
+                                Some(format!("{pointer}/uri")),
+                                message,
+                                Some("Use data URI base64 válida.".into()),
+                            )),
+                        }
+                    }
+                    Some(uri) => match normalize_uri(uri) {
+                        Ok(normalized) => match resolver(
+                            &normalized,
+                            limit.saturating_sub(total_dependency_bytes),
+                        ) {
+                            Some(data) => {
+                                if charge!(data.len(), format!("{pointer}/uri")) {
+                                    register(
+                                        &normalized,
+                                        &data,
+                                        &format!("{pointer}/uri"),
+                                        &mut diagnostics,
+                                    );
+                                }
+                            }
+                            None => diagnostics.push(diag(
+                                "ASSET_MISSING_DEPENDENCY",
+                                source_path,
+                                Some(format!("{pointer}/uri")),
+                                format!("dependência não resolvida: {normalized}"),
+                                Some("Forneça a imagem ao lado do glTF ou corrija a URI.".into()),
+                            )),
+                        },
+                        Err(message) => diagnostics.push(diag(
+                            "ASSET_INVALID_URI",
+                            source_path,
+                            Some(format!("{pointer}/uri")),
+                            message,
+                            Some("Use URI relativa sem '..' nem esquema.".into()),
+                        )),
+                    },
+                    None => {}
+                }
+            }
+        }
+    }
+
+    if diagnostics.is_empty() {
+        Ok(Resolved {
+            buffers,
+            dependencies: dependencies.into_values().collect(),
+        })
+    } else {
+        sort_diagnostics(&mut diagnostics);
+        Err(diagnostics)
+    }
+}
+
+fn push_diag(
+    out: &mut Vec<Diagnostic>,
+    source_path: &str,
+    code: &str,
+    pointer: String,
+    message: String,
+    suggestion: Option<String>,
+) {
+    out.push(diag(code, source_path, Some(pointer), message, suggestion));
+}
+
+/// Validação estrutural e de referências do documento inteiro.
+/// Coleta todos os diagnósticos (não para no primeiro).
+fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = Vec::new();
+
+    // asset.version / minVersion
+    match document
+        .get("asset")
+        .and_then(|asset| asset.get("version"))
+        .and_then(Value::as_str)
+    {
+        Some("2.0") => {}
+        Some(other) => push_diag(
+            &mut out,
+            source_path,
+            "ASSET_UNSUPPORTED_VERSION",
+            "/asset/version".into(),
+            format!("asset.version '{other}' não suportada (esperado '2.0')"),
+            Some("Exporte como glTF 2.0.".into()),
+        ),
+        None => push_diag(
+            &mut out,
+            source_path,
+            "ASSET_INVALID_DOCUMENT",
+            "/asset/version".into(),
+            "asset.version ausente ou não é string".into(),
+            Some("Declare \"asset\": {\"version\": \"2.0\"}.".into()),
+        ),
+    }
+    if let Some(min_version) = document
+        .get("asset")
+        .and_then(|asset| asset.get("minVersion"))
+        .and_then(Value::as_str)
+    {
+        if min_version != "2.0" {
+            push_diag(
+                &mut out,
+                source_path,
+                "ASSET_UNSUPPORTED_VERSION",
+                "/asset/minVersion".into(),
+                format!("asset.minVersion '{min_version}' não suportada (esperado '2.0')"),
+                Some("Exporte como glTF 2.0.".into()),
+            );
+        }
+    }
+    if let Some(required) = as_array(document, "extensionsRequired") {
+        for (index, extension) in required.iter().enumerate() {
+            push_diag(
+                &mut out,
+                source_path,
+                "ASSET_UNSUPPORTED_EXTENSION",
+                format!("/extensionsRequired/{index}"),
+                format!(
+                    "extensão requerida não suportada nesta fatia: {}",
+                    extension.as_str().unwrap_or("<não-string>")
+                ),
+                Some("Exporte sem extensões requeridas ou aguarde a fatia que a suporte.".into()),
+            );
+        }
+    }
+
+    // Arrays conhecidos com tipo errado reprovam em vez de serem ignorados.
+    for key in [
+        "buffers",
+        "bufferViews",
+        "accessors",
+        "meshes",
+        "materials",
+        "textures",
+        "images",
+        "samplers",
+        "nodes",
+        "scenes",
+        "cameras",
+        "skins",
+        "animations",
+    ] {
+        if let Some(value) = document.get(key) {
+            if !value.is_array() {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_DOCUMENT",
+                    format!("/{key}"),
+                    format!("'{key}' deve ser um array"),
+                    None,
+                );
+            }
+        }
+    }
+
+    let counts: BTreeMap<&str, usize> = [
+        "buffers",
+        "bufferViews",
+        "accessors",
+        "meshes",
+        "materials",
+        "textures",
+        "images",
+        "samplers",
+        "nodes",
+        "cameras",
+        "skins",
+    ]
+    .into_iter()
+    .map(|key| (key, array_len(document, key)))
+    .collect();
+
+    // Referência índice -> array alvo.
+    fn check_ref(
+        out: &mut Vec<Diagnostic>,
+        source_path: &str,
+        value: Option<&Value>,
+        target_len: usize,
+        target: &str,
+        pointer: String,
+    ) {
+        match value.and_then(Value::as_u64) {
+            Some(index) if (index as usize) < target_len => {}
+            Some(index) => out.push(diag(
+                "ASSET_INVALID_REFERENCE",
+                source_path,
+                Some(pointer),
+                format!("referência a {target}[{index}] inexistente ({target_len} declarados)"),
+                Some(format!("Corrija o índice ou declare o item em {target}[].")),
+            )),
+            None => out.push(diag(
+                "ASSET_INVALID_REFERENCE",
+                source_path,
+                Some(pointer),
+                format!("referência a {target} ausente ou não é índice inteiro"),
+                Some(format!("Use um índice válido de {target}[].")),
+            )),
+        }
+    }
+    let check =
+        |out: &mut Vec<Diagnostic>, value: Option<&Value>, target: &str, pointer: String| {
+            check_ref(
+                out,
+                source_path,
+                value,
+                counts.get(target).copied().unwrap_or(0),
+                target,
+                pointer,
+            );
+        };
+
+    // bufferViews -> buffers, faixa dentro do buffer, stride válido.
+    if let Some(views) = as_array(document, "bufferViews") {
+        for (index, view) in views.iter().enumerate() {
+            let pointer = format!("/bufferViews/{index}");
+            check(
+                &mut out,
+                view.get("buffer"),
+                "buffers",
+                format!("{pointer}/buffer"),
+            );
+            let buffer_index = view.get("buffer").and_then(Value::as_u64);
+            let byte_offset = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0);
+            let byte_length = view.get("byteLength").and_then(Value::as_u64);
+            match byte_length {
+                Some(length) if length > 0 => {
+                    if let Some(buffer) = buffer_index
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| buffers.get(i))
+                    {
+                        if byte_offset.saturating_add(length) > buffer.len() as u64 {
+                            push_diag(
+                                &mut out,
+                                source_path,
+                                "ASSET_INVALID_BUFFER",
+                                pointer.clone(),
+                                format!(
+                                    "bufferView [{byte_offset}, {}) excede o buffer de {} bytes",
+                                    byte_offset.saturating_add(length),
+                                    buffer.len()
+                                ),
+                                Some("Corrija byteOffset/byteLength do bufferView.".into()),
+                            );
+                        }
+                    }
+                }
+                _ => push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_BUFFER",
+                    format!("{pointer}/byteLength"),
+                    "bufferView sem byteLength positivo".into(),
+                    None,
+                ),
+            }
+            if let Some(stride) = view.get("byteStride") {
+                match stride.as_u64() {
+                    Some(stride) if (4..=252).contains(&stride) && stride % 4 == 0 => {}
+                    _ => push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_BUFFER",
+                        format!("{pointer}/byteStride"),
+                        "byteStride deve ser múltiplo de 4 entre 4 e 252".into(),
+                        None,
+                    ),
+                }
+            }
+        }
+    }
+
+    // accessors -> bufferViews, tipos e contagens.
+    if let Some(accessors) = as_array(document, "accessors") {
+        for (index, accessor) in accessors.iter().enumerate() {
+            let pointer = format!("/accessors/{index}");
+            if accessor.get("sparse").is_some() {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_UNSUPPORTED_FEATURE",
+                    format!("{pointer}/sparse"),
+                    "accessor sparse não suportado nesta fatia".into(),
+                    Some("Exporte accessors densos.".into()),
+                );
+            }
+            if let Some(view) = accessor.get("bufferView") {
+                check(
+                    &mut out,
+                    Some(view),
+                    "bufferViews",
+                    format!("{pointer}/bufferView"),
+                );
+            }
+            match accessor.get("componentType").and_then(Value::as_u64) {
+                Some(5120..=5126) => {}
+                _ => push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_ACCESSOR",
+                    format!("{pointer}/componentType"),
+                    "componentType fora de 5120..=5126".into(),
+                    None,
+                ),
+            }
+            match accessor.get("type").and_then(Value::as_str) {
+                Some("SCALAR" | "VEC2" | "VEC3" | "VEC4" | "MAT2" | "MAT3" | "MAT4") => {}
+                _ => push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_ACCESSOR",
+                    format!("{pointer}/type"),
+                    "type de accessor desconhecido".into(),
+                    None,
+                ),
+            }
+            match accessor.get("count").and_then(Value::as_u64) {
+                Some(count) if count > 0 && count <= MAX_ACCESSOR_COUNT => {}
+                Some(count) if count > MAX_ACCESSOR_COUNT => push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_LIMIT_EXCEEDED",
+                    format!("{pointer}/count"),
+                    format!("accessor com {count} elementos excede o teto de {MAX_ACCESSOR_COUNT}"),
+                    None,
+                ),
+                _ => push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_ACCESSOR",
+                    format!("{pointer}/count"),
+                    "accessor sem count positivo".into(),
+                    None,
+                ),
+            }
+            if let (Some(component_type), Some(byte_offset)) = (
+                accessor.get("componentType").and_then(Value::as_u64),
+                accessor.get("byteOffset").and_then(Value::as_u64),
+            ) {
+                if let Some(size) = component_size(component_type) {
+                    if byte_offset % size as u64 != 0 {
+                        push_diag(
+                            &mut out,
+                            source_path,
+                            "ASSET_INVALID_ACCESSOR",
+                            format!("{pointer}/byteOffset"),
+                            format!(
+                                "byteOffset {byte_offset} não alinhado ao componente de {size} bytes"
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+            if accessor.get("normalized").and_then(Value::as_bool) == Some(true)
+                && accessor.get("componentType").and_then(Value::as_u64) == Some(5126)
+            {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_ACCESSOR",
+                    format!("{pointer}/normalized"),
+                    "accessor float não pode ser normalized".into(),
+                    None,
+                );
+            }
+        }
+    }
+
+    // meshes -> accessors/materials; POSITION obrigatório; mode triangular.
+    match as_array(document, "meshes") {
+        Some(meshes) if !meshes.is_empty() => {
+            for (mesh_index, mesh) in meshes.iter().enumerate() {
+                let mesh_pointer = format!("/meshes/{mesh_index}");
+                match mesh.get("primitives").and_then(Value::as_array) {
+                    Some(primitives) if !primitives.is_empty() => {
+                        for (prim_index, primitive) in primitives.iter().enumerate() {
+                            let pointer = format!("{mesh_pointer}/primitives/{prim_index}");
+                            match primitive.get("attributes").and_then(Value::as_object) {
+                                Some(attributes) => {
+                                    if !attributes.contains_key("POSITION") {
+                                        push_diag(
+                                            &mut out,
+                                            source_path,
+                                            "ASSET_INVALID_GEOMETRY",
+                                            format!("{pointer}/attributes"),
+                                            "primitiva sem atributo POSITION".into(),
+                                            Some("Exporte POSITION na primitiva.".into()),
+                                        );
+                                    }
+                                    for (name, accessor) in attributes {
+                                        check(
+                                            &mut out,
+                                            Some(accessor),
+                                            "accessors",
+                                            format!("{pointer}/attributes/{name}"),
+                                        );
+                                    }
+                                }
+                                None => push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_GEOMETRY",
+                                    format!("{pointer}/attributes"),
+                                    "primitiva sem objeto attributes".into(),
+                                    None,
+                                ),
+                            }
+                            if let Some(indices) = primitive.get("indices") {
+                                check(
+                                    &mut out,
+                                    Some(indices),
+                                    "accessors",
+                                    format!("{pointer}/indices"),
+                                );
+                            }
+                            if let Some(material) = primitive.get("material") {
+                                check(
+                                    &mut out,
+                                    Some(material),
+                                    "materials",
+                                    format!("{pointer}/material"),
+                                );
+                            }
+                            if let Some(mode) = primitive.get("mode") {
+                                if mode.as_u64() != Some(4) {
+                                    push_diag(
+                                        &mut out,
+                                        source_path,
+                                        "ASSET_UNSUPPORTED_FEATURE",
+                                        format!("{pointer}/mode"),
+                                        "só primitivas triangulares (mode 4) nesta fatia".into(),
+                                        Some("Triangule a malha na exportação.".into()),
+                                    );
+                                }
+                            }
+                            if let Some(targets) =
+                                primitive.get("targets").and_then(Value::as_array)
+                            {
+                                for (target_index, target) in targets.iter().enumerate() {
+                                    if let Some(attributes) = target.as_object() {
+                                        for (name, accessor) in attributes {
+                                            check(
+                                                &mut out,
+                                                Some(accessor),
+                                                "accessors",
+                                                format!("{pointer}/targets/{target_index}/{name}"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_GEOMETRY",
+                        format!("{mesh_pointer}/primitives"),
+                        "malha sem primitivas".into(),
+                        None,
+                    ),
+                }
+            }
+        }
+        _ => push_diag(
+            &mut out,
+            source_path,
+            "ASSET_NO_GEOMETRY",
+            "/meshes".into(),
+            "documento sem malhas para importar".into(),
+            Some("Exporte ao menos uma malha.".into()),
+        ),
+    }
+
+    // materials: fatores em faixa e referências de textura.
+    if let Some(materials) = as_array(document, "materials") {
+        for (index, material) in materials.iter().enumerate() {
+            let pointer = format!("/materials/{index}");
+            let pbr = material.get("pbrMetallicRoughness");
+            validate_factor_array(
+                &mut out,
+                source_path,
+                pbr.and_then(|p| p.get("baseColorFactor")),
+                4,
+                &format!("{pointer}/pbrMetallicRoughness/baseColorFactor"),
+            );
+            validate_factor_array(
+                &mut out,
+                source_path,
+                material.get("emissiveFactor"),
+                3,
+                &format!("{pointer}/emissiveFactor"),
+            );
+            for (field, parent) in [("metallicFactor", pbr), ("roughnessFactor", pbr)] {
+                if let Some(value) = parent.and_then(|p| p.get(field)) {
+                    validate_unit_factor(
+                        &mut out,
+                        source_path,
+                        value,
+                        &format!("{pointer}/pbrMetallicRoughness/{field}"),
+                    );
+                }
+            }
+            if let Some(cutoff) = material.get("alphaCutoff") {
+                match cutoff.as_f64() {
+                    Some(value) if value.is_finite() && value >= 0.0 => {}
+                    _ => push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_MATERIAL",
+                        format!("{pointer}/alphaCutoff"),
+                        "alphaCutoff deve ser finito e >= 0".into(),
+                        None,
+                    ),
+                }
+            }
+            if let Some(mode) = material.get("alphaMode") {
+                if !matches!(mode.as_str(), Some("OPAQUE" | "MASK" | "BLEND")) {
+                    push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_MATERIAL",
+                        format!("{pointer}/alphaMode"),
+                        "alphaMode fora de OPAQUE/MASK/BLEND".into(),
+                        None,
+                    );
+                }
+            }
+            for (slot, parent, prefix) in [
+                ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
+                ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
+                ("normalTexture", Some(material), ""),
+                ("occlusionTexture", Some(material), ""),
+                ("emissiveTexture", Some(material), ""),
+            ] {
+                if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
+                    let slot_pointer = format!("{pointer}{prefix}/{slot}");
+                    check(
+                        &mut out,
+                        texture_info.get("index"),
+                        "textures",
+                        format!("{slot_pointer}/index"),
+                    );
+                    if slot == "normalTexture" {
+                        if let Some(scale) = texture_info.get("scale") {
+                            if !scale.as_f64().is_some_and(|v| v.is_finite()) {
+                                push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_MATERIAL",
+                                    format!("{slot_pointer}/scale"),
+                                    "normalTexture.scale deve ser finito".into(),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if slot == "occlusionTexture" {
+                        if let Some(strength) = texture_info.get("strength") {
+                            validate_unit_factor(
+                                &mut out,
+                                source_path,
+                                strength,
+                                &format!("{slot_pointer}/strength"),
+                            );
+                        }
+                    }
+                    if let Some(tex_coord) = texture_info.get("texCoord") {
+                        if tex_coord.as_u64().is_none() {
+                            push_diag(
+                                &mut out,
+                                source_path,
+                                "ASSET_INVALID_MATERIAL",
+                                format!("{slot_pointer}/texCoord"),
+                                "texCoord deve ser índice inteiro >= 0".into(),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // textures -> images/samplers; images uri xor bufferView.
+    if let Some(textures) = as_array(document, "textures") {
+        for (index, texture) in textures.iter().enumerate() {
+            let pointer = format!("/textures/{index}");
+            if let Some(source) = texture.get("source") {
+                check(
+                    &mut out,
+                    Some(source),
+                    "images",
+                    format!("{pointer}/source"),
+                );
+            }
+            if let Some(sampler) = texture.get("sampler") {
+                check(
+                    &mut out,
+                    Some(sampler),
+                    "samplers",
+                    format!("{pointer}/sampler"),
+                );
+            }
+        }
+    }
+    if let Some(images) = as_array(document, "images") {
+        for (index, image) in images.iter().enumerate() {
+            let pointer = format!("/images/{index}");
+            let has_uri = image.get("uri").is_some();
+            let has_view = image.get("bufferView").is_some();
+            if has_uri == has_view {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_DOCUMENT",
+                    pointer.clone(),
+                    "imagem deve ter exatamente um de uri/bufferView".into(),
+                    None,
+                );
+            }
+            if has_view {
+                check(
+                    &mut out,
+                    image.get("bufferView"),
+                    "bufferViews",
+                    format!("{pointer}/bufferView"),
+                );
+                if image.get("mimeType").and_then(Value::as_str).is_none() {
+                    push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_DOCUMENT",
+                        format!("{pointer}/mimeType"),
+                        "imagem em bufferView exige mimeType".into(),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // scenes/nodes: referências e ciclo na hierarquia.
+    if let Some(scene) = document.get("scene") {
+        let scenes_len = array_len(document, "scenes");
+        check_ref(
+            &mut out,
+            source_path,
+            Some(scene),
+            scenes_len,
+            "scenes",
+            "/scene".into(),
+        );
+    }
+    if let Some(scenes) = as_array(document, "scenes") {
+        for (index, scene) in scenes.iter().enumerate() {
+            if let Some(nodes) = scene.get("nodes").and_then(Value::as_array) {
+                for (node_index, node) in nodes.iter().enumerate() {
+                    check(
+                        &mut out,
+                        Some(node),
+                        "nodes",
+                        format!("/scenes/{index}/nodes/{node_index}"),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(nodes) = as_array(document, "nodes") {
+        for (index, node) in nodes.iter().enumerate() {
+            let pointer = format!("/nodes/{index}");
+            for (field, target) in [("mesh", "meshes"), ("camera", "cameras"), ("skin", "skins")] {
+                if let Some(value) = node.get(field) {
+                    check(&mut out, Some(value), target, format!("{pointer}/{field}"));
+                }
+            }
+            if node.get("matrix").is_some()
+                && (node.get("translation").is_some()
+                    || node.get("rotation").is_some()
+                    || node.get("scale").is_some())
+            {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_DOCUMENT",
+                    pointer.clone(),
+                    "nó com matrix e TRS ao mesmo tempo".into(),
+                    Some("Use matrix ou translation/rotation/scale.".into()),
+                );
+            }
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for (child_index, child) in children.iter().enumerate() {
+                    check(
+                        &mut out,
+                        Some(child),
+                        "nodes",
+                        format!("{pointer}/children/{child_index}"),
+                    );
+                }
+            }
+        }
+        // Ciclo: DFS iterativa com cores (0=branco, 1=cinza, 2=preto).
+        let mut color = vec![0u8; nodes.len()];
+        for start in 0..nodes.len() {
+            if color[start] != 0 {
+                continue;
+            }
+            let mut stack: Vec<(usize, bool)> = vec![(start, false)];
+            while let Some((node_index, closing)) = stack.pop() {
+                if closing {
+                    color[node_index] = 2;
+                    continue;
+                }
+                if color[node_index] == 1 {
+                    push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_DOCUMENT",
+                        format!("/nodes/{node_index}/children"),
+                        "ciclo na hierarquia de nós".into(),
+                        Some("Remova a referência circular entre nós.".into()),
+                    );
+                    continue;
+                }
+                if color[node_index] == 2 {
+                    continue;
+                }
+                color[node_index] = 1;
+                stack.push((node_index, true));
+                if let Some(children) = nodes
+                    .get(node_index)
+                    .and_then(|node| node.get("children"))
+                    .and_then(Value::as_array)
+                {
+                    for child in children {
+                        if let Some(child_index) = child
+                            .as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|i| *i < nodes.len())
+                        {
+                            stack.push((child_index, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // skins/animations: só referências (dados fora desta fatia).
+    if let Some(skins) = as_array(document, "skins") {
+        for (index, skin) in skins.iter().enumerate() {
+            let pointer = format!("/skins/{index}");
+            if let Some(accessor) = skin.get("inverseBindMatrices") {
+                check(
+                    &mut out,
+                    Some(accessor),
+                    "accessors",
+                    format!("{pointer}/inverseBindMatrices"),
+                );
+            }
+            if let Some(skeleton) = skin.get("skeleton") {
+                check(
+                    &mut out,
+                    Some(skeleton),
+                    "nodes",
+                    format!("{pointer}/skeleton"),
+                );
+            }
+            if let Some(joints) = skin.get("joints").and_then(Value::as_array) {
+                for (joint_index, joint) in joints.iter().enumerate() {
+                    check(
+                        &mut out,
+                        Some(joint),
+                        "nodes",
+                        format!("{pointer}/joints/{joint_index}"),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(animations) = as_array(document, "animations") {
+        for (index, animation) in animations.iter().enumerate() {
+            let pointer = format!("/animations/{index}");
+            let samplers_len = animation
+                .get("samplers")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if let Some(channels) = animation.get("channels").and_then(Value::as_array) {
+                for (channel_index, channel) in channels.iter().enumerate() {
+                    check_ref(
+                        &mut out,
+                        source_path,
+                        channel.get("sampler"),
+                        samplers_len,
+                        "samplers",
+                        format!("{pointer}/channels/{channel_index}/sampler"),
+                    );
+                    if let Some(node) = channel.get("target").and_then(|target| target.get("node"))
+                    {
+                        check(
+                            &mut out,
+                            Some(node),
+                            "nodes",
+                            format!("{pointer}/channels/{channel_index}/target/node"),
+                        );
+                    }
+                }
+            }
+            if let Some(samplers) = animation.get("samplers").and_then(Value::as_array) {
+                for (sampler_index, sampler) in samplers.iter().enumerate() {
+                    for field in ["input", "output"] {
+                        check(
+                            &mut out,
+                            sampler.get(field),
+                            "accessors",
+                            format!("{pointer}/samplers/{sampler_index}/{field}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    sort_diagnostics(&mut out);
+    out
+}
+
+fn validate_factor_array(
+    out: &mut Vec<Diagnostic>,
+    source_path: &str,
+    value: Option<&Value>,
+    expected_len: usize,
+    pointer: &str,
+) {
+    if let Some(value) = value {
+        let valid = value.as_array().is_some_and(|items| {
+            items.len() == expected_len
+                && items.iter().all(|item| {
+                    item.as_f64()
+                        .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+                })
+        });
+        if !valid {
+            out.push(diag(
+                "ASSET_INVALID_MATERIAL",
+                source_path,
+                Some(pointer.to_string()),
+                format!("fator deve ter {expected_len} componentes finitos em 0..=1"),
+                None,
+            ));
+        }
+    }
+}
+
+fn validate_unit_factor(
+    out: &mut Vec<Diagnostic>,
+    source_path: &str,
+    value: &Value,
+    pointer: &str,
+) {
+    let valid = value
+        .as_f64()
+        .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+    if !valid {
+        out.push(diag(
+            "ASSET_INVALID_MATERIAL",
+            source_path,
+            Some(pointer.to_string()),
+            "fator deve ser finito em 0..=1".into(),
+            None,
+        ));
+    }
+}
+
+fn factor_array<const N: usize>(value: Option<&Value>, default: [f32; N]) -> [f32; N] {
+    let mut out = default;
+    if let Some(items) = value.and_then(Value::as_array) {
+        for (slot, item) in out.iter_mut().zip(items.iter()) {
+            if let Some(number) = item.as_f64() {
+                *slot = number as f32;
+            }
+        }
+    }
+    out
+}
+
+fn texture_ref(value: Option<&Value>, extra_field: Option<&str>) -> Option<TextureRef> {
+    let info = value?;
+    let texture = info.get("index")?.as_u64()?;
+    let extra = extra_field
+        .and_then(|field| info.get(field))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
+    Some(TextureRef {
+        texture: usize::try_from(texture).unwrap_or(usize::MAX),
+        tex_coord: info
+            .get("texCoord")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        scale: if extra_field == Some("scale") {
+            Some(extra.unwrap_or(1.0))
+        } else {
+            None
+        },
+        strength: if extra_field == Some("strength") {
+            Some(extra.unwrap_or(1.0))
+        } else {
+            None
+        },
+    })
+}
+
+fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
+    let Some(materials) = as_array(document, "materials") else {
+        return Vec::new();
+    };
+    materials
+        .iter()
+        .map(|material| {
+            let pbr = material.get("pbrMetallicRoughness");
+            PbrMaterial {
+                name: material
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                base_color_factor: factor_array(
+                    pbr.and_then(|p| p.get("baseColorFactor")),
+                    [1.0, 1.0, 1.0, 1.0],
+                ),
+                metallic_factor: pbr
+                    .and_then(|p| p.get("metallicFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.0, |v| v as f32),
+                roughness_factor: pbr
+                    .and_then(|p| p.get("roughnessFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.0, |v| v as f32),
+                emissive_factor: factor_array(material.get("emissiveFactor"), [0.0, 0.0, 0.0]),
+                alpha_mode: match material.get("alphaMode").and_then(Value::as_str) {
+                    Some("MASK") => AlphaMode::Mask,
+                    Some("BLEND") => AlphaMode::Blend,
+                    _ => AlphaMode::Opaque,
+                },
+                alpha_cutoff: material
+                    .get("alphaCutoff")
+                    .and_then(Value::as_f64)
+                    .map_or(0.5, |v| v as f32),
+                double_sided: material
+                    .get("doubleSided")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                base_color_texture: texture_ref(pbr.and_then(|p| p.get("baseColorTexture")), None),
+                metallic_roughness_texture: texture_ref(
+                    pbr.and_then(|p| p.get("metallicRoughnessTexture")),
+                    None,
+                ),
+                normal_texture: texture_ref(material.get("normalTexture"), Some("scale")),
+                occlusion_texture: texture_ref(material.get("occlusionTexture"), Some("strength")),
+                emissive_texture: texture_ref(material.get("emissiveTexture"), None),
+            }
+        })
+        .collect()
+}
+
+fn component_size(component_type: u64) -> Option<usize> {
+    match component_type {
+        5120 | 5121 => Some(1),
+        5122 | 5123 => Some(2),
+        5125 | 5126 => Some(4),
+        _ => None,
+    }
+}
+
+fn type_components(accessor_type: &str) -> Option<usize> {
+    match accessor_type {
+        "SCALAR" => Some(1),
+        "VEC2" => Some(2),
+        "VEC3" => Some(3),
+        "VEC4" | "MAT2" => Some(4),
+        "MAT3" => Some(9),
+        "MAT4" => Some(16),
+        _ => None,
+    }
+}
+
+/// Lê um accessor como vetores de `f32` (inteiros normalizados convertidos;
+/// accessor sem bufferView lê zeros, como manda a especificação).
+fn read_accessor_f32(
+    prepared: &Prepared,
+    accessor_index: usize,
+    pointer: &str,
+) -> Result<Vec<Vec<f32>>, Vec<Diagnostic>> {
+    let invalid = |message: String| {
+        vec![diag(
+            "ASSET_INVALID_ACCESSOR",
+            &prepared.source_path,
+            Some(pointer.to_string()),
+            message,
+            None,
+        )]
+    };
+    let accessor = as_array(&prepared.document, "accessors")
+        .and_then(|accessors| accessors.get(accessor_index))
+        .ok_or_else(|| invalid("accessor inexistente".into()))?;
+    let component_type = accessor
+        .get("componentType")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("componentType ausente".into()))?;
+    let components = accessor
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(type_components)
+        .ok_or_else(|| invalid("type desconhecido".into()))?;
+    let count = accessor
+        .get("count")
+        .and_then(Value::as_u64)
+        .and_then(|c| usize::try_from(c).ok())
+        .ok_or_else(|| invalid("count ausente".into()))?;
+    let normalized = accessor
+        .get("normalized")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(view_index) = accessor
+        .get("bufferView")
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+    else {
+        return Ok(vec![vec![0.0; components]; count]);
+    };
+    let view = as_array(&prepared.document, "bufferViews")
+        .and_then(|views| views.get(view_index))
+        .ok_or_else(|| invalid("bufferView inexistente".into()))?;
+    let buffer_index = view
+        .get("buffer")
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or_else(|| invalid("bufferView sem buffer".into()))?;
+    let buffer = prepared
+        .buffers
+        .get(buffer_index)
+        .ok_or_else(|| invalid("buffer inexistente".into()))?;
+    let element_size = component_size(component_type)
+        .ok_or_else(|| invalid("componentType desconhecido".into()))?
+        * components;
+    let stride = view
+        .get("byteStride")
+        .and_then(Value::as_u64)
+        .and_then(|s| usize::try_from(s).ok())
+        .unwrap_or(element_size);
+    if stride < element_size {
+        return Err(invalid(format!(
+            "byteStride {stride} menor que o elemento de {element_size} bytes"
+        )));
+    }
+    let base = view
+        .get("byteOffset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(
+            accessor
+                .get("byteOffset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    let base = usize::try_from(base).map_err(|_| invalid("offset grande demais".into()))?;
+    let view_length = view
+        .get("byteLength")
+        .and_then(Value::as_u64)
+        .and_then(|l| usize::try_from(l).ok())
+        .ok_or_else(|| invalid("bufferView sem byteLength".into()))?;
+    let view_start = view
+        .get("byteOffset")
+        .and_then(Value::as_u64)
+        .and_then(|o| usize::try_from(o).ok())
+        .unwrap_or(0);
+    let view_end = view_start.saturating_add(view_length).min(buffer.len());
+
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(count);
+    for element in 0..count {
+        let start = base
+            .checked_add(element.saturating_mul(stride))
+            .ok_or_else(|| invalid("offset de accessor estoura".into()))?;
+        let end = start
+            .checked_add(element_size)
+            .ok_or_else(|| invalid("offset de accessor estoura".into()))?;
+        if end > view_end {
+            return Err(invalid(format!(
+                "accessor lê [{start}, {end}) fora do bufferView que termina em {view_end}"
+            )));
+        }
+        let bytes = &buffer[start..end];
+        let mut values = Vec::with_capacity(components);
+        let size = element_size / components;
+        for component in 0..components {
+            let chunk = &bytes[component * size..(component + 1) * size];
+            values.push(read_component(chunk, component_type, normalized));
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
+fn read_component(bytes: &[u8], component_type: u64, normalized: bool) -> f32 {
+    match component_type {
+        5120 => {
+            let value = f32::from(bytes[0] as i8);
+            if normalized {
+                (value / 127.0).max(-1.0)
+            } else {
+                value
+            }
+        }
+        5121 => {
+            let value = f32::from(bytes[0]);
+            if normalized {
+                value / 255.0
+            } else {
+                value
+            }
+        }
+        5122 => {
+            let value = f32::from(i16::from_le_bytes([bytes[0], bytes[1]]));
+            if normalized {
+                (value / 32_767.0).max(-1.0)
+            } else {
+                value
+            }
+        }
+        5123 => {
+            let value = f32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+            if normalized {
+                value / 65_535.0
+            } else {
+                value
+            }
+        }
+        5125 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+        _ => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+    }
+}
+
+fn decode_meshes(prepared: &Prepared) -> Result<Vec<Mesh>, Vec<Diagnostic>> {
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut meshes: Vec<Mesh> = Vec::new();
+    let Some(declared) = as_array(&prepared.document, "meshes") else {
+        return Ok(meshes);
+    };
+    for (mesh_index, mesh) in declared.iter().enumerate() {
+        let mut primitives: Vec<Primitive> = Vec::new();
+        if let Some(declared_primitives) = mesh.get("primitives").and_then(Value::as_array) {
+            for (prim_index, primitive) in declared_primitives.iter().enumerate() {
+                let pointer = format!("/meshes/{mesh_index}/primitives/{prim_index}");
+                match decode_primitive(prepared, primitive, &pointer) {
+                    Ok(decoded) => primitives.push(decoded),
+                    Err(mut errors) => diagnostics.append(&mut errors),
+                }
+            }
+        }
+        meshes.push(Mesh {
+            name: mesh.get("name").and_then(Value::as_str).map(str::to_string),
+            primitives,
+        });
+    }
+    if diagnostics.is_empty() {
+        Ok(meshes)
+    } else {
+        sort_diagnostics(&mut diagnostics);
+        Err(diagnostics)
+    }
+}
+
+fn attribute_accessor(primitive: &Value, name: &str) -> Option<usize> {
+    primitive
+        .get("attributes")
+        .and_then(|attributes| attributes.get(name))
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+}
+
+/// Forma de um accessor: (`type`, `componentType`, `normalized`).
+fn accessor_shape(prepared: &Prepared, accessor_index: usize) -> Option<(&str, u64, bool)> {
+    let accessor = as_array(&prepared.document, "accessors")?.get(accessor_index)?;
+    Some((
+        accessor.get("type").and_then(Value::as_str)?,
+        accessor.get("componentType").and_then(Value::as_u64)?,
+        accessor
+            .get("normalized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    ))
+}
+
+fn decode_primitive(
+    prepared: &Prepared,
+    primitive: &Value,
+    pointer: &str,
+) -> Result<Primitive, Vec<Diagnostic>> {
+    let invalid = |code: &str, at: String, message: String| {
+        vec![diag(code, &prepared.source_path, Some(at), message, None)]
+    };
+    let position_accessor = attribute_accessor(primitive, "POSITION").ok_or_else(|| {
+        invalid(
+            "ASSET_INVALID_GEOMETRY",
+            format!("{pointer}/attributes/POSITION"),
+            "primitiva sem POSITION".into(),
+        )
+    })?;
+    // POSITION: VEC3 float, com min/max obrigatórios na especificação.
+    let accessor = as_array(&prepared.document, "accessors")
+        .and_then(|accessors| accessors.get(position_accessor));
+    if let Some(accessor) = accessor {
+        if accessor.get("type").and_then(Value::as_str) != Some("VEC3")
+            || accessor.get("componentType").and_then(Value::as_u64) != Some(5126)
+        {
+            return Err(invalid(
+                "ASSET_INVALID_GEOMETRY",
+                format!("{pointer}/attributes/POSITION"),
+                "POSITION deve ser VEC3 float (componentType 5126)".into(),
+            ));
+        }
+        let min = accessor.get("min").and_then(Value::as_array);
+        let max = accessor.get("max").and_then(Value::as_array);
+        let numeric = |values: Option<&Vec<Value>>| {
+            values.is_some_and(|items| {
+                items.len() == 3
+                    && items
+                        .iter()
+                        .all(|item| item.as_f64().is_some_and(|v| v.is_finite()))
+            })
+        };
+        if !numeric(min) || !numeric(max) {
+            return Err(invalid(
+                "ASSET_INVALID_GEOMETRY",
+                format!("/accessors/{position_accessor}"),
+                "accessor POSITION exige min/max de 3 componentes".into(),
+            ));
+        }
+    }
+    let raw_positions = read_accessor_f32(
+        prepared,
+        position_accessor,
+        &format!("{pointer}/attributes/POSITION"),
+    )?;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(raw_positions.len());
+    for value in &raw_positions {
+        let position = [value[0], value[1], value[2]];
+        if !position.iter().all(|c| c.is_finite()) {
+            return Err(invalid(
+                "ASSET_INVALID_GEOMETRY",
+                format!("{pointer}/attributes/POSITION"),
+                "posição não finita (NaN/infinito)".into(),
+            ));
+        }
+        positions.push(position);
+    }
+    if let Some(accessor) = accessor {
+        let min = factor_array(accessor.get("min"), [f32::MIN; 3]);
+        let max = factor_array(accessor.get("max"), [f32::MAX; 3]);
+        let outside = positions.iter().any(|position| {
+            (0..3).any(|axis| position[axis] < min[axis] || position[axis] > max[axis])
+        });
+        if outside {
+            return Err(invalid(
+                "ASSET_INVALID_GEOMETRY",
+                format!("/accessors/{position_accessor}/min"),
+                "posições fora do min/max declarado".into(),
+            ));
+        }
+    }
+
+    let normals = match attribute_accessor(primitive, "NORMAL") {
+        Some(accessor_index) => {
+            // glTF 2.0: NORMAL é VEC3 float ou byte/short normalized.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("VEC3", 5126, false) | ("VEC3", 5120 | 5122, true))
+            );
+            if !valid_shape {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/NORMAL"),
+                    "NORMAL deve ser VEC3 float ou byte/short normalized".into(),
+                ));
+            }
+            let raw = read_accessor_f32(
+                prepared,
+                accessor_index,
+                &format!("{pointer}/attributes/NORMAL"),
+            )?;
+            if raw.len() != positions.len() || raw.iter().any(|v| v.len() != 3) {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/NORMAL"),
+                    "NORMAL deve ser VEC3 com a mesma contagem de POSITION".into(),
+                ));
+            }
+            let mut normals: Vec<[f32; 3]> = Vec::with_capacity(raw.len());
+            for value in &raw {
+                let normal = [value[0], value[1], value[2]];
+                if !normal.iter().all(|c| c.is_finite()) {
+                    return Err(invalid(
+                        "ASSET_INVALID_GEOMETRY",
+                        format!("{pointer}/attributes/NORMAL"),
+                        "normal não finita (NaN/infinito)".into(),
+                    ));
+                }
+                normals.push(normal);
+            }
+            Some(normals)
+        }
+        None => None,
+    };
+
+    let tex_coords = match attribute_accessor(primitive, "TEXCOORD_0") {
+        Some(accessor_index) => {
+            // glTF 2.0: TEXCOORD é VEC2 float ou ubyte/ushort normalized.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("VEC2", 5126, false) | ("VEC2", 5121 | 5123, true))
+            );
+            if !valid_shape {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/TEXCOORD_0"),
+                    "TEXCOORD_0 deve ser VEC2 float ou ubyte/ushort normalized".into(),
+                ));
+            }
+            let raw = read_accessor_f32(
+                prepared,
+                accessor_index,
+                &format!("{pointer}/attributes/TEXCOORD_0"),
+            )?;
+            if raw.len() != positions.len() || raw.iter().any(|v| v.len() != 2) {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/TEXCOORD_0"),
+                    "TEXCOORD_0 deve ser VEC2 com a mesma contagem de POSITION".into(),
+                ));
+            }
+            let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(raw.len());
+            for value in &raw {
+                let uv = [value[0], value[1]];
+                if !uv.iter().all(|c| c.is_finite()) {
+                    return Err(invalid(
+                        "ASSET_INVALID_GEOMETRY",
+                        format!("{pointer}/attributes/TEXCOORD_0"),
+                        "UV não finito (NaN/infinito)".into(),
+                    ));
+                }
+                uvs.push(uv);
+            }
+            Some(uvs)
+        }
+        None => None,
+    };
+
+    let indices = match primitive.get("indices").and_then(Value::as_u64) {
+        Some(accessor_index) => {
+            let accessor_index = usize::try_from(accessor_index).unwrap_or(usize::MAX);
+            // Índices nunca são normalized: converteria 1 em fração e o
+            // truncamento produziria índice errado em silêncio.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("SCALAR", 5121 | 5123 | 5125, false))
+            );
+            if !valid_shape {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/indices"),
+                    "indices deve ser SCALAR ubyte/ushort/uint".into(),
+                ));
+            }
+            let raw = read_accessor_f32(prepared, accessor_index, &format!("{pointer}/indices"))?;
+            let mut indices: Vec<u32> = Vec::with_capacity(raw.len());
+            for value in &raw {
+                let index = value[0];
+                if !index.is_finite() || index < 0.0 || index >= positions.len() as f32 {
+                    return Err(invalid(
+                        "ASSET_INVALID_REFERENCE",
+                        format!("{pointer}/indices"),
+                        format!(
+                            "índice {index} fora dos {} vértices da primitiva",
+                            positions.len()
+                        ),
+                    ));
+                }
+                indices.push(index as u32);
+            }
+            indices
+        }
+        None => (0..positions.len())
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+            .collect(),
+    };
+    if indices.len() % 3 != 0 {
+        return Err(invalid(
+            "ASSET_INVALID_GEOMETRY",
+            format!("{pointer}/indices"),
+            format!(
+                "primitiva triangular com {} índices (não múltiplo de 3)",
+                indices.len()
+            ),
+        ));
+    }
+
+    Ok(Primitive {
+        positions,
+        normals,
+        tex_coords,
+        indices,
+        material: primitive
+            .get("material")
+            .and_then(Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok()),
+    })
+}
+
+/// Conjunto de URIs externas declaradas (buffers + imagens), para quem
+/// compõe o processo pré-carregar dependências antes de importar.
+pub fn declared_external_uris(document_bytes: &[u8]) -> Result<BTreeSet<String>, Vec<Diagnostic>> {
+    let (document, _) = parse_container("<documento>", document_bytes)?;
+    let mut uris = BTreeSet::new();
+    for key in ["buffers", "images"] {
+        if let Some(items) = as_array(&document, key) {
+            for item in items {
+                if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                    if !uri.starts_with("data:") {
+                        if let Ok(normalized) = normalize_uri(uri) {
+                            uris.insert(normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(uris)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    fn codes(result: &Result<Resolved, Vec<Diagnostic>>) -> Vec<&str> {
+        match result {
+            Ok(_) => Vec::new(),
+            Err(diagnostics) => diagnostics.iter().map(|d| d.code.as_str()).collect(),
+        }
+    }
+
+    #[test]
+    fn dependency_budget_is_incremental_across_buffers_and_images() {
+        // Teto de 10: buffer de 6 resolve, imagem de 6 estoura o
+        // combinado (6+6 > 10) e a imagem seguinte nem é resolvida.
+        let document = json!({
+            "buffers": [{"byteLength": 6, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}, {"uri": "b.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str, _limit: usize| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 6])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin", "a.png"]);
+    }
+
+    #[test]
+    fn dependency_budget_stops_before_resolving_declared_overflow() {
+        // Segundo buffer declarado já estoura: resolver não é chamado
+        // para ele nem para a imagem seguinte.
+        let document = json!({
+            "buffers": [
+                {"byteLength": 6, "uri": "a.bin"},
+                {"byteLength": 6, "uri": "b.bin"}
+            ],
+            "images": [{"uri": "a.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str, _limit: usize| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 6])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin"]);
+    }
+
+    #[test]
+    fn dependency_budget_charges_actual_bytes_over_declared() {
+        // Resolver entrega mais que o declarado: cobrança é pelos bytes
+        // efetivos, e o excesso reprova sem registrar a dependência.
+        let document = json!({
+            "buffers": [{"byteLength": 4, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str, _limit: usize| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 11])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin"]);
+    }
+
+    #[test]
+    fn dependency_budget_exact_limit_passes() {
+        let document = json!({
+            "buffers": [{"byteLength": 6, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}]
+        });
+        let resolver =
+            |uri: &str, _limit: usize| Some(vec![0u8; if uri.ends_with(".bin") { 6 } else { 4 }]);
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(result.is_ok());
+    }
+    #[test]
+    fn dependency_budget_refuses_data_uri_before_decoding_over_limit() {
+        // Buffer declara 4 (cabe), mas o payload decodificaria 30 bytes
+        // com teto 10: recusa pelo tamanho do payload, sem decodificar,
+        // e a imagem seguinte nem é resolvida.
+        let payload = "A".repeat(40);
+        let document = json!({
+            "buffers": [{"byteLength": 4, "uri": format!("data:application/octet-stream;base64,{payload}")}],
+            "images": [{"uri": "a.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str, _limit: usize| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 4])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn dependency_budget_refuses_image_data_uri_over_remaining() {
+        // Buffer externo de 6 consome parte do teto 10; imagem data URI
+        // de 6 decodificados estoura o restante (4) e é recusada antes
+        // de decodificar; imagem seguinte não é resolvida.
+        let payload = "A".repeat(8);
+        let document = json!({
+            "buffers": [{"byteLength": 6, "uri": "a.bin"}],
+            "images": [
+                {"uri": format!("data:image/png;base64,{payload}")},
+                {"uri": "b.png"}
+            ]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str, _limit: usize| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 6])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin"]);
+    }
+
+    #[test]
+    fn dependency_budget_refuses_bin_chunk_over_remaining_without_copy() {
+        // Chunk BIN de 30 bytes com teto 10 e byteLength declarado 4:
+        // recusado pelo tamanho conhecido, sem copiar o chunk.
+        let document = json!({
+            "buffers": [{"byteLength": 4}],
+            "images": [{"uri": "a.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str, _limit: usize| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 4])
+        };
+        let binary = vec![0u8; 30];
+        let result =
+            resolve_dependencies_with_limit("hero.glb", &document, Some(&binary), &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn dependency_resolver_receives_remaining_budget_as_limit() {
+        // O resolver externo recebe o orçamento restante de cada chamada
+        // (10 para o buffer, 4 para a imagem após cobrar 6), para nunca
+        // materializar além do teto + sentinela.
+        let document = json!({
+            "buffers": [{"byteLength": 6, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}]
+        });
+        let limits = RefCell::new(Vec::new());
+        let resolver = |uri: &str, limit: usize| {
+            limits.borrow_mut().push((uri.to_string(), limit));
+            Some(vec![0u8; if uri.ends_with(".bin") { 6 } else { 4 }])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            *limits.borrow(),
+            vec![("a.bin".to_string(), 10), ("a.png".to_string(), 4)]
+        );
+    }
+
+    #[test]
+    fn dependency_budget_data_uri_exact_limit_passes() {
+        // Payload que decodifica exatamente o teto não é recusado.
+        let payload = "A".repeat(12); // 9 bytes decodificados
+        let document = json!({
+            "buffers": [{"byteLength": 9, "uri": format!("data:application/octet-stream;base64,{payload}")}]
+        });
+        let resolver = |_uri: &str, _limit: usize| None;
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 9);
+        assert!(result.is_ok(), "{result:?}");
+    }
+    #[test]
+    fn data_uri_decoding_edge_cases() {
+        let resolver = |_uri: &str, _limit: usize| None;
+        // Inválidas: sem ',' separando metadados, comprimento % 4 == 1,
+        // padding excessivo e '=' fora do fim.
+        for uri in [
+            "data:application/octet-stream;base64QUJD",
+            "data:application/octet-stream;base64,Q",
+            "data:application/octet-stream;base64,QQ===",
+            "data:application/octet-stream;base64,Q=Q=",
+        ] {
+            let document = json!({"buffers": [{"byteLength": 3, "uri": uri}]});
+            let result =
+                resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+            assert!(
+                codes(&result).contains(&"ASSET_INVALID_BUFFER"),
+                "{uri}: {result:?}"
+            );
+        }
+        // Válidas sem padding (resto 2 => 1 byte) e com '+'/'/'.
+        for (uri, byte_length) in [
+            ("data:application/octet-stream;base64,QQ", 1),
+            ("data:application/octet-stream;base64,+/8=", 2),
+        ] {
+            let document = json!({"buffers": [{"byteLength": byte_length, "uri": uri}]});
+            let result =
+                resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+            assert!(result.is_ok(), "{uri}: {result:?}");
+        }
+        // Imagem data URI válida dentro do orçamento é cobrada e passa.
+        let document = json!({"images": [{"uri": "data:image/png;base64,QUJD"}]});
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(result.is_ok(), "{result:?}");
+    }
+}

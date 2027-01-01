@@ -1,6 +1,6 @@
 # AI-Native Cloud Game Engine
 
-> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 10 crates (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`), fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 9 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`, `render_capture`, `regression_diff`, `export_build`) e nenhuma declarada sem implementação.
+> **Status:** C0 e C1 fechados — loop vertical só-MCP provado (#69) e colisão mínima com gate visual e golden PNG (#70). Workspace Rust com 11 crates (`engine-ir`, `engine-core`, `engine-physics`, `engine-scene`, `engine-render`, `engine-shaders`, `engine-runtime`, `engine-mcp`, `engine-script`, `engine-export`, `engine-assets`), fronteiras impostas por gate e ADRs 0001–0011. Contrato MCP v1 com 9 ferramentas declaradas, 9 implementadas (`project_validate`, `physics_step`, `scene_get`, `entity_list`, `scene_patch`, `shader_check`, `render_capture`, `regression_diff`, `export_build`) e nenhuma declarada sem implementação.
 
 Motor de jogos próprio projetado para alta fidelidade gráfica. **Estado atual:** física determinística, shaders Slang via IR único, gate visual em CPU e operação por **agentes de IA via MCP local**. **Alvo futuro:** ray tracing (Vulkan RT), assets PBR/glTF, operação na nuvem dirigida por interface web leve (inclusive no celular) e exportação de **jogos nativos standalone** sem dependência de streaming no produto final.
 
@@ -22,6 +22,7 @@ Motor de jogos próprio projetado para alta fidelidade gráfica. **Estado atual:
 - `docs/architecture/05-artifact-contract.md` — Contrato de artefatos.
 - `docs/architecture/06-shaders-pipeline.md` — Pipeline de shaders Slang.
 - `docs/architecture/07-visual-gate.md` — Gate visual e golden frame do C1.
+- `docs/architecture/08-assets-gltf.md` — Ingestão glTF 2.0 e cache por hash (fatia 1 da #12).
 - `docs/adr/` — Registros de Decisão Arquitetural (ADRs).
 - `docs/process/scrum-and-github-workflow.md` — Scrum, Milestones, Labels, Projects e DoD.
 - `orchestrator.yml` — Perfil declarativo para o orquestrador de agentes (checks exigidos, revisão cruzada, autonomia atual: merge só com autorização humana).

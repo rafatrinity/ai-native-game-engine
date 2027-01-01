@@ -1,6 +1,6 @@
 # Contrato de identidade e proveniência de artefatos
 
-Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. Não implementa armazenamento, lookup, invalidação operacional nem integração com os consumidores de #10/#12/#13.
+Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. A fatia 1 da #12 (`engine-assets`) é o primeiro consumidor: a identidade completa é a chave do cache de importação glTF e cada resultado carrega o manifesto de proveniência (ver [08-assets-gltf.md](08-assets-gltf.md)). Shaders (#10) e builds (#13) ainda não adotaram.
 
 ## Identidade
 
@@ -71,4 +71,4 @@ Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_I
 
 ## Limites desta fatia
 
-Nenhum cache é criado ou consultado. Nenhum consumidor de #10/#12/#13 é alterado. Esta fatia estabelece apenas o contrato de identidade, manifesto, validação e seus testes.
+Esta fatia estabelece apenas o contrato de identidade, manifesto, validação e seus testes. A adoção começou na fatia 1 da #12 (cache de assets); #10/#13 seguem sem consumir.
