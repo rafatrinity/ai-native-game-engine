@@ -19,7 +19,7 @@ versão maior + ADR, como no IR.
 | `scene_patch` | `scene-patch.request` | `scene-patch.response` | Escrita atômica com controle otimista e idempotência. |
 | `shader_check` | `shader-check.request` | `shader-check.response` | Leitura: compila Slang para os targets e devolve bindings/hashes. |
 | `physics_step` | `physics-step.request` | `physics-step.response` | Simulação determinística headless: `seed` + `dt` fixo + `ticks`, devolve `world_state_hash`/`simulation_result_hash` (e `state_hash` deprecated). |
-| `render_capture` | `render-capture.request` | `render-capture.response` | Captura headless CPU do pass `color` (PNG no projeto); passes de debug são diagnóstico; detecta black-frame. |
+| `render_capture` | `render-capture.request` | `render-capture.response` | Captura headless CPU dos passes `color`/`albedo`/`normal`/`depth` (PNGs no projeto); `roughness`/`metallic`/`motion` são diagnóstico; detecta black-frame. |
 | `regression_diff` | `regression-diff.request` | `regression-diff.response` | Leitura: compara PNGs baseline (golden) × candidato pelo gate visual C1 (SSIM janela/canal e pior bloco). |
 | `export_build` | `export-build.request` | `export-build.response` | Export standalone linux-x64: `game.pak` determinístico + cópia do player em `output_path`; idempotente por chave. Não acopla o core a cloud/streaming (ADR 0003). |
 
@@ -165,9 +165,10 @@ convenções que ele não expressa são estas, registradas na #91:
   lock inter-processo ou abertura por descritor com `openat2`, decisão
   de arquitetura própria, não desta fatia.
 
-## Captura de render (`render_capture`, issue #91 fatia 2)
+## Captura de render (`render_capture`, issue #91 fatia 2; debug #48)
 
-Captura determinística do pass `color` sobre o raster CPU de
+Captura determinística dos passes `color`/`albedo`/`normal`/`depth`
+sobre o raster CPU de
 `engine-render` (o MCP é composition root e depende dele; a aresta
 `mcp -> render` já era permitida pela política de fronteiras —
 `forbidden_edges.mcp` só contém `export` — e entra sem afrouxar
@@ -193,49 +194,67 @@ ele não expressa são estas:
   `RENDER_ENTITY_NOT_DRAWN`/`RENDER_SHAPE_UNSUPPORTED` e a entidade não
   é desenhada — nunca fingida. Shape/transform inválidos são erro
   `RENDER_INVALID_ENTITY`/`RENDER_INVALID_TRANSFORM`.
-- **Passes:** só `color` tem produtor CPU. `albedo`, `normal`, `depth`,
-  `roughness`, `metallic` e `motion` retornam um diagnóstico
-  `RENDER_PASS_NOT_SUPPORTED` por pass (com `details.pass`), sem imagem
-  fingida nem descarte silencioso; `color` no mesmo pedido captura
-  normalmente e os diagnósticos acompanham a resposta (parcialidade
-  espelhando os targets do `shader_check`). Só passes de debug ⇒
-  `images: []` e `black_frame: true`.
+- **Passes:** `color` usa o raster legado por ordem de pintura
+  (estáticos → cinemáticos → dinâmicos), byte a byte como antes,
+  mesmo pedido junto com debug. `albedo`/`normal`/`depth` usam o
+  produtor CPU da #48 com depth test pela face frontal
+  (`z + half_extents[2]`, câmera em `+z`): albedo é a cor base sem
+  sombreamento, normal é a face frontal `(0,0,1)` codificada
+  `[128,128,255]` sobre fundo preto e depth é cinza (perto claro)
+  sobre o intervalo derivado da câmera,
+  `depth_near_z = camera_z - near` e `depth_far_z = camera_z - far`;
+  sem componente `camera`, o intervalo declarado é
+  `camera_z ± 5 m`, junto do warning
+  `RENDER_CAMERA_COMPONENT_MISSING`. Componente com `near`/`far`
+  inválidos ou intervalo não-finito é `RENDER_INVALID_CAMERA`, sem
+  captura. `roughness`/`metallic`/`motion` não têm dado no snapshot e
+  retornam um diagnóstico `RENDER_PASS_NOT_SUPPORTED` por pass (com
+  `details.pass`), sem imagem fingida nem descarte silencioso; os
+  demais passes no mesmo pedido capturam normalmente (parcialidade
+  espelhando os targets do `shader_check`). `images` segue a ordem
+  pedida, sem duplicatas.
 - **`frame`/`seed`/`budget`:** `frame > 0` é diagnóstico
   `RENDER_FRAME_NOT_SUPPORTED` sem captura (não há simulação nesta
   ferramenta; a captura é da cena como declarada, frame 0). `seed` é
   aceita e não altera o raster estático determinístico. `budget` é
   trivialmente atendido: custo e minutos de GPU do caminho CPU são
   zero.
-- **Artefato:** PNG gravado dentro do projeto em
-  `artifacts/render/<scene_id>-color-<hash16>.png`, onde `hash16` são
+- **Artefato:** um PNG por pass produzido em
+  `artifacts/render/<scene_id>-<pass>-<hash16>.png`, onde `hash16` são
   os 16 primeiros hex do sha256 dos bytes do PNG — caminho
   determinístico e endereçado por conteúdo: mesma cena+resolução ⇒
   mesmo PNG, mesmo caminho, mesmo `sha256` na resposta (com `path`
   relativo, `width`/`height`). Cada captura publica primeiro,
-  atomicamente, o alias estável `artifacts/render/<scene_id>-color.png`
-  com os mesmos bytes (issue #97) e só depois o artefato por
-  conteúdo — é o alias que o `regression_diff` pareia por cena, e
-  falha/deadline entre as duas publicações deixa o alias já com a
-  captura atual e o artefato ausente, nunca o alias antigo aprovando
-  cena mudada. A escrita é atômica (temporário no
-  mesmo diretório + `rename`), recusando symlink em qualquer
-  componente do destino e alvo existente que não seja arquivo regular
+  atomicamente, os aliases estáveis
+  `artifacts/render/<scene_id>-<pass>.png` de todos os passes
+  produzidos, com os mesmos bytes (issue #97), e só depois os
+  artefatos por conteúdo — é o alias que o `regression_diff` pareia
+  por cena, e falha/deadline entre as publicações deixa os aliases já
+  com a captura atual e artefatos ausentes, nunca alias antigo
+  aprovando cena mudada. A escrita é atômica (temporário no mesmo
+  diretório + `rename`), recusando symlink em qualquer componente do
+  destino e alvo existente que não seja arquivo regular
   (`RENDER_ARTIFACT_PATH_UNSAFE`), com contenção revalidada
   imediatamente antes do `rename`. Artefatos contam como arquivos no
   scan do projeto (teto de 10.000), mas não como documentos IR nem no
   `ir_hash`; o endereçamento por conteúdo limita o acúmulo a capturas
   distintas.
-- **`black_frame`/`render_ms`:** com frame `color`, `black_frame` é
-  `mean_luma < 0,01` (limiar `min_mean_luma` do baseline do gate
-  visual), com warning `RENDER_BLACK_FRAME` e o PNG gravado mesmo
-  assim; sem frame produzido, `black_frame: true` e `images: []` —
-  nenhum dos dois finge sucesso. `render_ms` é o tempo total da
+- **`black_frame`/`render_ms`:** com frame `color` (ou, sem ele,
+  `albedo`), `black_frame` é `mean_luma < 0,01` desse frame (limiar
+  `min_mean_luma` do baseline do gate visual), com warning
+  `RENDER_BLACK_FRAME` e o PNG gravado mesmo assim; só
+  `normal`/`depth` ou nenhum frame produzido ⇒ `black_frame: true` —
+  não finge sucesso. `render_ms` é o tempo total da
   captura no servidor (carga, raster, encode e escrita); varia entre
   chamadas e não entra no PNG nem no hash.
 - **Limites e deadline:** resolução de até 4096 por eixo e 8.388.608
-  pixels (`RENDER_RESOLUTION_TOO_LARGE`; eixo zero/ausente é
+  pixels só com `color`, 2.097.152 pixels com qualquer pass de debug
+  (quatro frames + buffer de profundidade + PNGs aguardando os
+  aliases; cobre 1920×1080) (`RENDER_RESOLUTION_TOO_LARGE`; eixo
+  zero/ausente é
   `RENDER_INVALID_RESOLUTION`), cena de até 10.000 entidades e
-  trabalho de raster de até 268.435.456 pixel-corpos
+  trabalho de raster de até 268.435.456 pixel-corpos somando as
+  varreduras de `color` e de debug quando ambas são pedidas
   (`RENDER_SCENE_TOO_LARGE`), PNG de até 36 MiB
   (`RENDER_CAPTURE_TOO_LARGE`). Projeto/cena inválidos são erro de
   ferramenta pelo mesmo caminho das leituras (`SCENE_NOT_FOUND` e os
@@ -243,7 +262,7 @@ ele não expressa são estas:
   efetivo `min(timeout_ms, 30 s, restante da chamada)`, checado
   cooperativamente na carga, na coleta de corpos e **dentro** do
   raster e do encode via checkpoints de `engine-render`
-  (`rasterize_ortho_cancellable`/`encode_png_cancellable`, blocos de
+  (`rasterize_ortho_cancellable`/`rasterize_debug_ortho_cancellable`/`encode_png_cancellable`, blocos de
   linhas/corpos e de bytes; o núcleo não lê relógio). Deadline
   vencido no meio é `INTERNAL_TIMEOUT` sem publicação parcial de
   cada arquivo (entre as publicações, vale a ordem alias → artefato
@@ -291,9 +310,10 @@ são estas:
   `REGRESSION_TEST_ID_INVALID` (contagem e exemplos) e `passed:
   false` — nunca descarte silencioso.
 - **Pareamento por cena (issue #97):** stem
-  `<scene>-color-<hash16>` (artefato endereçado por conteúdo do
-  `render_capture`) canonicaliza para o teste `<scene>-color` quando
-  o alias estável `<scene>-color.png` existe num dos lados. O
+  `<scene>-<pass>-<hash16>` (artefato endereçado por conteúdo do
+  `render_capture`, pass em `color`/`albedo`/`normal`/`depth`)
+  canonicaliza para o teste `<scene>-<pass>` quando o alias estável
+  `<scene>-<pass>.png` existe num dos lados. O
   candidato comparado é sempre o alias (captura mais recente da
   cena) — sem alias no candidato, `REGRESSION_CANDIDATE_MISSING`,
   nunca fallback para o artefato por conteúdo; o baseline é o alias

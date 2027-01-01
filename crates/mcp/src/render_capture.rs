@@ -1,6 +1,7 @@
-//! `render_capture` (Fase 1, fatia 2 da #91): captura determinística do
-//! pass `color` sobre o raster CPU de `engine-render`, sem GPU e sem
-//! ampliar o schema v1 congelado.
+//! `render_capture` (Fase 1, fatia 2 da #91; passes de debug na fatia
+//! da #48): captura determinística dos passes `color`, `albedo`,
+//! `normal` e `depth` sobre o raster CPU de `engine-render`, sem GPU e
+//! sem ampliar o schema v1 congelado.
 //!
 //! Convenções documentadas (o schema não as expressa; contrato completo em
 //! `docs/architecture/03-mcp-contract.md`): a vista é ortográfica sobre o
@@ -12,34 +13,47 @@
 //! entidades com `rigid_body`+`shape` (box/esfera/cápsula viram AABB pela
 //! mesma conversão do C1, meia-extensões multiplicadas por `|scale|`),
 //! pintados estáticos → cinemáticos → dinâmicos, desempate por id, para o
-//! dinâmico ficar sobre o estático como no golden do C1. Passes de debug
-//! (`albedo`/`normal`/`depth`/`roughness`/`metallic`/`motion`) não têm
-//! produtor CPU: cada um vira diagnóstico `RENDER_PASS_NOT_SUPPORTED`,
-//! nunca imagem fingida nem descarte silencioso; `color` no mesmo pedido
-//! captura normalmente (parcialidade espelhando os targets do
-//! `shader_check`). `frame > 0` é `RENDER_FRAME_NOT_SUPPORTED` sem
-//! captura (não há simulação nesta ferramenta); `seed` não altera o
-//! raster estático determinístico e `budget` é trivialmente atendido
-//! (custo e GPU são zero no caminho CPU). Sem frame `color` produzido,
-//! `black_frame` é `true` e `images` é vazio — nenhum dos dois finge
-//! sucesso; com frame, `black_frame` é `mean_luma < 0,01` (limiar do
-//! baseline do gate visual).
+//! dinâmico ficar sobre o estático como no golden do C1. Os passes de
+//! debug `albedo`/`normal`/`depth` usam o produtor CPU da #48, com
+//! depth test pela face frontal; `color` continua no raster legado por
+//! ordem de pintura, byte a byte como antes, mesmo quando pedido junto
+//! com debug (o alias `color` nunca muda de significado conforme os
+//! passes vizinhos). O intervalo de `depth` deriva da câmera:
+//! `depth_near_z = camera_z - near`, `depth_far_z = camera_z - far`
+//! (câmera em `+z`); sem componente `camera`, o intervalo declarado é
+//! `camera_z ± VIEW_HEIGHT_METERS/2`, junto do warning já existente.
+//! `roughness`/`metallic`/`motion` não têm dado no snapshot: cada um
+//! vira diagnóstico `RENDER_PASS_NOT_SUPPORTED`, nunca imagem fingida
+//! nem descarte silencioso; os demais passes no mesmo pedido capturam
+//! normalmente (parcialidade espelhando os targets do `shader_check`).
+//! `frame > 0` é `RENDER_FRAME_NOT_SUPPORTED` sem captura (não há
+//! simulação nesta ferramenta); `seed` não altera o raster estático
+//! determinístico e `budget` é trivialmente atendido (custo e GPU são
+//! zero no caminho CPU). Sem frame `color` nem `albedo` produzido,
+//! `black_frame` é `true` — nenhum dos dois finge sucesso; com um
+//! deles, `black_frame` é `mean_luma < 0,01` desse frame (limiar do
+//! baseline do gate visual; `color` tem precedência).
 //!
-//! Artefato: PNG em `artifacts/render/<scene_id>-color-<hash16>.png`
+//! Artefato: PNG em `artifacts/render/<scene_id>-<pass>-<hash16>.png`
 //! dentro do projeto, onde `hash16` são os 16 primeiros hex do sha256 dos
 //! bytes do PNG — caminho determinístico e endereçado por conteúdo (mesma
 //! cena+resolução ⇒ mesmo PNG, mesmo caminho, mesmo hash), que é o
-//! caminho devolvido na resposta. Cada captura publica primeiro,
-//! atomicamente, o alias estável `artifacts/render/<scene_id>-color.png`
-//! com os mesmos bytes (#97) e só depois o artefato por conteúdo: é o
-//! alias que o `regression_diff` pareia por cena, e falha/deadline
-//! entre as duas publicações deixa o alias já com a captura atual e o
-//! artefato ausente — nunca o alias antigo aprovando cena mudada. A escrita é
+//! caminho devolvido na resposta, na ordem dos passes pedidos (sem
+//! duplicatas). Cada captura publica primeiro, atomicamente, os aliases
+//! estáveis `artifacts/render/<scene_id>-<pass>.png` de todos os passes
+//! produzidos, com os mesmos bytes (#97), e só depois os artefatos por
+//! conteúdo: é o alias que o `regression_diff` pareia por cena, e
+//! falha/deadline entre as publicações deixa os aliases já com a
+//! captura atual e artefatos ausentes — nunca alias antigo aprovando
+//! cena mudada. A escrita é
 //! atômica (temporário no mesmo diretório + `rename`) recusando symlink
 //! em qualquer componente do destino e alvo que não seja arquivo regular.
 //!
 //! Limites e deadline: resolução de até [`MAX_AXIS_PIXELS`] por eixo e
-//! [`MAX_PIXELS`] pixels, cena de até [`MAX_RENDER_ENTITIES`] entidades,
+//! [`MAX_PIXELS`] pixels (`color`); com pass de debug, até
+//! [`MAX_DEBUG_PIXELS`] pixels, porque o produtor mantém quatro frames
+//! mais o buffer de profundidade e os PNGs aguardam a publicação dos
+//! aliases. Cena de até [`MAX_RENDER_ENTITIES`] entidades,
 //! trabalho de raster de até [`MAX_RASTER_WORK`] pixel-corpos e PNG de
 //! até [`MAX_PNG_BYTES`] bytes, todos com erro estruturado estável. O
 //! deadline efetivo é `min(timeout_ms, 30 s, restante da chamada)`,
@@ -73,8 +87,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_physics::sha256_prefixed;
 use engine_render::{
-    encode_png_cancellable, rasterize_ortho_cancellable, OrthoView, PngError, RasterError,
-    SnapshotBody, SnapshotBodyKind,
+    encode_png_cancellable, rasterize_debug_ortho_cancellable, rasterize_ortho_cancellable,
+    CpuDebugView, OrthoView, PngError, RasterError, SnapshotBody, SnapshotBodyKind,
 };
 use serde_json::{json, Value};
 
@@ -86,6 +100,10 @@ const VIEW_HEIGHT_METERS: f64 = 10.0;
 const MAX_AXIS_PIXELS: u64 = 4_096;
 /// Teto de pixels totais do frame (4096×2048).
 const MAX_PIXELS: u64 = 8_388_608;
+/// Teto de pixels com pass de debug (2048×1024; cobre 1920×1080): o
+/// produtor de debug mantém color/albedo/normal/depth + `best_z` e os
+/// PNGs produzidos aguardam a publicação de todos os aliases.
+const MAX_DEBUG_PIXELS: u64 = 2_097_152;
 /// Teto de entidades da cena capturada (como `entity_list`).
 const MAX_RENDER_ENTITIES: usize = 10_000;
 /// Teto de trabalho do raster: pixels × corpos. O raster CPU testa cada
@@ -99,15 +117,11 @@ const MAX_PNG_BYTES: usize = 36 * 1024 * 1024;
 /// Limiar de black-frame: luminância média abaixo disso (baseline do
 /// gate visual, `min_mean_luma`).
 const BLACK_FRAME_MIN_MEAN_LUMA: f64 = 0.01;
-/// Passes do schema v1 sem produtor CPU nesta fatia.
-const UNSUPPORTED_PASSES: [&str; 6] = [
-    "albedo",
-    "normal",
-    "depth",
-    "roughness",
-    "metallic",
-    "motion",
-];
+/// Passes de debug do schema v1 com produtor CPU (#48).
+const DEBUG_PASSES: [&str; 3] = ["albedo", "normal", "depth"];
+/// Passes do schema v1 sem dado no snapshot CPU: diagnóstico estável,
+/// nunca imagem fingida.
+const UNSUPPORTED_PASSES: [&str; 3] = ["roughness", "metallic", "motion"];
 
 /// Diagnóstico no formato de `error.schema.json`, para a lista
 /// `diagnostics` da resposta.
@@ -820,7 +834,11 @@ pub(super) fn write_artifact_pair(
 /// do gate visual, com warning estruturado (o PNG é gravado mesmo
 /// assim). Separado para o limiar ser testável com frame sintético —
 /// a paleta atual do raster (fundo azul-marinho) nunca cai abaixo dele.
-fn black_frame_diagnostic(frame: &engine_render::Rgba8Frame, scene_path: &str) -> Option<Value> {
+fn black_frame_diagnostic(
+    frame: &engine_render::Rgba8Frame,
+    pass: &str,
+    scene_path: &str,
+) -> Option<Value> {
     if frame.mean_luma() >= BLACK_FRAME_MIN_MEAN_LUMA {
         return None;
     }
@@ -830,11 +848,68 @@ fn black_frame_diagnostic(frame: &engine_render::Rgba8Frame, scene_path: &str) -
         Some(scene_path),
         None,
         format!(
-            "Frame color com luminância média abaixo de {BLACK_FRAME_MIN_MEAN_LUMA} (black-frame)."
+            "Frame {pass} com luminância média abaixo de {BLACK_FRAME_MIN_MEAN_LUMA} (black-frame)."
         ),
         "Verifique câmera/corpos da cena; o PNG foi gravado mesmo assim.",
-        None,
+        Some(json!({ "pass": pass })),
     ))
+}
+
+/// Intervalo de profundidade do pass `depth`: câmera em `+z`, logo
+/// `depth_near_z = camera_z - near` e `depth_far_z = camera_z - far`.
+/// Sem componente `camera` (warning já emitido), intervalo declarado
+/// `camera_z ± VIEW_HEIGHT_METERS/2`. Componente presente com
+/// `near`/`far` inválidos ou intervalo não-finito é erro estruturado,
+/// nunca intervalo inventado em silêncio.
+fn depth_interval(
+    camera: &Value,
+    camera_position: [f64; 3],
+    scene_path: &str,
+    camera_pointer: &str,
+) -> Result<(f64, f64), ToolError> {
+    let component = camera
+        .get("components")
+        .and_then(Value::as_array)
+        .and_then(|components| {
+            components
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("camera"))
+        });
+    let Some(component) = component else {
+        let half = VIEW_HEIGHT_METERS / 2.0;
+        let interval = (camera_position[2] + half, camera_position[2] - half);
+        if interval.0.is_finite() && interval.1.is_finite() && interval.0 > interval.1 {
+            return Ok(interval);
+        }
+        return Err(ToolError::new(
+            "RENDER_INVALID_CAMERA",
+            "Posição da câmera não define intervalo de profundidade finito.",
+            Some("Use posição de câmera finita e componente camera com near/far válidos."),
+        )
+        .file(scene_path.to_owned())
+        .pointer(camera_pointer.to_owned()));
+    };
+    let near = component.get("near").and_then(Value::as_f64);
+    let far = component.get("far").and_then(Value::as_f64);
+    let interval = match (near, far) {
+        (Some(near), Some(far))
+            if near.is_finite() && far.is_finite() && near > 0.0 && near < far =>
+        {
+            (camera_position[2] - near, camera_position[2] - far)
+        }
+        _ => (f64::NAN, f64::NAN),
+    };
+    if interval.0.is_finite() && interval.1.is_finite() && interval.0 > interval.1 {
+        Ok(interval)
+    } else {
+        Err(ToolError::new(
+            "RENDER_INVALID_CAMERA",
+            "Componente camera sem near/far válidos para o pass depth.",
+            Some("Declare 0 < near < far finitos no componente camera."),
+        )
+        .file(scene_path.to_owned())
+        .pointer(camera_pointer.to_owned()))
+    }
 }
 
 /// Teto de bytes do PNG antes da escrita (defesa final: o teto de
@@ -992,30 +1067,46 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
     }
 
     // Passes e frame: o que não tem produtor é diagnóstico estável.
+    // Ordem pedida preservada, duplicata direta (schema exige únicos)
+    // não produz imagem nem diagnóstico repetido.
     let passes: Vec<&str> = request
         .get("passes")
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let mut wants_color = false;
+    let mut supported: Vec<&str> = Vec::new();
     for pass in &passes {
-        if *pass == "color" {
-            wants_color = true;
+        if *pass == "color" || DEBUG_PASSES.contains(pass) {
+            if !supported.contains(pass) {
+                supported.push(pass);
+            }
         } else if UNSUPPORTED_PASSES.contains(pass) {
+            if diagnostics
+                .iter()
+                .any(|d| d["details"]["pass"].as_str() == Some(pass))
+            {
+                continue;
+            }
             diagnostics.push(diagnostic(
                 "RENDER_PASS_NOT_SUPPORTED",
                 "error",
                 Some(&scene_path),
                 Some("/passes"),
                 format!(
-                    "Pass '{pass}' não tem produtor CPU nesta fatia; nenhuma imagem foi gerada para ele."
+                    "Pass '{pass}' não tem dado no snapshot CPU; nenhuma imagem foi gerada para ele."
                 ),
-                "Peça apenas 'color' até os passes de debug entrarem em fatia própria.",
+                "Peça 'color', 'albedo', 'normal' ou 'depth'.",
                 Some(json!({ "pass": pass })),
             ));
         } else {
             // Fora do enum do schema: o despacho já recusou; direto aqui
             // também não vira imagem nem descarte silencioso.
+            if diagnostics
+                .iter()
+                .any(|d| d["details"]["pass"].as_str() == Some(pass))
+            {
+                continue;
+            }
             diagnostics.push(diagnostic(
                 "RENDER_PASS_NOT_SUPPORTED",
                 "error",
@@ -1027,7 +1118,17 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
             ));
         }
     }
+    let wants_color = supported.contains(&"color");
+    let wants_debug = supported.iter().any(|pass| DEBUG_PASSES.contains(pass));
     let frame = request.get("frame").and_then(Value::as_u64).unwrap_or(0);
+    if frame == 0 && wants_debug && u64::from(width) * u64::from(height) > MAX_DEBUG_PIXELS {
+        return Err(resolution_error(
+            "RENDER_RESOLUTION_TOO_LARGE",
+            format!(
+                "Resolução {width}x{height} com pass de debug excede o teto de {MAX_DEBUG_PIXELS} pixels."
+            ),
+        ));
+    }
     if frame > 0 {
         diagnostics.push(diagnostic(
             "RENDER_FRAME_NOT_SUPPORTED",
@@ -1044,7 +1145,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
 
     let mut images: Vec<Value> = Vec::new();
     let mut black_frame = true;
-    if wants_color && frame == 0 {
+    if !supported.is_empty() && frame == 0 {
         // Corpos: rigid_body+shape, mesma conversão AABB do C1.
         let mut collected: Vec<CollectedBody> = Vec::new();
         for (entity_index, entity) in entities.iter().enumerate() {
@@ -1159,7 +1260,9 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
             }
         }
         collected.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.cmp(&b.id)));
-        let work = u64::from(width) * u64::from(height) * (collected.len() as u64).max(1);
+        // Color legado e produtor de debug são varreduras separadas.
+        let scans = u64::from(wants_color) + u64::from(wants_debug);
+        let work = u64::from(width) * u64::from(height) * (collected.len() as u64).max(1) * scans;
         if work > MAX_RASTER_WORK {
             return Err(ToolError::new(
                 "RENDER_SCENE_TOO_LARGE",
@@ -1171,74 +1274,165 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
             .pointer("/resolution"));
         }
         let bodies: Vec<SnapshotBody> = collected.into_iter().map(|c| c.body).collect();
-        deadline.check()?;
-        let frame_image = match rasterize_ortho_cancellable(
-            &bodies,
-            OrthoView {
-                width,
-                height,
-                pixels_per_meter: f64::from(height) / VIEW_HEIGHT_METERS,
-                center: [camera_position[0], camera_position[1]],
-            },
-            &mut || deadline.check().is_ok(),
-        ) {
-            Ok(frame) => frame,
-            // Cancelado pelo checkpoint = deadline vencido no meio do
-            // raster: o erro é o de timeout da chamada, não falha de
-            // raster.
-            Err(RasterError::Cancelled) => return Err(deadline_error(deadline)),
-            Err(error) => {
-                return Err(ToolError::new(
-                    "RENDER_RASTER_FAILED",
-                    error.to_string(),
-                    Some("Reporte como bug do servidor MCP se a cena é válida."),
-                ))
-            }
+        let view = OrthoView {
+            width,
+            height,
+            pixels_per_meter: f64::from(height) / VIEW_HEIGHT_METERS,
+            center: [camera_position[0], camera_position[1]],
         };
-        deadline.check()?;
-        if let Some(warning) = black_frame_diagnostic(&frame_image, &scene_path) {
-            black_frame = true;
-            diagnostics.push(warning);
-        } else {
-            black_frame = false;
+        // Frames produzidos na ordem pedida. `color` vem do raster
+        // legado; debug, do produtor com depth test. Nenhum PNG é
+        // publicado antes de todos os frames pedidos existirem.
+        let mut frames: Vec<(&str, engine_render::Rgba8Frame)> = Vec::new();
+        let mut debug_albedo = None;
+        let mut debug_normal = None;
+        let mut debug_depth = None;
+        for pass in &supported {
+            deadline.check()?;
+            let frame_image = if *pass == "color" {
+                match rasterize_ortho_cancellable(&bodies, view, &mut || deadline.check().is_ok()) {
+                    Ok(frame) => frame,
+                    Err(RasterError::Cancelled) => return Err(deadline_error(deadline)),
+                    Err(error) => {
+                        return Err(ToolError::new(
+                            "RENDER_RASTER_FAILED",
+                            error.to_string(),
+                            Some("Reporte como bug do servidor MCP se a cena é válida."),
+                        ))
+                    }
+                }
+            } else {
+                if debug_albedo.is_none() {
+                    // Intervalo estrito só quando depth é pedido;
+                    // albedo/normal não dependem de near/far.
+                    let (depth_near_z, depth_far_z) = if supported.contains(&"depth") {
+                        depth_interval(
+                            camera,
+                            camera_position,
+                            &scene_path,
+                            &format!("/entities/{camera_index}/components"),
+                        )?
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let produced = match rasterize_debug_ortho_cancellable(
+                        &bodies,
+                        CpuDebugView {
+                            view,
+                            depth_near_z,
+                            depth_far_z,
+                        },
+                        &mut || deadline.check().is_ok(),
+                    ) {
+                        Ok(frames) => frames,
+                        Err(RasterError::Cancelled) => return Err(deadline_error(deadline)),
+                        Err(error) => {
+                            return Err(ToolError::new(
+                                "RENDER_RASTER_FAILED",
+                                error.to_string(),
+                                Some("Reporte como bug do servidor MCP se a cena é válida."),
+                            ))
+                        }
+                    };
+                    debug_albedo = Some(produced.albedo);
+                    debug_normal = Some(produced.normal);
+                    debug_depth = Some(produced.depth);
+                }
+                let slot = match *pass {
+                    "albedo" => &mut debug_albedo,
+                    "normal" => &mut debug_normal,
+                    _ => &mut debug_depth,
+                };
+                slot.take().ok_or_else(|| {
+                    ToolError::new("RENDER_RASTER_FAILED", "Pass de debug ausente.", None)
+                })?
+            };
+            frames.push((pass, frame_image));
         }
-        let png = match encode_png_cancellable(&frame_image, &mut || deadline.check().is_ok()) {
-            Ok(png) => png,
-            Err(PngError::Cancelled) => return Err(deadline_error(deadline)),
-            Err(error) => {
-                return Err(ToolError::new(
-                    "RENDER_ENCODE_FAILED",
-                    error.to_string(),
-                    Some("Reporte como bug do servidor MCP se a cena é válida."),
-                ))
+        drop(debug_albedo);
+        drop(debug_normal);
+        drop(debug_depth);
+        deadline.check()?;
+        // black_frame: color tem precedência; sem color, albedo.
+        // Normal/depth sozinhos não fingem sucesso (true).
+        for (pass, frame_image) in &frames {
+            if *pass == "color" || (!wants_color && *pass == "albedo") {
+                if let Some(warning) = black_frame_diagnostic(frame_image, pass, &scene_path) {
+                    black_frame = true;
+                    diagnostics.push(warning);
+                } else {
+                    black_frame = false;
+                }
+                break;
             }
-        };
-        check_png_size(png.len())?;
-        deadline.check()?;
-        let sha256 = sha256_prefixed(&png);
-        let short = sha256
-            .strip_prefix("sha256:")
-            .map(|hex| &hex[..16])
-            .unwrap_or_default();
-        let relative = format!("artifacts/render/{scene_id}-color-{short}.png");
-        // Alias estável da cena (#97) publicado ANTES do artefato por
-        // conteúdo: falha/deadline depois da primeira publicação deixa
-        // o alias já com a captura atual e o artefato ausente — o
-        // regression_diff compara o alias novo (reprova cena mudada),
-        // nunca aprova a captura antiga. Na ordem inversa, o alias
-        // antigo sobreviveria a uma captura que falhou no meio.
-        let alias = format!("artifacts/render/{scene_id}-color.png");
-        write_artifact(&loaded.root, &alias, &png, deadline, &RENDER_DESTINATION)?;
-        deadline.check()?;
-        write_artifact(&loaded.root, &relative, &png, deadline, &RENDER_DESTINATION)?;
-        deadline.check()?;
-        images.push(json!({
-            "pass": "color",
-            "path": relative,
-            "sha256": sha256,
-            "width": width,
-            "height": height,
-        }));
+        }
+        struct ProducedImage<'a> {
+            pass: &'a str,
+            relative: String,
+            alias: String,
+            sha256: String,
+            png: Vec<u8>,
+        }
+        let mut produced: Vec<ProducedImage<'_>> = Vec::new();
+        for (pass, frame_image) in &frames {
+            let png = match encode_png_cancellable(frame_image, &mut || deadline.check().is_ok()) {
+                Ok(png) => png,
+                Err(PngError::Cancelled) => return Err(deadline_error(deadline)),
+                Err(error) => {
+                    return Err(ToolError::new(
+                        "RENDER_ENCODE_FAILED",
+                        error.to_string(),
+                        Some("Reporte como bug do servidor MCP se a cena é válida."),
+                    ))
+                }
+            };
+            check_png_size(png.len())?;
+            deadline.check()?;
+            let sha256 = sha256_prefixed(&png);
+            let short = sha256
+                .strip_prefix("sha256:")
+                .map(|hex| &hex[..16])
+                .unwrap_or_default();
+            produced.push(ProducedImage {
+                pass,
+                relative: format!("artifacts/render/{scene_id}-{pass}-{short}.png"),
+                alias: format!("artifacts/render/{scene_id}-{pass}.png"),
+                sha256,
+                png,
+            });
+        }
+        // Aliases estáveis de todos os passes ANTES dos artefatos por
+        // conteúdo (#97): falha/deadline entre publicações deixa os
+        // aliases já com a captura atual e artefatos ausentes — o
+        // regression_diff compara alias novo (reprova cena mudada),
+        // nunca aprova captura antiga.
+        for image in &produced {
+            write_artifact(
+                &loaded.root,
+                &image.alias,
+                &image.png,
+                deadline,
+                &RENDER_DESTINATION,
+            )?;
+            deadline.check()?;
+        }
+        for image in &produced {
+            write_artifact(
+                &loaded.root,
+                &image.relative,
+                &image.png,
+                deadline,
+                &RENDER_DESTINATION,
+            )?;
+            deadline.check()?;
+            images.push(json!({
+                "pass": image.pass,
+                "path": image.relative,
+                "sha256": image.sha256,
+                "width": width,
+                "height": height,
+            }));
+        }
     }
 
     Ok(json!({
@@ -1355,34 +1549,84 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_passes_and_frame_are_diagnostics_not_fake_images() {
+    fn debug_passes_capture_and_unsupported_are_diagnostics_not_fake_images() {
         let fixture = Fixture::new();
-        // Só passes de debug: nenhuma imagem, um diagnóstico por pass.
+        // Só passes de debug: imagens reais na ordem pedida, sem
+        // diagnóstico; sem color/albedo, black_frame não finge sucesso.
         let value = fixture
             .capture(json!({ "passes": ["normal", "depth"] }))
             .unwrap_or(Value::Null);
-        assert_eq!(value["images"], json!([]));
+        let images = value["images"].as_array().cloned().unwrap_or_default();
+        assert_eq!(images.len(), 2, "{value}");
+        assert_eq!(images[0]["pass"], "normal");
+        assert_eq!(images[1]["pass"], "depth");
         assert_eq!(value["black_frame"], true);
-        assert_eq!(
-            codes(&value),
-            ["RENDER_PASS_NOT_SUPPORTED", "RENDER_PASS_NOT_SUPPORTED"]
-        );
-        assert_eq!(value["diagnostics"][0]["details"]["pass"], "normal");
-        assert!(
-            !fixture.root.join("artifacts").exists(),
-            "sem captura, sem artefato"
-        );
+        assert_eq!(codes(&value), Vec::<&str>::new());
+        for image in &images {
+            let pass = image["pass"].as_str().unwrap_or_default();
+            let path = image["path"].as_str().unwrap_or_default();
+            assert!(
+                path.starts_with(&format!("artifacts/render/main_hall-{pass}-"))
+                    && path.ends_with(".png"),
+                "{path}"
+            );
+            let bytes = fs::read(fixture.root.join(path)).unwrap_or_default();
+            assert_eq!(
+                sha256_prefixed(&bytes),
+                image["sha256"].as_str().unwrap_or_default()
+            );
+            // Alias estável do pass com os mesmos bytes.
+            let alias = fs::read(
+                fixture
+                    .root
+                    .join(format!("artifacts/render/main_hall-{pass}.png")),
+            )
+            .unwrap_or_default();
+            assert_eq!(alias, bytes);
+            let decoded = engine_render::decode_png(&bytes);
+            assert!(decoded.is_ok());
+            if let Ok(frame) = decoded {
+                assert_eq!((frame.width, frame.height), (128, 96));
+                let center = ((48 * 128 + 64) * 4) as usize;
+                if pass == "normal" {
+                    assert_eq!(&frame.pixels[center..center + 4], &[128, 128, 255, 255]);
+                } else {
+                    // Hero em z=0, câmera z=8 near=0.1 far=100: cinza
+                    // perto do fundo, mas corpo desenhado (não preto).
+                    assert!(
+                        frame.pixels[center] > 0,
+                        "{:?}",
+                        &frame.pixels[center..center + 4]
+                    );
+                    assert_eq!(frame.pixels[center], frame.pixels[center + 1]);
+                }
+            }
+        }
 
-        // color + debug: captura o color e diagnostica o resto.
+        // color + albedo + motion: captura os dois com produtor e
+        // diagnostica só o sem dado; color legado inalterado.
         let value = fixture
             .capture(json!({ "passes": ["color", "albedo", "motion"] }))
             .unwrap_or(Value::Null);
+        let images = value["images"].as_array().cloned().unwrap_or_default();
+        assert_eq!(images.len(), 2, "{value}");
+        assert_eq!(images[0]["pass"], "color");
+        assert_eq!(images[1]["pass"], "albedo");
+        assert_eq!(value["black_frame"], false);
+        assert_eq!(codes(&value), ["RENDER_PASS_NOT_SUPPORTED"]);
+        assert_eq!(value["diagnostics"][0]["details"]["pass"], "motion");
+        let color_only = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(
+            images[0]["sha256"], color_only["images"][0]["sha256"],
+            "pedir debug junto não muda o color legado"
+        );
+
+        // Só albedo: black_frame avalia o albedo.
+        let value = fixture
+            .capture(json!({ "passes": ["albedo"] }))
+            .unwrap_or(Value::Null);
         assert_eq!(value["images"].as_array().map(Vec::len), Some(1));
         assert_eq!(value["black_frame"], false);
-        assert_eq!(
-            codes(&value),
-            ["RENDER_PASS_NOT_SUPPORTED", "RENDER_PASS_NOT_SUPPORTED"]
-        );
 
         // frame > 0 não é fingido com a cena declarada.
         let value = fixture
@@ -1391,6 +1635,46 @@ mod tests {
         assert_eq!(value["images"], json!([]));
         assert_eq!(value["black_frame"], true);
         assert_eq!(codes(&value), ["RENDER_FRAME_NOT_SUPPORTED"]);
+    }
+
+    #[test]
+    fn debug_pixel_cap_and_depth_interval_fail_closed() {
+        let fixture = Fixture::new();
+        // 2048x2048 passa no teto color, mas excede o teto debug.
+        let error = fixture
+            .capture(json!({
+                "passes": ["depth"],
+                "resolution": { "width": 2048, "height": 2048 }
+            }))
+            .err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_RESOLUTION_TOO_LARGE".to_owned())
+        );
+        // Intervalo derivado da câmera e fallback sem componente.
+        let camera = json!({ "components": [
+            { "type": "camera", "near": 0.1, "far": 100.0 }
+        ]});
+        assert_eq!(
+            depth_interval(&camera, [0.0, 0.5, 8.0], "s", "/c").ok(),
+            Some((7.9, -92.0))
+        );
+        assert_eq!(
+            depth_interval(&json!({ "components": [] }), [0.0, 0.0, 8.0], "s", "/c").ok(),
+            Some((13.0, 3.0))
+        );
+        for invalid in [
+            json!({ "components": [{ "type": "camera", "near": 100.0, "far": 0.1 }] }),
+            json!({ "components": [{ "type": "camera", "near": 0.0, "far": 100.0 }] }),
+            json!({ "components": [{ "type": "camera" }] }),
+        ] {
+            let error = depth_interval(&invalid, [0.0, 0.0, 8.0], "s", "/c").err();
+            assert_eq!(
+                error.map(|e| e.code.to_string()),
+                Some("RENDER_INVALID_CAMERA".to_owned()),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1906,7 +2190,7 @@ mod tests {
             height: 2,
             pixels: [0, 0, 0, 255].repeat(4),
         };
-        let warning = black_frame_diagnostic(&black, "scenes/main.scene.json");
+        let warning = black_frame_diagnostic(&black, "color", "scenes/main.scene.json");
         assert_eq!(
             warning.as_ref().and_then(|d| d["code"].as_str()),
             Some("RENDER_BLACK_FRAME")
@@ -1920,7 +2204,7 @@ mod tests {
             height: 1,
             pixels: vec![16, 24, 40, 255],
         };
-        assert!(black_frame_diagnostic(&lit, "scenes/main.scene.json").is_none());
+        assert!(black_frame_diagnostic(&lit, "color", "scenes/main.scene.json").is_none());
 
         assert!(check_png_size(MAX_PNG_BYTES).is_ok());
         let error = check_png_size(MAX_PNG_BYTES + 1).err();
