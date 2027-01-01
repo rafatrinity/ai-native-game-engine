@@ -2597,4 +2597,38 @@ mod tests {
         let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 9);
         assert!(result.is_ok(), "{result:?}");
     }
+    #[test]
+    fn data_uri_decoding_edge_cases() {
+        let resolver = |_uri: &str, _limit: usize| None;
+        // Inválidas: sem ',' separando metadados, comprimento % 4 == 1,
+        // padding excessivo e '=' fora do fim.
+        for uri in [
+            "data:application/octet-stream;base64QUJD",
+            "data:application/octet-stream;base64,Q",
+            "data:application/octet-stream;base64,QQ===",
+            "data:application/octet-stream;base64,Q=Q=",
+        ] {
+            let document = json!({"buffers": [{"byteLength": 3, "uri": uri}]});
+            let result =
+                resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+            assert!(
+                codes(&result).contains(&"ASSET_INVALID_BUFFER"),
+                "{uri}: {result:?}"
+            );
+        }
+        // Válidas sem padding (resto 2 => 1 byte) e com '+'/'/'.
+        for (uri, byte_length) in [
+            ("data:application/octet-stream;base64,QQ", 1),
+            ("data:application/octet-stream;base64,+/8=", 2),
+        ] {
+            let document = json!({"buffers": [{"byteLength": byte_length, "uri": uri}]});
+            let result =
+                resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+            assert!(result.is_ok(), "{uri}: {result:?}");
+        }
+        // Imagem data URI válida dentro do orçamento é cobrada e passa.
+        let document = json!({"images": [{"uri": "data:image/png;base64,QUJD"}]});
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(result.is_ok(), "{result:?}");
+    }
 }
