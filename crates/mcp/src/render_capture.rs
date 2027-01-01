@@ -99,7 +99,7 @@ use engine_render::{
     MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError,
     SnapshotBody, SnapshotBodyKind,
 };
-use engine_scene::{AffineTransform, Entity, Scene};
+use engine_scene::{AffineTransform, Component, Entity, LightKind, Scene};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -1425,6 +1425,45 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         let mut collected: Vec<CollectedBody> = Vec::new();
         let mut mesh_specs: Vec<MeshSpec> = Vec::new();
         let mut lights: Vec<MeshLight> = Vec::new();
+        for entity in &scene_model.entities {
+            for component in &entity.components {
+                if let Component::Light {
+                    kind,
+                    color,
+                    intensity,
+                    range,
+                    angle_deg,
+                    cast_shadow,
+                } = component
+                {
+                    let world =
+                        scene_model
+                            .world_transform(entity.id.as_str())
+                            .ok_or_else(|| {
+                                ToolError::new(
+                                    "RENDER_HIERARCHY_INVALID",
+                                    format!("Hierarquia da luz '{}' inválida.", entity.id),
+                                    Some("Corrija parent/transform."),
+                                )
+                                .file(scene_path.clone())
+                            })?;
+                    lights.push(MeshLight {
+                        kind: match kind {
+                            LightKind::Directional => MeshLightKind::Directional,
+                            LightKind::Point => MeshLightKind::Point,
+                            LightKind::Spot => MeshLightKind::Spot,
+                        },
+                        position: world.transform_point([0.0; 3]),
+                        direction: world.transform_direction([0.0, 0.0, -1.0]),
+                        color: [color[0], color[1], color[2]],
+                        intensity: *intensity,
+                        range: *range,
+                        angle_deg: *angle_deg,
+                        cast_shadow: cast_shadow.unwrap_or(false),
+                    });
+                }
+            }
+        }
         for (entity_index, entity) in entities.iter().enumerate() {
             deadline.check()?;
             let id = entity.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1432,73 +1471,6 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 .get("components")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
-            for (component_index, component) in components.iter().enumerate() {
-                if component.get("type").and_then(Value::as_str) != Some("light") {
-                    continue;
-                }
-                let pointer = format!("/entities/{entity_index}/components/{component_index}");
-                let invalid = |msg: &str| {
-                    ToolError::new(
-                        "RENDER_INVALID_LIGHT",
-                        format!("Luz da entidade '{id}': {msg}"),
-                        Some("Declare kind/color/intensity/range/angle_deg válidos."),
-                    )
-                    .file(scene_path.clone())
-                    .pointer(pointer.clone())
-                };
-                let kind = match component.get("kind").and_then(Value::as_str) {
-                    Some("directional") => MeshLightKind::Directional,
-                    Some("point") => MeshLightKind::Point,
-                    Some("spot") => MeshLightKind::Spot,
-                    _ => return Err(invalid("kind inválido")),
-                };
-                let color = component
-                    .get("color")
-                    .and_then(Value::as_array)
-                    .filter(|a| a.len() >= 3)
-                    .ok_or_else(|| invalid("color ausente"))?;
-                let mut rgb = [0.0; 3];
-                for i in 0..3 {
-                    rgb[i] = color[i]
-                        .as_f64()
-                        .ok_or_else(|| invalid("color não-numérica"))?;
-                }
-                let intensity = component
-                    .get("intensity")
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| invalid("intensity ausente"))?;
-                let opt = |k: &str| -> Result<Option<f64>, ToolError> {
-                    match component.get(k) {
-                        None | Some(Value::Null) => Ok(None),
-                        Some(v) => v
-                            .as_f64()
-                            .map(Some)
-                            .ok_or_else(|| invalid("campo não-numérico")),
-                    }
-                };
-                let world = scene_model.world_transform(id).ok_or_else(|| {
-                    ToolError::new(
-                        "RENDER_HIERARCHY_INVALID",
-                        format!("Hierarquia da luz '{id}' inválida."),
-                        Some("Corrija parent/transform."),
-                    )
-                    .file(scene_path.clone())
-                    .pointer(pointer.clone())
-                })?;
-                lights.push(MeshLight {
-                    kind,
-                    position: world.transform_point([0.0; 3]),
-                    direction: world.transform_direction([0.0, 0.0, -1.0]),
-                    color: rgb,
-                    intensity,
-                    range: opt("range")?,
-                    angle_deg: opt("angle_deg")?,
-                    cast_shadow: component
-                        .get("cast_shadow")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                });
-            }
             for (component_index, component) in components.iter().enumerate() {
                 if component.get("type").and_then(Value::as_str) != Some("mesh_renderer") {
                     continue;
