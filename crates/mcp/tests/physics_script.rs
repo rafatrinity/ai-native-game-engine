@@ -522,3 +522,50 @@ fn physics_step_hot_reload_negatives_are_structured() {
         .unwrap_or(Value::Null);
     assert_eq!(error["code"], "PHYSICS_SCRIPT_PATH_UNSAFE", "{error}");
 }
+
+#[test]
+fn physics_step_hot_reload_edges_and_halt_before_reload() {
+    let fixture = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    fixture.write("logic/hero.wasm", &guest_counter_impulse(1));
+    fixture.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+
+    // Reload no início e no fim da simulação também aplicam.
+    for after_ticks in [0, 4] {
+        let response = fixture.physics_step_reload(4, "logic/hero-v2.wasm", after_ticks);
+        assert!(response.is_ok(), "{response:?}");
+        let Ok(response) = response else { return };
+        assert_eq!(response["script_reload_attempted"], true, "{response}");
+        assert_eq!(response["script_reload_applied"], true, "{response}");
+        assert_eq!(response["script_reload_after_ticks"], after_ticks);
+    }
+
+    // Halt não-finito antes do ponto: reload não é tentado nem fingido.
+    let halt = Fixture::new(&scene(
+        r#",{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}"#,
+    ));
+    halt.write("logic/hero.wasm", &guest_counter_impulse(1));
+    halt.write(
+        "world.physics.json",
+        br#"{"schema_version":1,"world":{"id":"world","gravity":[0.0,-1e308,0.0]},"tick":{"rate_hz":60,"substeps":4}}"#,
+    );
+    halt.write("logic/hero-v2.wasm", &guest_counter_impulse(100));
+    let response = dispatch_tool(
+        "physics_step",
+        json!({
+            "contract_version": 1,
+            "project_path": halt.dir,
+            "scene_id": "main_hall",
+            "seed": 99,
+            "dt": 10.0,
+            "ticks": 4,
+            "script_reload": {"module": "logic/hero-v2.wasm", "after_ticks": 2}
+        }),
+    );
+    assert!(response.is_ok(), "{response:?}");
+    let Ok(response) = response else { return };
+    assert_eq!(response["nan_detected"], true, "{response}");
+    assert_eq!(response["script_reload_attempted"], false, "{response}");
+    assert_eq!(response["script_reload_applied"], false, "{response}");
+}
