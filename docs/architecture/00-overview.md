@@ -101,6 +101,7 @@ flowchart TB
     MCP --> SCENE
     MCP --> SHADERS
     MCP --> RENDER
+    EXPORT --> CORE
     EXPORT --> IR
     EXPORT --> PHYSICS
     EXPORT --> RUNTIME
