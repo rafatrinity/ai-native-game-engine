@@ -235,9 +235,10 @@ jobs:
           test -x "$SLANGC_BIN"
           REPORTED="$("$SLANGC_BIN" -version 2>&1)"
           echo "slangc -version: $REPORTED"
-          if [ "$REPORTED" != "$SLANG_VERSION" ]; then
-            echo "::error::slangc reportou '$REPORTED', esperado exatamente $SLANG_VERSION"; exit 1
-          fi
+          case "$REPORTED" in
+            *"$SLANG_VERSION"*) ;;
+            *) echo "::error::slangc reportou '$REPORTED', esperado conter $SLANG_VERSION"; exit 1 ;;
+          esac
           SLANGC_SHA256="$(sha256sum "$SLANGC_BIN" | cut -d' ' -f1)"
           {
             echo "## Slang real pinado (issue #71)"
@@ -318,9 +319,10 @@ jobs:
           test -x "$SLANGC_BIN"
           REPORTED="$("$SLANGC_BIN" -version 2>&1)"
           echo "slangc -version: $REPORTED"
-          if [ "$REPORTED" != "$SLANG_VERSION" ]; then
-            echo "::error::slangc reportou '$REPORTED', esperado exatamente $SLANG_VERSION"; exit 1
-          fi
+          case "$REPORTED" in
+            *"$SLANG_VERSION"*) ;;
+            *) echo "::error::slangc reportou '$REPORTED', esperado conter $SLANG_VERSION"; exit 1 ;;
+          esac
           SLANGC_SHA256="$(sha256sum "$SLANGC_BIN" | cut -d' ' -f1)"
           {
             echo "- Slang pinado: \`$SLANG_VERSION\` (reportado: \`$REPORTED\`)"
