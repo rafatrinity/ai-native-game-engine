@@ -2,7 +2,10 @@
 //! fatores — oclusão por depth, culling, alpha e determinismo.
 
 use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
-use engine_assets::{AlphaMode, ImportedAsset, Mesh, PbrMaterial, Primitive, TextureRef};
+use engine_assets::{
+    AlphaMode, DecodedImage, FilterMode, ImportedAsset, Mesh, PbrMaterial, Primitive, Sampler,
+    Texture, TextureImage, TextureRef, WrapMode,
+};
 use engine_render::{render_meshes_ortho, MeshDraw, MeshRenderError, MeshView, OrthoView};
 use engine_scene::Transform;
 
@@ -62,6 +65,7 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
         }],
         materials: vec![material],
         ktx2_textures: vec![],
+        textures: vec![],
     }
 }
 
@@ -601,4 +605,113 @@ fn frame_acima_do_teto_de_pixels_reprova_sem_alocar() {
         render_meshes_ortho(&[], v),
         Err(MeshRenderError::InvalidDimensions { .. })
     ));
+}
+
+fn textured_asset(sampler: Sampler, uv_scale: f32) -> ImportedAsset {
+    let mut m = material([1.0, 1.0, 1.0, 1.0]);
+    m.base_color_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let mut asset = quad_asset(m);
+    asset.meshes[0].primitives[0].tex_coords = Some(vec![
+        [0.0, 1.0],
+        [uv_scale, 1.0],
+        [uv_scale, 0.0],
+        [0.0, 0.0],
+    ]);
+    asset.textures = vec![Texture {
+        sampler,
+        image: TextureImage::Decoded(DecodedImage {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        }),
+    }];
+    asset
+}
+
+#[test]
+fn base_color_texture_amostrada_com_uv_e_nearest() {
+    let sampler = Sampler {
+        mag_filter: FilterMode::Nearest,
+        ..Sampler::default()
+    };
+    let asset = textured_asset(sampler, 1.0);
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let left = &out.frame.pixels[((16 * 32) + 10) * 4..((16 * 32) + 10) * 4 + 4];
+    let right = &out.frame.pixels[((16 * 32) + 22) * 4..((16 * 32) + 22) * 4 + 4];
+    assert!(left[0] > left[1], "esquerda vermelha: {left:?}");
+    assert!(right[1] > right[0], "direita verde: {right:?}");
+}
+
+#[test]
+fn wrap_repeat_e_bilinear_sao_deterministicos() {
+    // UV até 2 com repeat: metade direita repete vermelho/verde.
+    let sampler = Sampler {
+        mag_filter: FilterMode::Nearest,
+        wrap_s: WrapMode::Repeat,
+        ..Sampler::default()
+    };
+    let asset = textured_asset(sampler, 2.0);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default(),
+    };
+    let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(a, b);
+    let repeated = &a.frame.pixels[((16 * 32) + 18) * 4..((16 * 32) + 18) * 4 + 4];
+    assert!(repeated[0] > repeated[1], "repeat vermelho: {repeated:?}");
+
+    // Bilinear no centro mistura vermelho e verde.
+    let asset = textured_asset(Sampler::default(), 1.0);
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let center = center_pixel(&out.frame);
+    assert!(
+        center[0] > 40 && center[1] > 40,
+        "bilinear misto: {center:?}"
+    );
+}
+
+#[test]
+fn textura_jpeg_e_normal_geram_warning_explicito() {
+    let mut asset = textured_asset(Sampler::default(), 1.0);
+    asset.textures[0].image = TextureImage::Unsupported {
+        format: "image/jpeg".into(),
+    };
+    asset.materials[0].normal_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: Some(1.0),
+        strength: None,
+    });
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w.contains("image/jpeg")));
+    assert!(out.warnings.iter().any(|w| w.contains("normal map")));
 }

@@ -21,8 +21,9 @@
 //! validadas como contêiner e expostas em
 //! [`ImportedAsset::ktx2_textures`], com plano de transcodificação por
 //! suporte real do dispositivo em [`ktx2`]. Fora do escopo (explícito,
-//! nunca silencioso): decodificação Basis/imagens em si (o plano é o
-//! contrato; o decodificador é da plataforma), animação/skinning
+//! nunca silencioso): decodificação Basis/JPEG em si (PNG é decodificado
+//! para RGBA8 com tetos de pixels, fatia 2 da #135; KTX2 segue plano
+//! de transcodificação), animação/skinning
 //! (referências são
 //! validadas, dados não são importados), primitivas não triangulares,
 //! accessors sparse e qualquer `extensionsRequired`.
@@ -43,7 +44,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 2;
+pub const IMPORTER_VERSION: u32 = 3;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -56,6 +57,10 @@ pub const MAX_DEPENDENCY_BYTES_TOTAL: usize = MAX_BUFFER_BYTES_TOTAL;
 /// Teto de elementos por accessor (protege contra accessor sem bufferView
 /// declarando contagem absurda e forçando alocação).
 pub const MAX_ACCESSOR_COUNT: u64 = 16_777_216;
+/// Teto de pixels por imagem PNG decodificada (RGBA8).
+pub const MAX_IMAGE_PIXELS: usize = 16_777_216;
+/// Teto somado de pixels PNG decodificados por asset.
+pub const MAX_DECODED_IMAGE_PIXELS_TOTAL: usize = 33_554_432;
 
 const CONTENT_HASH_DOMAIN: &[u8] = b"engine-asset-content-v1\0";
 
@@ -98,6 +103,87 @@ pub struct TextureRef {
     /// `None` nos demais slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strength: Option<f32>,
+}
+
+/// Modo de repetição de UV do sampler glTF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapMode {
+    /// `REPEAT` (10497, default).
+    Repeat,
+    /// `CLAMP_TO_EDGE` (33071).
+    ClampToEdge,
+    /// `MIRRORED_REPEAT` (33648).
+    MirroredRepeat,
+}
+
+/// Filtro de amostragem (mipmap do glTF mapeia para o filtro base no
+/// tier CPU, sem mipmaps nesta fatia).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterMode {
+    /// `NEAREST` (9728) e variantes mipmap nearest.
+    Nearest,
+    /// `LINEAR` (9729, default) e variantes mipmap linear.
+    Linear,
+}
+
+/// Sampler glTF materializado com defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sampler {
+    /// Filtro de magnificação.
+    pub mag_filter: FilterMode,
+    /// Filtro de minificação (base, sem mipmaps no tier CPU).
+    pub min_filter: FilterMode,
+    /// Wrap do eixo U.
+    pub wrap_s: WrapMode,
+    /// Wrap do eixo V.
+    pub wrap_t: WrapMode,
+}
+impl Default for Sampler {
+    fn default() -> Self {
+        Self {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+        }
+    }
+}
+
+/// Imagem PNG decodificada para RGBA8 (linha 0 = topo, como no glTF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedImage {
+    /// Largura em pixels.
+    pub width: u32,
+    /// Altura em pixels.
+    pub height: u32,
+    /// Pixels RGBA8, `width * height * 4` bytes.
+    pub pixels: Vec<u8>,
+}
+
+/// Estado da imagem de uma textura: decodificada ou explicitamente
+/// não decodificada nesta fatia (JPEG/KTX2/sem source) — nunca
+/// fallback silencioso; o consumidor gera warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TextureImage {
+    /// PNG decodificado.
+    Decoded(DecodedImage),
+    /// Formato reconhecido mas não decodificado nesta fatia.
+    Unsupported {
+        /// Formato declarado/detectado (ex.: `image/jpeg`, `image/ktx2`).
+        format: String,
+    },
+}
+
+/// Textura do documento (`textures[]`, na ordem declarada).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Texture {
+    /// Sampler materializado (default se ausente).
+    pub sampler: Sampler,
+    /// Imagem decodificada ou estado explícito.
+    pub image: TextureImage,
 }
 
 /// Material PBR metallic-roughness básico importado, com os defaults do
@@ -188,6 +274,10 @@ pub struct ImportedAsset {
     /// na ordem de `images[]`; imagens não-KTX2 não entram aqui.
     #[serde(default)]
     pub ktx2_textures: Vec<Ktx2Texture>,
+    /// Texturas na ordem de `textures[]` (fatia 2 da #135): PNG
+    /// decodificado; JPEG/KTX2 como estado explícito.
+    #[serde(default)]
+    pub textures: Vec<Texture>,
 }
 
 /// Importador glTF com a identidade de toolchain/target exigida pelo
@@ -284,6 +374,7 @@ impl GltfImporter {
             buffers: resolved.buffers,
             dependencies: resolved.dependencies,
             ktx2_textures: resolved.ktx2_textures,
+            image_bytes: resolved.image_bytes,
             provenance,
             content_hash,
         })
@@ -296,6 +387,7 @@ impl GltfImporter {
             return Err(diagnostics);
         }
         let materials = decode_materials(&prepared.document);
+        let textures = decode_textures(&prepared)?;
         let meshes = decode_meshes(&prepared)?;
         Ok(ImportedAsset {
             content_hash: prepared.content_hash,
@@ -304,6 +396,7 @@ impl GltfImporter {
             meshes,
             materials,
             ktx2_textures: prepared.ktx2_textures,
+            textures,
         })
     }
 }
@@ -402,6 +495,7 @@ struct Prepared {
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
     ktx2_textures: Vec<Ktx2Texture>,
+    image_bytes: Vec<Option<Vec<u8>>>,
     provenance: ArtifactProvenance,
     content_hash: String,
 }
@@ -411,6 +505,7 @@ struct Resolved {
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
     ktx2_textures: Vec<Ktx2Texture>,
+    image_bytes: Vec<Option<Vec<u8>>>,
 }
 
 fn diag(
@@ -989,6 +1084,8 @@ fn resolve_dependencies_with_limit(
     // Sem tamanho declarado, a cobrança é pelos bytes devolvidos, antes
     // de registrar/reter qualquer coisa.
     let mut ktx2_textures: Vec<Ktx2Texture> = Vec::new();
+    let mut image_bytes: Vec<Option<Vec<u8>>> =
+        vec![None; as_array(document, "images").map_or(0, Vec::len)];
     if !limit_exceeded {
         if let Some(images) = as_array(document, "images") {
             for (index, image) in images.iter().enumerate() {
@@ -1009,6 +1106,7 @@ fn resolve_dependencies_with_limit(
                                         &mut ktx2_textures,
                                         &mut diagnostics,
                                     );
+                                    image_bytes[index] = Some(data);
                                 }
                             }
                             Err(DataUriError::OverLimit { decoded_len }) => {
@@ -1046,6 +1144,7 @@ fn resolve_dependencies_with_limit(
                                         &mut ktx2_textures,
                                         &mut diagnostics,
                                     );
+                                    image_bytes[index] = Some(data);
                                 }
                             }
                             None => diagnostics.push(diag(
@@ -1065,10 +1164,10 @@ fn resolve_dependencies_with_limit(
                         )),
                     },
                     None => {
-                        // Imagem KTX2 embutida via bufferView (GLB):
-                        // valida o contêiner nos bytes do buffer, como
-                        // nas URIs — nunca só hasheia bytes opacos.
-                        if image.get("mimeType").and_then(Value::as_str) == Some("image/ktx2") {
+                        // Imagem embutida via bufferView (GLB): bytes
+                        // retidos para decodificação; KTX2 valida o
+                        // contêiner como nas URIs.
+                        if image.get("bufferView").is_some() {
                             let slice = (|| {
                                 let view_index =
                                     usize::try_from(image.get("bufferView")?.as_u64()?).ok()?;
@@ -1086,25 +1185,50 @@ fn resolve_dependencies_with_limit(
                                     .get(offset..offset.checked_add(length)?)
                             })();
                             match slice {
-                                Some(data) => validate_ktx2_image(
-                                    source_path,
-                                    image,
-                                    &pointer,
-                                    data,
-                                    &mut ktx2_textures,
-                                    &mut diagnostics,
-                                ),
-                                None => diagnostics.push(diag(
-                                    "ASSET_KTX2_INVALID_BUFFER_VIEW",
-                                    source_path,
-                                    Some(format!("{pointer}/bufferView")),
-                                    "imagem KTX2 com bufferView ausente ou                                      fora do buffer resolvido"
-                                        .into(),
-                                    Some(
-                                        "Corrija bufferView/byteOffset/byteLength                                          da imagem."
+                                Some(data) => {
+                                    validate_ktx2_image(
+                                        source_path,
+                                        image,
+                                        &pointer,
+                                        data,
+                                        &mut ktx2_textures,
+                                        &mut diagnostics,
+                                    );
+                                    image_bytes[index] = Some(data.to_vec());
+                                }
+                                // bufferView inexistente é referência
+                                // quebrada (validate_document); aqui só
+                                // fatia fora do buffer / KTX2.
+                                None if image.get("mimeType").and_then(Value::as_str)
+                                    == Some("image/ktx2")
+                                    || image
+                                        .get("bufferView")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|i| usize::try_from(i).ok())
+                                        .is_some_and(|i| {
+                                            as_array(document, "bufferViews")
+                                                .is_some_and(|views| i < views.len())
+                                        }) =>
+                                {
+                                    diagnostics.push(diag(
+                                        if image.get("mimeType").and_then(Value::as_str)
+                                            == Some("image/ktx2")
+                                        {
+                                            "ASSET_KTX2_INVALID_BUFFER_VIEW"
+                                        } else {
+                                            "ASSET_INVALID_IMAGE"
+                                        },
+                                        source_path,
+                                        Some(format!("{pointer}/bufferView")),
+                                        "imagem com bufferView ausente ou fora do buffer resolvido"
                                             .into(),
-                                    ),
-                                )),
+                                        Some(
+                                            "Corrija bufferView/byteOffset/byteLength da imagem."
+                                                .into(),
+                                        ),
+                                    ));
+                                }
+                                None => {}
                             }
                         }
                     }
@@ -1118,6 +1242,7 @@ fn resolve_dependencies_with_limit(
             buffers,
             dependencies: dependencies.into_values().collect(),
             ktx2_textures,
+            image_bytes,
         })
     } else {
         sort_diagnostics(&mut diagnostics);
@@ -1678,6 +1803,29 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             }
         }
     }
+    if let Some(samplers) = as_array(document, "samplers") {
+        for (index, sampler) in samplers.iter().enumerate() {
+            for (field, allowed) in [
+                ("magFilter", &[9728, 9729][..]),
+                ("minFilter", &[9728, 9729, 9984, 9985, 9986, 9987][..]),
+                ("wrapS", &[33071, 33648, 10497][..]),
+                ("wrapT", &[33071, 33648, 10497][..]),
+            ] {
+                if let Some(value) = sampler.get(field) {
+                    if !value.as_u64().is_some_and(|v| allowed.contains(&v)) {
+                        push_diag(
+                            &mut out,
+                            source_path,
+                            "ASSET_INVALID_SAMPLER",
+                            format!("/samplers/{index}/{field}"),
+                            format!("{field} fora dos valores glTF permitidos"),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
     if let Some(images) = as_array(document, "images") {
         for (index, image) in images.iter().enumerate() {
             let pointer = format!("/images/{index}");
@@ -1956,6 +2104,165 @@ fn factor_array<const N: usize>(value: Option<&Value>, default: [f32; N]) -> [f3
         }
     }
     out
+}
+
+fn sampler_of(document: &Value, texture: &Value) -> Sampler {
+    let mut sampler = Sampler::default();
+    let Some(declared) = texture
+        .get("sampler")
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| as_array(document, "samplers")?.get(i))
+    else {
+        return sampler;
+    };
+    let filter = |field: &str| match declared.get(field).and_then(Value::as_u64) {
+        Some(9728 | 9984 | 9986) => Some(FilterMode::Nearest),
+        Some(9729 | 9985 | 9987) => Some(FilterMode::Linear),
+        _ => None,
+    };
+    if let Some(f) = filter("magFilter") {
+        sampler.mag_filter = f;
+    }
+    if let Some(f) = filter("minFilter") {
+        sampler.min_filter = f;
+    }
+    let wrap = |field: &str| match declared.get(field).and_then(Value::as_u64) {
+        Some(33071) => Some(WrapMode::ClampToEdge),
+        Some(33648) => Some(WrapMode::MirroredRepeat),
+        Some(10497) => Some(WrapMode::Repeat),
+        _ => None,
+    };
+    if let Some(w) = wrap("wrapS") {
+        sampler.wrap_s = w;
+    }
+    if let Some(w) = wrap("wrapT") {
+        sampler.wrap_t = w;
+    }
+    sampler
+}
+
+/// Decodifica PNG (RGBA8) com teto de pixels conferido no header,
+/// antes de alocar a saída. Erro vira diagnóstico no pointer da imagem.
+fn decode_png_image(
+    source_path: &str,
+    pointer: &str,
+    data: &[u8],
+    budget: &mut usize,
+) -> Result<DecodedImage, Box<Diagnostic>> {
+    let invalid = |message: String| {
+        Box::new(diag(
+            "ASSET_INVALID_IMAGE",
+            source_path,
+            Some(pointer.to_string()),
+            message,
+            Some("Forneça PNG válido dentro dos tetos de pixels.".into()),
+        ))
+    };
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    decoder.set_limits(png::Limits {
+        bytes: MAX_IMAGE_PIXELS * 4 + 1024 * 1024,
+    });
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| invalid(format!("PNG inválido: {e}")))?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|p| *p > 0 && *p <= MAX_IMAGE_PIXELS && *p <= *budget)
+        .ok_or_else(|| {
+            invalid(format!(
+                "imagem {width}x{height} excede o teto de pixels ({MAX_IMAGE_PIXELS}/imagem, {MAX_DECODED_IMAGE_PIXELS_TOTAL}/asset)"
+            ))
+        })?;
+    *budget -= pixels;
+    let mut buf = vec![0u8; pixels * 4];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| invalid(format!("PNG inválido: {e}")))?;
+    if frame.width != width || frame.height != height || frame.buffer_size() != pixels * 4 {
+        return Err(invalid("PNG decodificado divergente do header".into()));
+    }
+    buf.truncate(frame.buffer_size());
+    Ok(DecodedImage {
+        width,
+        height,
+        pixels: buf,
+    })
+}
+
+fn decode_textures(prepared: &Prepared) -> Result<Vec<Texture>, Vec<Diagnostic>> {
+    let document = &prepared.document;
+    let mut diagnostics = Vec::new();
+    let mut budget = MAX_DECODED_IMAGE_PIXELS_TOTAL;
+    // Decodifica cada imagem uma vez, na ordem de images[].
+    let mut images: Vec<TextureImage> = Vec::new();
+    if let Some(declared) = as_array(document, "images") {
+        for (index, image) in declared.iter().enumerate() {
+            let pointer = format!("/images/{index}");
+            let mime = image.get("mimeType").and_then(Value::as_str);
+            let uri = image.get("uri").and_then(Value::as_str).unwrap_or("");
+            let data = prepared.image_bytes.get(index).and_then(Option::as_deref);
+            let is_png = mime == Some("image/png")
+                || uri.to_ascii_lowercase().ends_with(".png")
+                || data.is_some_and(|d| d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            let decoded = match (is_png, data) {
+                (true, Some(data)) => {
+                    match decode_png_image(&prepared.source_path, &pointer, data, &mut budget) {
+                        Ok(image) => TextureImage::Decoded(image),
+                        Err(diagnostic) => {
+                            diagnostics.push(*diagnostic);
+                            TextureImage::Unsupported {
+                                format: "image/png".into(),
+                            }
+                        }
+                    }
+                }
+                _ => TextureImage::Unsupported {
+                    format: mime.map_or_else(
+                        || {
+                            if uri.to_ascii_lowercase().ends_with(".ktx2") {
+                                "image/ktx2".to_string()
+                            } else if uri.to_ascii_lowercase().ends_with(".jpg")
+                                || uri.to_ascii_lowercase().ends_with(".jpeg")
+                            {
+                                "image/jpeg".to_string()
+                            } else {
+                                "desconhecido".to_string()
+                            }
+                        },
+                        str::to_string,
+                    ),
+                },
+            };
+            images.push(decoded);
+        }
+    }
+    if !diagnostics.is_empty() {
+        sort_diagnostics(&mut diagnostics);
+        return Err(diagnostics);
+    }
+    let mut textures = Vec::new();
+    if let Some(declared) = as_array(document, "textures") {
+        for texture in declared {
+            let image = texture
+                .get("source")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| images.get(i).cloned())
+                .unwrap_or(TextureImage::Unsupported {
+                    format: "sem source".into(),
+                });
+            textures.push(Texture {
+                sampler: sampler_of(document, texture),
+                image,
+            });
+        }
+    }
+    Ok(textures)
 }
 
 fn texture_ref(value: Option<&Value>, extra_field: Option<&str>) -> Option<TextureRef> {

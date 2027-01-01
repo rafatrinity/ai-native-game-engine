@@ -156,14 +156,14 @@ consumidor executa com o decodificador da plataforma.
   glTF por path (+ `sha256` opcional conferido pelo player); export e
   MCP empacotam mesh + dependências externas declaradas
   (`declared_dependency_paths`, relativas ao mesh, sem escapar do
-  projeto) e o player importa do `.pak` e renderiza PBR por fatores
+  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler; PNG decodificado no `engine-assets` com tetos de pixels, JPEG/KTX2/normal map geram warning explícito)
   no tier CPU (`engine-render::render_meshes_ortho`), reportando
   `frame_hash` e PNG via `--frame`. Normais sob escala não-uniforme
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
   (posição + orientação) gira o mundo para o espaço de câmera
-  (`MeshView`). Amostragem de textura/KTX2,
-  perspectiva, sombras, nós do documento e render no MCP são fatias
-  seguintes; textura declarada gera warning explícito no frame.
+  (`MeshView`). JPEG, Basis/KTX2 decodificado, normal map,
+  mipmaps, perspectiva, sombras, nós do documento e render no MCP são
+  fatias seguintes.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

@@ -133,7 +133,12 @@ fn resolver_with(files: BTreeMap<String, Vec<u8>>) -> impl Fn(&str, usize) -> Op
 fn hero_resolver() -> impl Fn(&str, usize) -> Option<Vec<u8>> {
     resolver_with(BTreeMap::from([(
         "textures/hero.png".to_string(),
-        b"PNG-FAKE-BYTES".to_vec(),
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ],
     )]))
 }
 
@@ -226,7 +231,12 @@ fn same_content_same_hash_and_cache_hit() {
     // Dependência alterada muda o conteúdo: miss e hashes novos.
     let changed_resolver = resolver_with(BTreeMap::from([(
         "textures/hero.png".to_string(),
-        b"PNG-DIFERENTE".to_vec(),
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 248,
+            207, 240, 31, 0, 4, 1, 1, 255, 113, 235, 71, 229, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ],
     )]));
     let changed = cache.import_cached(&importer, "assets/hero.gltf", &bytes, &changed_resolver);
     assert!(changed.is_ok(), "{changed:?}");
@@ -248,7 +258,15 @@ fn external_buffer_dependency_is_resolved_and_hashed() {
     let bytes = document_bytes(&document);
     let resolver = resolver_with(BTreeMap::from([
         ("hero.bin".to_string(), buffer),
-        ("textures/hero.png".to_string(), b"PNG".to_vec()),
+        (
+            "textures/hero.png".to_string(),
+            vec![
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248,
+                207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        ),
     ]));
     let result = importer().import("assets/hero.gltf", &bytes, &resolver);
     assert!(result.is_ok(), "{result:?}");

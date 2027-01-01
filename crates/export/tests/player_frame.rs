@@ -207,3 +207,70 @@ fn camera_perspectiva_luz_e_pai_geram_warnings() {
         report.warnings
     );
 }
+
+#[test]
+fn textura_png_externa_empacotada_e_amostrada_no_player() {
+    let fixture = fixture();
+    // Quad com UV0 + baseColorTexture verde (fator branco): centro verde.
+    let mut bin = Vec::new();
+    for position in [
+        [-0.5f32, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ] {
+        for c in position {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for _ in 0..4 {
+        for c in [0.0f32, 0.0, 1.0] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for uv in [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]] {
+        for c in uv {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for index in [0u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&index.to_le_bytes());
+    }
+    let gltf = format!(
+        r#"{{"asset":{{"version":"2.0"}},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9,"baseColorTexture":{{"index":0}}}}}}],"textures":[{{"source":0}}],"images":[{{"uri":"hero.png","mimeType":"image/png"}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":32}},{{"buffer":0,"byteOffset":128,"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+        bin.len()
+    );
+    fs::write(fixture.root.join("assets/hero.gltf"), gltf)
+        .unwrap_or_else(|_| std::process::abort());
+    fs::write(fixture.root.join("assets/hero.bin"), bin).unwrap_or_else(|_| std::process::abort());
+    // PNG 1x1 verde.
+    let green_png: Vec<u8> = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 248, 207, 240,
+        31, 0, 4, 1, 1, 255, 113, 235, 71, 229, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(fixture.root.join("assets/hero.png"), green_png)
+        .unwrap_or_else(|_| std::process::abort());
+    let player = fixture.root.join("fake-player");
+    fs::write(&player, b"PLAYER-BYTES").unwrap_or_else(|_| std::process::abort());
+    let report = export_project(&fixture.root, &player, &fixture.root.join("dist/demo"))
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(
+        report.packed_files.contains(&"assets/hero.png".to_owned()),
+        "{:?}",
+        report.packed_files
+    );
+    let pak_bytes =
+        fs::read(fixture.root.join("dist/game.pak")).unwrap_or_else(|_| std::process::abort());
+    let first = run_pak(&pak_bytes, 60, None).unwrap_or_else(|_| std::process::abort());
+    let second = run_pak(&pak_bytes, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(first.frame_hash, second.frame_hash);
+    let frame =
+        engine_render::decode_png(&first.frame_png).unwrap_or_else(|_| std::process::abort());
+    let center = ((90 * 320) + 160) * 4;
+    let px = &frame.pixels[center..center + 4];
+    assert!(
+        px[1] > 100 && px[1] > px[0],
+        "centro verde amostrado: {px:?}"
+    );
+}
