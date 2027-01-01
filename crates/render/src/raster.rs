@@ -307,10 +307,11 @@ fn depth_gray(front_z: f64, view: CpuDebugView) -> [u8; 4] {
     let t = if numerator.is_finite() && denominator.is_finite() {
         numerator / denominator
     } else {
-        (clamped / 2.0 - view.depth_far_z / 2.0)
-            / (view.depth_near_z / 2.0 - view.depth_far_z / 2.0)
-    }
-    .clamp(0.0, 1.0);
+        let scaled_numerator = clamped / 2.0 - view.depth_far_z / 2.0;
+        let scaled_denominator = view.depth_near_z / 2.0 - view.depth_far_z / 2.0;
+        scaled_numerator / scaled_denominator
+    };
+    let t = t.clamp(0.0, 1.0);
     let gray = (t * 255.0).round() as u8;
     [gray, gray, gray, 255]
 }
