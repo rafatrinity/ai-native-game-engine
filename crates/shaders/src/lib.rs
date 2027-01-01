@@ -1123,6 +1123,18 @@ fn recv_bounded(rx: &mpsc::Receiver<Vec<u8>>, budget: Duration) -> Option<Vec<u8
 /// pipes — tem deadline. No estouro (ou em erro de `try_wait`) a árvore
 /// inteira é morta, para descendente nenhum segurar pipe nem seguir
 /// rodando além do teto.
+/// Espera antes de retentar spawn após ETXTBSY: nunca além do restante
+/// do orçamento; `None` quando o orçamento acabou (erro definitivo).
+/// Função pura para o teto ser provado sem depender de relógio de parede
+/// (sleep/escalonamento sob contenção estouram qualquer margem fixa).
+fn etxtbsy_retry_wait(backoff: Duration, remaining: Duration) -> Option<Duration> {
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(backoff.min(remaining))
+    }
+}
+
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutput, RunError> {
     #[cfg(unix)]
     {
@@ -1151,10 +1163,10 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
                 // spawn conta, e a espera nunca passa do restante do
                 // orçamento (backoff nominal não estoura o teto).
                 let remaining = spawn_deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
+                let Some(wait) = etxtbsy_retry_wait(spawn_backoff, remaining) else {
                     return Err(RunError::Spawn(e));
-                }
-                std::thread::sleep(spawn_backoff.min(remaining));
+                };
+                std::thread::sleep(wait);
                 spawn_backoff = (spawn_backoff * 2).min(Duration::from_millis(100));
             }
             Err(e) => return Err(RunError::Spawn(e)),
@@ -2534,12 +2546,12 @@ pub fn validate_bindings(
 #[cfg(test)]
 mod tests {
     use super::{
-        compile_with_toolchain, parse_reflection, pick_kill, read_capped, read_output_capped,
-        resolve_path, run_with_timeout, sha256_hex, shader_provenance, spawn_diag, unique_run_dir,
-        validate_bindings, validate_includes, verify_cached, verify_tarball_sha256, wait_bounded,
-        Binding, Budget, RunError, ToolchainIdentity, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES,
-        MAX_INCLUDE_TOTAL_BYTES, MAX_REFLECTION_BYTES, MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256,
-        SLANG_VERSION,
+        compile_with_toolchain, etxtbsy_retry_wait, parse_reflection, pick_kill, read_capped,
+        read_output_capped, resolve_path, run_with_timeout, sha256_hex, shader_provenance,
+        spawn_diag, unique_run_dir, validate_bindings, validate_includes, verify_cached,
+        verify_tarball_sha256, wait_bounded, Binding, Budget, RunError, ToolchainIdentity,
+        KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES, MAX_REFLECTION_BYTES,
+        MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256, SLANG_VERSION,
     };
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -3041,6 +3053,31 @@ mod tests {
         assert!(matches!(result, Err(RunError::Spawn(_))));
     }
 
+    /// Teto da espera ETXTBSY provado sem relógio de parede: backoff
+    /// nominal maior que o restante é cortado no restante (sem o corte,
+    /// orçamento de 120 ms esperaria 5+10+20+40+80=155 ms); restante
+    /// zero encerra o retry. Asserção de parede com margem fixa seria
+    /// flaky sob contenção do runner.
+    #[test]
+    fn etxtbsy_retry_wait_never_exceeds_remaining_budget() {
+        let ms = Duration::from_millis;
+        assert_eq!(etxtbsy_retry_wait(ms(5), ms(120)), Some(ms(5)));
+        assert_eq!(etxtbsy_retry_wait(ms(80), ms(45)), Some(ms(45)));
+        assert_eq!(etxtbsy_retry_wait(ms(100), ms(1)), Some(ms(1)));
+        assert_eq!(etxtbsy_retry_wait(ms(5), Duration::ZERO), None);
+        // Sequência completa do orçamento de 120 ms: soma das esperas
+        // pedidas nunca passa do orçamento.
+        let mut remaining = ms(120);
+        let mut backoff = ms(5);
+        let mut total = Duration::ZERO;
+        while let Some(wait) = etxtbsy_retry_wait(backoff, remaining) {
+            total += wait;
+            remaining -= wait;
+            backoff = (backoff * 2).min(ms(100));
+        }
+        assert_eq!(total, ms(120));
+    }
+
     /// ETXTBSY (#116): executável aberto para escrita falha o `exec`
     /// com os error 26 só enquanto o fd de escrita viver — em testes
     /// paralelos um `fork` de outra thread herda esse fd do fake
@@ -3088,12 +3125,13 @@ mod tests {
             matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
             "ETXTBSY persistente devia seguir Spawn(26)"
         );
-        // Backoff limitado ao restante do deadline: sem o teto, as
-        // esperas nominais somariam 155 ms para um orçamento de 120 ms.
-        // Margem para overshoot de escalonamento do sleep.
+        // Parede só como sanidade anti-loop-infinito, com margem larga:
+        // o teto exato da espera é provado deterministicamente em
+        // `etxtbsy_retry_wait_never_exceeds_remaining_budget` — margem
+        // fixa sobre 120 ms flakaria com overshoot de escalonamento.
         assert!(
-            persistent_elapsed < Duration::from_millis(145),
-            "retry estourou o orçamento: {persistent_elapsed:?}"
+            persistent_elapsed < Duration::from_secs(2),
+            "retry não encerrou: {persistent_elapsed:?}"
         );
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
