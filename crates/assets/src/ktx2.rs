@@ -214,7 +214,8 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 /// Bloco (largura, altura, bytes) dos formatos conhecidos para conferir
-/// o tamanho esperado de cada nível sem supercompressão. Formato fora
+/// o tamanho esperado de cada nível sem supercompressão (byteLength
+/// ou uncompressedByteLength sob Zstandard/ZLIB). Formato fora
 /// da tabela não é inventado: o tamanho não é conferido.
 fn known_block(format: u32) -> Option<(u32, u32, u64)> {
     match format {
@@ -645,38 +646,53 @@ impl Ktx2Texture {
                     }
                     _ => {}
                 }
-                // Tamanho esperado dos formatos conhecidos, sem
-                // supercompressão: divergência é arquivo corrompido.
-                if supercompression == Some(Supercompression::None) {
-                    if let Some((bw, bh, block_bytes)) = known_block(vk_format) {
-                        let w = (width >> level).max(1);
-                        let h = if height == 0 {
-                            1
-                        } else {
-                            (height >> level).max(1)
-                        };
-                        let d = if depth == 0 {
-                            1
-                        } else {
-                            (depth >> level).max(1)
-                        };
-                        let expected = u64::from(w.div_ceil(bw))
-                            * u64::from(h.div_ceil(bh))
-                            * u64::from(d)
-                            * block_bytes
-                            * u64::from(layers.max(1))
-                            * u64::from(faces);
-                        if entry.byte_length != expected {
-                            push(
-                                "ASSET_KTX2_INVALID_LEVEL",
-                                format!(
-                                    "nível {level} com {} bytes, esperado {expected} \
-                                     para o VkFormat {vk_format}",
-                                    entry.byte_length
-                                ),
-                                "Regere o KTX2; o nível não corresponde às dimensões.",
-                            );
-                        }
+                // Tamanho esperado dos formatos conhecidos: sem
+                // supercompressão confere byteLength; com Zstandard/ZLIB
+                // confere uncompressedByteLength (o tamanho após desfazer
+                // a supercompressão). Divergência é arquivo corrompido —
+                // declarar outro tamanho original faria o decode
+                // alocar/ler fora do nível real. BasisLZ é isento
+                // (uncompressedByteLength = 0 por especificação) e
+                // formato fora da tabela não é inventado.
+                let block = match storage {
+                    Some(Ktx2Storage::BasisUastc) => Some((4, 4, 16)),
+                    Some(Ktx2Storage::Vulkan(format)) => known_block(format),
+                    _ => None,
+                };
+                let declared = match supercompression {
+                    Some(Supercompression::None) => Some(entry.byte_length),
+                    Some(Supercompression::Zstandard | Supercompression::Zlib) => {
+                        Some(entry.uncompressed_byte_length)
+                    }
+                    _ => None,
+                };
+                if let (Some((bw, bh, block_bytes)), Some(declared)) = (block, declared) {
+                    let w = (width >> level).max(1);
+                    let h = if height == 0 {
+                        1
+                    } else {
+                        (height >> level).max(1)
+                    };
+                    let d = if depth == 0 {
+                        1
+                    } else {
+                        (depth >> level).max(1)
+                    };
+                    let expected = u64::from(w.div_ceil(bw))
+                        .checked_mul(u64::from(h.div_ceil(bh)))
+                        .and_then(|v| v.checked_mul(u64::from(d)))
+                        .and_then(|v| v.checked_mul(block_bytes))
+                        .and_then(|v| v.checked_mul(u64::from(layers.max(1))))
+                        .and_then(|v| v.checked_mul(u64::from(faces)));
+                    if expected != Some(declared) {
+                        push(
+                            "ASSET_KTX2_INVALID_LEVEL",
+                            format!(
+                                "nível {level} com {declared} bytes sem supercompressão, \
+                                 esperado {expected:?} para as dimensões/formato"
+                            ),
+                            "Regere o KTX2; o nível não corresponde às dimensões.",
+                        );
                     }
                 }
                 ranges.push((entry.byte_offset, end, format!("nível {level}")));

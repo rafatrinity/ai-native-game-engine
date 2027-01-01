@@ -78,7 +78,7 @@ fn build_ktx2_full(
     let uncompressed = match scheme {
         0 => level.len() as u64,
         1 => 0,
-        _ => 256,
+        _ => 64,
     };
     put64(&mut out, 96, uncompressed);
     // DFD: total, vendor/descriptor, version/blockSize, modelo/primaries/transfer.
@@ -709,4 +709,37 @@ fn type_size_de_vkformat_concreto_e_validado() {
             )
             .is_err());
     }
+}
+
+#[test]
+fn uncompressed_byte_length_supercomprimido_e_o_esperado() {
+    // BC7 8x8 sem supercompressao = 64 B: ZLIB/Zstandard declarando
+    // outro tamanho original e arquivo corrompido, nao plano valido.
+    for scheme in [2u32, 3] {
+        for wrong in [1u64, 63, 65, 256, u64::MAX] {
+            let mut bytes = build_ktx2(146, scheme, 0, true, &[5u8; 40]);
+            put64(&mut bytes, 96, wrong);
+            assert!(
+                codes(&bytes).contains(&"ASSET_KTX2_INVALID_LEVEL".to_string()),
+                "scheme={scheme} uncompressed={wrong}: {:?}",
+                codes(&bytes)
+            );
+        }
+        let mut bytes = build_ktx2(146, scheme, 0, true, &[5u8; 40]);
+        put64(&mut bytes, 96, 64);
+        Ktx2Texture::parse("t.ktx2", &bytes).must();
+    }
+    // UASTC 8x8 = 2x2 blocos de 16 B = 64 B apos Zstandard.
+    for wrong in [63u64, 65, 256] {
+        let mut bytes = build_ktx2(0, 2, 166, false, &[9u8; 40]);
+        put64(&mut bytes, 96, wrong);
+        assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_LEVEL".to_string()));
+    }
+    let mut bytes = build_ktx2(0, 2, 166, false, &[9u8; 40]);
+    put64(&mut bytes, 96, 64);
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
+    // RGBA8 8x8 = 256 B: ZLIB com o esperado continua valido.
+    let mut bytes = build_ktx2(43, 3, 0, true, &[5u8; 40]);
+    put64(&mut bytes, 96, 256);
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
 }
