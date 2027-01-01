@@ -331,7 +331,7 @@ fn resolve_slot(
             TextureImage::Decoded(image) => Some((Rc::new(image.clone()), texture.sampler)),
             TextureImage::Unsupported { format } => {
                 warnings.push(format!(
-                    "material {material_index} slot {slot_name} textura {format} não decodificada nesta fatia, sombreado só pelos fatores"
+                    "material {material_index} slot {slot_name} textura {format} não decodificada nesta fatia (normal map incluso), sombreado só pelos fatores"
                 ));
                 None
             }

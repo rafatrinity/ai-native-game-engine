@@ -714,7 +714,7 @@ fn textura_jpeg_e_normal_geram_warning_explicito() {
     .unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
     assert!(out.warnings.iter().any(|w| w.contains("image/jpeg")));
-    assert!(out.warnings.iter().any(|w| w.contains("slot normal")));
+    assert!(out.warnings.iter().any(|w| w.contains("normal map")));
 }
 
 #[test]
