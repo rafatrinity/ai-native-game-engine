@@ -272,6 +272,32 @@ fn resolve_instances(
             parent[*child] = i;
         }
     }
+    // Validar ciclos em todos os componentes, inclusive nós que não
+    // pertencem à cena default e portanto não serão percorridos no draw.
+    let mut color = vec![0u8; asset.nodes.len()];
+    for start in 0..asset.nodes.len() {
+        if color[start] != 0 {
+            continue;
+        }
+        let mut stack = vec![(start, false)];
+        while let Some((node_index, closing)) = stack.pop() {
+            if closing {
+                color[node_index] = 2;
+                continue;
+            }
+            if color[node_index] == 1 {
+                return Err(invalid("ciclo na hierarquia de nós"));
+            }
+            if color[node_index] == 2 {
+                continue;
+            }
+            color[node_index] = 1;
+            stack.push((node_index, true));
+            for child in asset.nodes[node_index].children.iter().rev() {
+                stack.push((*child, false));
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut visited = vec![false; asset.nodes.len()];
     for root in &asset.scene_roots {

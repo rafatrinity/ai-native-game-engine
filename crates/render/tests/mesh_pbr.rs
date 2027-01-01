@@ -1352,3 +1352,29 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
     };
     assert!(render_meshes_ortho(&[draw], view()).is_err());
 }
+
+#[test]
+fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let node = |mesh, children| Node {
+        name: None,
+        mesh,
+        children,
+        transform: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+    asset.nodes = vec![
+        node(Some(0), vec![]),
+        node(None, vec![2]),
+        node(None, vec![1]),
+    ];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_err());
+}

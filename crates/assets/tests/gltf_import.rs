@@ -537,3 +537,31 @@ fn nodes_trs_matrix_e_cena_default_importados() {
             .is_err());
     }
 }
+
+#[test]
+fn raiz_pode_ser_reutilizada_em_cenas_distintas_e_ciclo_desconectado_reprova() {
+    let mut document = triangle_document();
+    document["nodes"] = json!([{"mesh": 0}]);
+    document["scenes"] = json!([
+        {"nodes": [0]},
+        {"nodes": [0]}
+    ]);
+    document["scene"] = json!(0);
+    let bytes = document_bytes(&document);
+    let imported = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+    assert!(imported.is_ok(), "raiz compartilhada entre cenas é válida: {imported:?}");
+    let Ok(asset) = imported else { return };
+    assert_eq!(asset.scene_roots, vec![0]);
+
+    // O componente cíclico não é alcançável pela cena default, mas
+    // continua sendo estruturalmente inválido no documento glTF inteiro.
+    document["nodes"] = json!([
+        {"mesh": 0},
+        {"children": [2]},
+        {"children": [1]}
+    ]);
+    let bytes = document_bytes(&document);
+    assert!(importer()
+        .import("assets/hero.gltf", &bytes, &hero_resolver())
+        .is_err());
+}

@@ -2111,41 +2111,55 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                 }
             }
         }
-        // Pai único: nó aparece no máximo uma vez entre children e
-        // raízes de todas as cenas (glTF: hierarquia é floresta).
-        {
-            let mut seen = vec![false; nodes.len()];
-            let mut mark = |out: &mut Vec<Diagnostic>, value: &Value, pointer: String| {
-                if let Some(i) = value
-                    .as_u64()
-                    .and_then(|i| usize::try_from(i).ok())
-                    .filter(|i| *i < nodes.len())
-                {
-                    if seen[i] {
-                        push_diag(
-                            out,
-                            source_path,
-                            "ASSET_INVALID_DOCUMENT",
-                            pointer,
-                            "nó com mais de um pai/raiz duplicada".into(),
-                            None,
-                        );
-                    }
-                    seen[i] = true;
-                }
-            };
-            for (index, node) in nodes.iter().enumerate() {
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    for (ci, child) in children.iter().enumerate() {
-                        mark(&mut out, child, format!("/nodes/{index}/children/{ci}"));
+        // Pai único pertence à hierarquia children, não à associação
+        // de raízes: uma mesma raiz pode ser reutilizada por cenas distintas.
+        let mut child_parent = vec![false; nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for (ci, child) in children.iter().enumerate() {
+                    if let Some(child_index) = child
+                        .as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .filter(|i| *i < nodes.len())
+                    {
+                        if child_parent[child_index] {
+                            push_diag(
+                                &mut out,
+                                source_path,
+                                "ASSET_INVALID_DOCUMENT",
+                                format!("/nodes/{index}/children/{ci}"),
+                                "nó com mais de um pai".into(),
+                                None,
+                            );
+                        }
+                        child_parent[child_index] = true;
                     }
                 }
             }
-            if let Some(scenes) = as_array(document, "scenes") {
-                for (index, scene) in scenes.iter().enumerate() {
-                    if let Some(roots) = scene.get("nodes").and_then(Value::as_array) {
-                        for (ri, root) in roots.iter().enumerate() {
-                            mark(&mut out, root, format!("/scenes/{index}/nodes/{ri}"));
+        }
+        // Cada cena mantém sua própria lista de raízes. Uma raiz não pode
+        // ser filha, nem aparecer duas vezes na mesma cena; pode, porém,
+        // aparecer em cenas diferentes.
+        if let Some(scenes) = as_array(document, "scenes") {
+            for (scene_index, scene) in scenes.iter().enumerate() {
+                let mut scene_roots = BTreeSet::new();
+                if let Some(roots) = scene.get("nodes").and_then(Value::as_array) {
+                    for (root_index, root) in roots.iter().enumerate() {
+                        if let Some(root_node) = root
+                            .as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|i| *i < nodes.len())
+                        {
+                            if child_parent[root_node] || !scene_roots.insert(root_node) {
+                                push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_DOCUMENT",
+                                    format!("/scenes/{scene_index}/nodes/{root_index}"),
+                                    "raiz de cena inválida, duplicada ou também declarada como filha".into(),
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
