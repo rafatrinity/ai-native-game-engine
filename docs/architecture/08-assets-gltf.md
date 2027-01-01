@@ -126,7 +126,13 @@ confundem:
    reprovam com `ASSET_KTX2_UNSUPPORTED_TRANSFER` em vez de virar
    linear/UNORM em silêncio, e `VkFormat` conhecido incoerente com o
    DFD (`_SRGB` × linear ou UNORM/SNORM/float × sRGB) reprova com
-   `ASSET_KTX2_TRANSFER_MISMATCH`.
+   `ASSET_KTX2_TRANSFER_MISMATCH`. Dimensões seguem a tabela de tipos
+   da especificação: `pixelHeight = 0` (1D) é proibido em formato
+   block-compressed, incluindo Basis ETC1S/UASTC, altura 0 com
+   profundidade > 0 é combinação inválida, `pixelDepth > 0` é
+   proibido em formato depth/stencil e `levelCount = 0` (gerar mips)
+   é proibido em qualquer block-compressed — tudo com
+   `ASSET_KTX2_INVALID_DIMENSIONS`.
 
 Imagens glTF declaradas KTX2 (`mimeType: image/ktx2` ou URI `.ktx2`)
 são validadas na resolução — via URI, data URI ou `bufferView`

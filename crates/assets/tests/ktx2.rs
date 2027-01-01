@@ -466,7 +466,10 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
         let bytes = build_ktx2(format, 0, 0, false, &vec![1u8; level]);
         Ktx2Texture::parse("t.ktx2", &bytes).must();
     }
-    let mut b = build_ktx2(146, 0, 0, true, &[5u8; 32]);
+    // 1D válido só sem compressão de bloco: RGBA8 8×0 = 32 B.
+    // (BC7 1D era aceito aqui antes; a especificação proíbe
+    // pixelHeight = 0 em block-compressed — ver teste de dimensões.)
+    let mut b = build_ktx2(37, 0, 0, false, &[5u8; 32]);
     put32(&mut b, 24, 0); // 1D
     Ktx2Texture::parse("t.ktx2", &b).must();
     let mut b = build_ktx2(146, 0, 0, true, &[5u8; 128]);
@@ -888,4 +891,90 @@ fn sgd_offset_e_length_validados_em_conjunto() {
     // Pares coerentes seguem válidos (sem regressão).
     Ktx2Texture::parse("t.ktx2", &build_ktx2(146, 0, 0, true, &[5u8; 64])).must();
     Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, true, &[3u8; 64])).must();
+}
+
+#[test]
+fn dimensoes_pixel_height_zero_e_combinacoes_invalidas_reprovam() {
+    // Especificação KTX2: pixelHeight = 0 (1D) é proibido em formato
+    // block-compressed, incluindo Basis ETC1S/UASTC (vkFormat = 0).
+    // O tamanho do nível aqui é o que o cálculo antigo aceitava
+    // (h tratado como 1): a reprovação tem de vir das dimensões,
+    // não de divergência de tamanho.
+    for (format, scheme, model, srgb, level) in [
+        (146u32, 0u32, 0u8, true, 32usize), // BC7 8x0: 2 blocos x 1
+        (145, 0, 0, false, 32),             // BC7 UNORM
+        (131, 0, 0, false, 16),             // BC1: 2 blocos de 8 B
+        (158, 0, 0, true, 32),              // ASTC 4x4
+        (152, 0, 0, true, 32),              // ETC2 RGBA
+        (0, 1, 163, true, 64),              // ETC1S/BasisLZ
+        (0, 2, 166, false, 32),             // UASTC 8x0: 2 blocos de 16 B
+    ] {
+        let mut bytes = build_ktx2(format, scheme, model, srgb, &vec![1u8; level]);
+        put32(&mut bytes, 24, 0); // pixelHeight = 0
+        if scheme == 2 {
+            put64(&mut bytes, 96, level as u64);
+        }
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()),
+            "format={format} scheme={scheme} pixelHeight=0: {:?}",
+            codes(&bytes)
+        );
+    }
+    // 1D sem compressão de bloco continua válido (RGBA8 8x0 = 32 B),
+    // inclusive 1D array (layerCount > 0 multiplica o nível).
+    let mut bytes = build_ktx2(37, 0, 0, false, &[1u8; 32]);
+    put32(&mut bytes, 24, 0);
+    let texture = Ktx2Texture::parse("t.ktx2", &bytes).must();
+    assert_eq!(texture.height, 0);
+    let mut bytes = build_ktx2(37, 0, 0, false, &[1u8; 64]);
+    put32(&mut bytes, 24, 0);
+    put32(&mut bytes, 32, 2); // layerCount
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
+
+    // Tabela de tipos da especificação: altura 0 com profundidade
+    // > 0 não é 1D nem 3D — combinação inválida em qualquer formato.
+    let mut bytes = build_ktx2(37, 0, 0, false, &[1u8; 64]);
+    put32(&mut bytes, 24, 0);
+    put32(&mut bytes, 28, 2); // pixelDepth
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()));
+
+    // pixelDepth > 0 é proibido em formato depth/stencil
+    // (VkFormat 124..=130: D16..D32_SFLOAT_S8_UINT).
+    for format in [124u32, 125, 126, 127, 128, 129, 130] {
+        let mut bytes = build_ktx2(format, 0, 0, false, &[1u8; 64]);
+        put32(&mut bytes, 28, 2);
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()),
+            "depth/stencil format={format} pixelDepth=2: {:?}",
+            codes(&bytes)
+        );
+    }
+
+    // levelCount = 0 (gerar mips) também é proibido em Basis
+    // block-compressed, não só em VkFormat concreto.
+    for (scheme, model, level) in [(1u32, 163u8, 64usize), (2, 166, 40)] {
+        let mut bytes = build_ktx2(0, scheme, model, true, &vec![1u8; level]);
+        put32(&mut bytes, 40, 0); // levelCount
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_DIMENSIONS".to_string()),
+            "Basis scheme={scheme} levelCount=0: {:?}",
+            codes(&bytes)
+        );
+    }
+
+    // Combinações válidas da tabela seguem parseando: 3D, cubemap,
+    // cubemap array e 2D array (tamanho = base x layers x faces).
+    let mut bytes = build_ktx2(146, 0, 0, true, &[1u8; 128]);
+    put32(&mut bytes, 28, 2); // 3D 8x8x2 BC7
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
+    let mut bytes = build_ktx2(146, 0, 0, true, &vec![1u8; 64 * 6]);
+    put32(&mut bytes, 36, 6); // cubemap
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
+    let mut bytes = build_ktx2(146, 0, 0, true, &vec![1u8; 64 * 6 * 2]);
+    put32(&mut bytes, 36, 6);
+    put32(&mut bytes, 32, 2); // cubemap array
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
+    let mut bytes = build_ktx2(146, 0, 0, true, &[1u8; 128]);
+    put32(&mut bytes, 32, 2); // 2D array
+    Ktx2Texture::parse("t.ktx2", &bytes).must();
 }

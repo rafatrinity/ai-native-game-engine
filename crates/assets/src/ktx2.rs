@@ -365,6 +365,37 @@ impl Ktx2Texture {
                 "Exporte a textura com largura positiva.",
             );
         }
+        // Auditoria de dimensões (tabela de tipos da especificação
+        // KTX2): pixelHeight = 0 é textura 1D e é proibido em
+        // formato block-compressed, incluindo Basis ETC1S/UASTC
+        // (vkFormat = 0 neste parser só é Basis). Sem a trava, o
+        // cálculo de tamanho tratava h como 1 e aceitava um "1D"
+        // de blocos 4×4 que nenhum consumidor consegue subir.
+        if height == 0 && (vk_format == 0 || is_block_compressed(vk_format)) {
+            push(
+                "ASSET_KTX2_INVALID_DIMENSIONS",
+                "pixelHeight = 0 é proibido em formato block-compressed \
+                 (incluindo Basis ETC1S/UASTC)"
+                    .into(),
+                "Exporte a textura block-compressed como 2D (altura positiva).",
+            );
+        }
+        if height == 0 && depth != 0 {
+            push(
+                "ASSET_KTX2_INVALID_DIMENSIONS",
+                "pixelHeight = 0 com pixelDepth > 0 não é 1D nem 3D".into(),
+                "Use altura positiva para 3D ou profundidade 0 para 1D.",
+            );
+        }
+        // pixelDepth deve ser 0 em formato depth/stencil
+        // (VkFormat 124..=130: D16_UNORM..D32_SFLOAT_S8_UINT).
+        if depth != 0 && (124..=130).contains(&vk_format) {
+            push(
+                "ASSET_KTX2_INVALID_DIMENSIONS",
+                format!("pixelDepth = {depth} em formato depth/stencil (VkFormat {vk_format})"),
+                "Exporte depth/stencil como 2D (profundidade 0).",
+            );
+        }
         if faces != 1 && faces != 6 {
             push(
                 "ASSET_KTX2_INVALID_DIMENSIONS",
@@ -395,7 +426,7 @@ impl Ktx2Texture {
                 "Regere os mips a partir do nível base.",
             );
         }
-        if declared_level_count == 0 && vk_format != 0 && is_block_compressed(vk_format) {
+        if declared_level_count == 0 && (vk_format == 0 || is_block_compressed(vk_format)) {
             push(
                 "ASSET_KTX2_INVALID_DIMENSIONS",
                 "levelCount = 0 (gerar mips) é proibido em formato block-compressed".into(),
