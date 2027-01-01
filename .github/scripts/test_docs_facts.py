@@ -76,7 +76,7 @@ class DocsFactsTest(unittest.TestCase):
             mutated(
                 "docs/architecture/00-overview.md",
                 "    MCP --> SCENE\n",
-                "    MCP --> SCENE\n    MCP --> RUNTIME\n",
+                "    MCP --> SCENE\n    MCP --> EXPORT\n",
             ),
         )
         self.assertTrue(any("grafo de dependências diverge" in e for e in errors), errors)
