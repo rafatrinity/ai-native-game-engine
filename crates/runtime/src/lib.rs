@@ -821,6 +821,14 @@ impl Runtime {
         Ok(hashes)
     }
 
+    /// Bytes canônicos do mundo físico atual — a mesma serialização
+    /// que alimenta [`Runtime::state_hash`], exposta para compostos de
+    /// hash versionados do consumidor (ADR 0010, `simulation-result-*`
+    /// do MCP) sem reimplementar a canonicalização fora da física.
+    pub fn canonical_world_bytes(&self) -> Vec<u8> {
+        self.world.canonical_bytes()
+    }
+
     /// Hash do estado físico atual no formato sha256:<64 hex>.
     pub fn state_hash(&self) -> String {
         self.world.state_hash()

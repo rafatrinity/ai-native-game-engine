@@ -85,6 +85,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SCENE_GET_ENTITIES: usize = 1_000;
 /// Teto de entidades resumidas devolvidas por `entity_list`.
 const MAX_ENTITY_LIST_ENTITIES: usize = 10_000;
+/// Teto de bytes do módulo WASM lido para o `physics_step` com script:
+/// módulo de gameplay legítimo é ordens de magnitude menor; acima
+/// disso a leitura limitada recusa sem carregar o arquivo inteiro.
+const MAX_SCRIPT_MODULE_BYTES: u64 = 16 * 1024 * 1024;
 /// Teto de bytes da resposta JSON serializada das leituras de cena.
 /// Acima disso a chamada falha sem truncar a cena em silêncio.
 const MAX_SCENE_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -354,7 +358,7 @@ fn validate_schema(text: &str, value: &Value) -> Result<(), ToolError> {
 pub fn list_tools() -> Value {
     json!({"tools":[
         {"name":"project_validate","description":"Carrega e valida os documentos IR v1 de um projeto local.","inputSchema":serde_json::from_str::<Value>(PROJECT_REQUEST).unwrap_or(Value::Null)},
-        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)},
+        {"name":"physics_step","description":"Simula em memória a cena indicada, sem persistir alterações; cena com componente script executa o módulo WASM pelo runtime (simulation-result-v2).","inputSchema":serde_json::from_str::<Value>(PHYSICS_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_get","description":"Lê uma cena validada com entidades, revisão global e hashes, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(SCENE_GET_REQUEST).unwrap_or(Value::Null)},
         {"name":"entity_list","description":"Lista resumidamente as entidades de uma cena validada, sem persistir alterações.","inputSchema":serde_json::from_str::<Value>(ENTITY_LIST_REQUEST).unwrap_or(Value::Null)},
         {"name":"scene_patch","description":"Aplica operações atômicas a uma cena, com controle otimista e idempotência.","inputSchema":serde_json::from_str::<Value>(PATCH_REQUEST).unwrap_or(Value::Null)},
@@ -1299,6 +1303,290 @@ fn build_mcp_world(
     Ok((world, rotations, warnings))
 }
 
+/// Script referenciado pela cena, já lido e identificado por hash.
+struct SceneScript {
+    module: String,
+    wasm: Vec<u8>,
+    hash: String,
+}
+
+/// Lê o módulo `.wasm` contido na raiz do projeto: caminho relativo,
+/// sem `..`/backslash, symlink em qualquer componente recusado e
+/// leitura limitada a [`MAX_SCRIPT_MODULE_BYTES`] (mesma postura do
+/// `shader_check`). Ausente é erro estruturado nomeando o módulo.
+fn read_script_module(root: &Path, module: &str) -> Result<Vec<u8>, ToolError> {
+    let unsafe_path = |detail: &str| {
+        ToolError::new(
+            "PHYSICS_SCRIPT_PATH_UNSAFE",
+            format!("Módulo de script inseguro ({detail}): {module}"),
+            Some("Use um caminho relativo .wasm dentro do projeto, sem '..' e sem symlink."),
+        )
+        .file(module.to_owned())
+    };
+    let relative = Path::new(module);
+    if module.is_empty()
+        || !module.ends_with(".wasm")
+        || module.contains('\\')
+        || relative.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(unsafe_path("relativo .wasm sem '..'"));
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(unsafe_path("componente symlink"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ToolError::new(
+                    "PHYSICS_SCRIPT_NOT_FOUND",
+                    format!("Script '{module}' referenciado pela cena não encontrado no projeto."),
+                    Some("Inclua o módulo .wasm no caminho declarado ou corrija o componente script."),
+                )
+                .file(module.to_owned()));
+            }
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    let canonical = current.canonicalize().map_err(io_error)?;
+    if !canonical.starts_with(root) || !canonical.is_file() {
+        return Err(unsafe_path("resolve para fora do projeto"));
+    }
+    let file = fs::File::open(&canonical).map_err(io_error)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SCRIPT_MODULE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_SCRIPT_MODULE_BYTES {
+        return Err(ToolError::new(
+            "PHYSICS_SCRIPT_TOO_LARGE",
+            format!("Módulo '{module}' excede o teto de {MAX_SCRIPT_MODULE_BYTES} bytes."),
+            Some("Reduza o módulo WASM ou divida a lógica."),
+        )
+        .file(module.to_owned()));
+    }
+    Ok(bytes)
+}
+
+/// Coleta o script da cena (no máximo um módulo distinto, entry só
+/// `on_tick` — espelha o player; nunca descarte silencioso) e lê o
+/// módulo. `None` quando a cena não referencia script.
+fn scene_script(
+    root: &Path,
+    scene: &Value,
+    scene_path: &str,
+) -> Result<Option<SceneScript>, ToolError> {
+    let mut modules: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let entities = scene
+        .get("entities")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for (entity_index, entity) in entities.iter().enumerate() {
+        let components = entity
+            .get("components")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for (component_index, component) in components.iter().enumerate() {
+            if component.get("type").and_then(Value::as_str) != Some("script") {
+                continue;
+            }
+            let pointer = format!("/entities/{entity_index}/components/{component_index}");
+            if let Some(entry) = component.get("entry").and_then(Value::as_str) {
+                if entry != "on_tick" {
+                    return Err(ToolError::new(
+                        "PHYSICS_SCRIPT_UNSUPPORTED_ENTRY",
+                        format!("Entry de script '{entry}' não suportada; a ABI expõe só on_tick."),
+                        Some("Use entry on_tick ou omita o campo."),
+                    )
+                    .file(scene_path.to_owned())
+                    .pointer(format!("{pointer}/entry")));
+                }
+            }
+            let Some(module) = component.get("module").and_then(Value::as_str) else {
+                return Err(ToolError::new(
+                    "PHYSICS_SCRIPT_INVALID",
+                    "Componente script sem module.",
+                    Some("Informe o caminho relativo do módulo .wasm."),
+                )
+                .file(scene_path.to_owned())
+                .pointer(format!("{pointer}/module")));
+            };
+            modules.insert(module.to_owned());
+        }
+    }
+    if modules.len() > 1 {
+        return Err(ToolError::new(
+            "PHYSICS_SCRIPT_MULTIPLE_MODULES",
+            format!(
+                "A cena referencia {} módulos de script distintos; o physics_step anexa no máximo um nesta fatia.",
+                modules.len()
+            ),
+            Some("Mantenha um único módulo de script por cena nesta fatia."),
+        )
+        .file(scene_path.to_owned()));
+    }
+    let Some(module) = modules.into_iter().next() else {
+        return Ok(None);
+    };
+    let wasm = read_script_module(root, &module)?;
+    let hash = sha256_prefixed(&wasm);
+    Ok(Some(SceneScript { module, wasm, hash }))
+}
+
+/// `physics_step` com script: mesmo motor de passo do runtime
+/// (ADR 0010 — nenhum caminho paralelo no MCP). Trap/limite do guest
+/// é erro estruturado sem sucesso parcial; nada é persistido.
+/// Entradas da simulação com script (agrupadas para a assinatura
+/// ficar legível sem suprimir lint).
+struct ScriptStep<'a> {
+    loaded: &'a Loaded,
+    scene: &'a Value,
+    scene_path: &'a str,
+    scene_id: &'a str,
+    config: WorldConfig,
+    rotations: &'a BTreeMap<String, Value>,
+    warnings: Vec<Value>,
+    script: SceneScript,
+    parameters: SimulationParameters,
+    deadline: &'a Deadline,
+}
+
+fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
+    let ScriptStep {
+        loaded,
+        scene,
+        scene_path,
+        scene_id,
+        config,
+        rotations,
+        warnings,
+        script,
+        parameters,
+        deadline,
+    } = step;
+    let raw_entities = scene
+        .get("entities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::new("IR_SCENE_INVALID", "Cena sem entities.", None))?;
+    let entities = raw_entities
+        .iter()
+        .map(|entity| serde_json::from_value::<engine_scene::Entity>(entity.clone()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            ToolError::new(
+                "IR_SCENE_INVALID",
+                format!("Entidade não decodifica para o modelo de cena: {error}"),
+                Some("Corrija a entidade conforme o schema de cena do IR v1."),
+            )
+            .file(scene_path.to_owned())
+            .pointer("/entities")
+        })?;
+    // Códigos do runtime não têm namespace do schema de erro MCP:
+    // mapeiam para PHYSICS_SCRIPT_* preservando código e mensagem
+    // originais no texto, nunca descartados.
+    let runtime_error = |error: engine_runtime::RuntimeError| {
+        let code = match error {
+            engine_runtime::RuntimeError::ScriptFailed { .. } => "PHYSICS_SCRIPT_FAILED",
+            engine_runtime::RuntimeError::ScriptInvalid { .. } => "PHYSICS_SCRIPT_INVALID",
+            engine_runtime::RuntimeError::InvalidScene { .. } => "PHYSICS_SCRIPT_INVALID_SCENE",
+            _ => "PHYSICS_SCRIPT_RUNTIME_FAILED",
+        };
+        ToolError::new(
+            code,
+            format!("{}: {}", error.code(), error.message()),
+            Some("Corrija o módulo/cena e repita a chamada; nada foi persistido."),
+        )
+        .file(script.module.clone())
+    };
+    let mut runtime = engine_runtime::Runtime::new_with_config(
+        engine_scene::Scene::from_entities(entities),
+        config,
+    )
+    .map_err(runtime_error)?;
+    deadline.check()?;
+    runtime.attach_script(&script.wasm).map_err(runtime_error)?;
+    let mut ticks_simulated = 0_u64;
+    let mut nan_detected = false;
+    for _ in 0..parameters.ticks_requested {
+        deadline.check()?;
+        match runtime.step() {
+            Ok(_) => ticks_simulated += 1,
+            Err(engine_runtime::RuntimeError::NonFiniteState) => {
+                // Tick não confirmado pelo runtime: o estado devolvido
+                // é o último confirmado, com halt declarado.
+                nan_detected = true;
+                break;
+            }
+            Err(error) => return Err(runtime_error(error)),
+        }
+        deadline.check()?;
+    }
+    let entities: Vec<Value> = runtime
+        .render_snapshot()
+        .bodies()
+        .iter()
+        .map(|body| {
+            json!({
+                "entity_id": body.id(), "position": body.position(),
+                "rotation": rotations.get(body.id()).cloned().unwrap_or(json!([0.0,0.0,0.0,1.0]))
+            })
+        })
+        .collect();
+    let canonical = runtime.canonical_world_bytes();
+    let ir_hash = hash_project(&loaded.raw);
+    let mut hash_input = canonical.clone();
+    hash_input.extend_from_slice(ir_hash.as_bytes());
+    hash_input.extend_from_slice(scene_id.as_bytes());
+    append_canonical_rotations(&mut hash_input, rotations)?;
+    let state_hash = sha256_prefixed(&hash_input);
+    let world_state_hash = runtime.state_hash();
+    let simulation_result_hash = simulation_result_hash_v2(&SimulationResultV2 {
+        canonical_world: &canonical,
+        ir_hash: &ir_hash,
+        scene_id,
+        rotations,
+        parameters: SimulationParameters {
+            ticks_simulated,
+            ..parameters
+        },
+        substeps: config.substeps,
+        gravity: config.gravity,
+        script: &script,
+    })?;
+    let mut diagnostics: Vec<Value> = Vec::new();
+    if nan_detected {
+        diagnostics.push(json!({
+            "code": "PHYSICS_NON_FINITE_STATE", "severity": "error", "file": null, "line": null,
+            "json_pointer": null,
+            "message": "A física detectou estado não finito e interrompeu a simulação.",
+            "suggestion": "Reduza dt ou corrija o estado inicial do corpo.", "retryable": false
+        }));
+    }
+    diagnostics.extend(warnings);
+    let mut response = json!({
+        "state_hash": state_hash, "world_state_hash": world_state_hash,
+        "simulation_result_hash": simulation_result_hash,
+        "script_module": script.module, "script_hash": script.hash,
+        "ticks_simulated": ticks_simulated, "nan_detected": nan_detected,
+        "diagnostics": diagnostics
+    });
+    if !nan_detected {
+        response["entities"] = json!(entities);
+    }
+    deadline.check()?;
+    Ok(response)
+}
+
 fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let path = request
         .get("project_path")
@@ -1414,6 +1702,27 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
         .collect();
     let config = world_config_from_physics_documents(dt, seed, &physics_documents)?;
     let (mut world, rotations, warnings) = build_mcp_world(scene, scene_path, scene_id, &config)?;
+    // Cena com script roda pelo motor de passo do runtime (ADR 0010);
+    // sem script, o caminho e os hashes v1 abaixo ficam intactos.
+    if let Some(script) = scene_script(&loaded.root, scene, scene_path)? {
+        return physics_step_with_script(ScriptStep {
+            loaded: &loaded,
+            scene,
+            scene_path,
+            scene_id,
+            config,
+            rotations: &rotations,
+            warnings,
+            script,
+            parameters: SimulationParameters {
+                seed,
+                dt,
+                ticks_requested: ticks,
+                ticks_simulated: 0,
+            },
+            deadline,
+        });
+    }
     // Um tick por vez para o deadline cancelar o trabalho de fato, não só a
     // resposta. O resultado é idêntico a `step(ticks)`: mesma integração,
     // mesmo halt em NaN com ticks_simulated até a falha.
@@ -1539,15 +1848,7 @@ fn simulation_result_hash_input(
 ) -> Result<Vec<u8>, ToolError> {
     let mut rotation_bytes = Vec::new();
     append_canonical_rotations(&mut rotation_bytes, rotations)?;
-    let mut parameter_bytes = Vec::new();
-    parameter_bytes.extend_from_slice(&parameters.seed.to_be_bytes());
-    engine_core::write_canonical_f64_be(&mut parameter_bytes, parameters.dt);
-    parameter_bytes.extend_from_slice(&parameters.ticks_requested.to_be_bytes());
-    parameter_bytes.extend_from_slice(&parameters.ticks_simulated.to_be_bytes());
-    parameter_bytes.extend_from_slice(&world.substeps().to_be_bytes());
-    for component in world.gravity().to_array() {
-        engine_core::write_canonical_f64_be(&mut parameter_bytes, component);
-    }
+    let parameter_bytes = simulation_parameter_bytes(parameters, world.substeps(), world.gravity());
     let mut input = Vec::new();
     input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION.as_bytes());
     input.push(0);
@@ -1557,6 +1858,81 @@ fn simulation_result_hash_input(
     append_framed_field(&mut input, "rotations", &rotation_bytes);
     append_framed_field(&mut input, "parameters", &parameter_bytes);
     Ok(input)
+}
+
+/// Payload `parameters` dos compostos v1/v2: largura fixa por campo
+/// (`seed` u64 BE, `dt` bits canônicos BE, ticks solicitado/simulado
+/// u64 BE, substeps u32 BE, gravidade bits canônicos BE).
+fn simulation_parameter_bytes(
+    parameters: SimulationParameters,
+    substeps: u32,
+    gravity: Vec3,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&parameters.seed.to_be_bytes());
+    engine_core::write_canonical_f64_be(&mut bytes, parameters.dt);
+    bytes.extend_from_slice(&parameters.ticks_requested.to_be_bytes());
+    bytes.extend_from_slice(&parameters.ticks_simulated.to_be_bytes());
+    bytes.extend_from_slice(&substeps.to_be_bytes());
+    for component in gravity.to_array() {
+        engine_core::write_canonical_f64_be(&mut bytes, component);
+    }
+    bytes
+}
+
+/// Versão do composto com script (ADR 0010).
+const SIMULATION_RESULT_HASH_VERSION_V2: &str = "simulation-result-v2";
+
+/// Composto `simulation-result-v2` (ADR 0010): os campos da v1 na
+/// mesma ordem, mais `script` (módulo + hash do artefato compilado,
+/// com framing interno) e `inputs` canônicos (vazio nesta fatia —
+/// `inputs` não-vazio segue recusado antes da simulação). Sem a
+/// identidade do artefato, duas execuções com scripts diferentes e
+/// mesmo mundo final colidiriam no hash de execução.
+/// Entradas do composto v2 (agrupadas; ver
+/// [`simulation_result_hash_v2`]).
+struct SimulationResultV2<'a> {
+    canonical_world: &'a [u8],
+    ir_hash: &'a str,
+    scene_id: &'a str,
+    rotations: &'a BTreeMap<String, Value>,
+    parameters: SimulationParameters,
+    substeps: u32,
+    gravity: Vec3,
+    script: &'a SceneScript,
+}
+
+fn simulation_result_hash_v2(result: &SimulationResultV2<'_>) -> Result<String, ToolError> {
+    let SimulationResultV2 {
+        canonical_world,
+        ir_hash,
+        scene_id,
+        rotations,
+        parameters,
+        substeps,
+        gravity,
+        script,
+    } = *result;
+    let mut rotation_bytes = Vec::new();
+    append_canonical_rotations(&mut rotation_bytes, rotations)?;
+    let mut script_bytes = Vec::new();
+    append_framed_field(&mut script_bytes, "module", script.module.as_bytes());
+    append_framed_field(&mut script_bytes, "hash", script.hash.as_bytes());
+    let mut input = Vec::new();
+    input.extend_from_slice(SIMULATION_RESULT_HASH_VERSION_V2.as_bytes());
+    input.push(0);
+    append_framed_field(&mut input, "world", canonical_world);
+    append_framed_field(&mut input, "ir_hash", ir_hash.as_bytes());
+    append_framed_field(&mut input, "scene_id", scene_id.as_bytes());
+    append_framed_field(&mut input, "rotations", &rotation_bytes);
+    append_framed_field(
+        &mut input,
+        "parameters",
+        &simulation_parameter_bytes(parameters, substeps, gravity),
+    );
+    append_framed_field(&mut input, "script", &script_bytes);
+    append_framed_field(&mut input, "inputs", &[]);
+    Ok(sha256_prefixed(&input))
 }
 
 /// Hash composto do resultado de uma simulação (ADR 0010): identifica a

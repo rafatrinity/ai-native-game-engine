@@ -464,9 +464,8 @@ depende de `engine-runtime` em produção (só em teste de paridade).
   comprimento u64 BE + payload): mundo canônico + `ir_hash` + cena +
   rotações canônicas + parâmetros (`seed`, `dt`, ticks solicitado e
   simulado, substeps, gravidade). Identifica a execução inteira; um
-  halt por NaN não colide com o prefixo executado. É pré-script:
-  script/inputs no C0 exigem `simulation-result-v2` com identidade
-  do artefato e inputs no composto (ADR 0010).
+  halt por NaN não colide com o prefixo executado. É o composto de
+  execuções **sem script**; com script vale o v2 abaixo.
 - **`state_hash`** (**deprecated**, `"deprecated": true` no schema):
   fórmula histórica preservada — o valor só muda para entradas com
   `-0.0`/NaN, pela canonicalização das fatias anteriores da #68 —
@@ -486,10 +485,34 @@ juntos neste repositório; qualquer consumidor externo futuro exige
 negociação de versão antes. Não há MCP v2 por causa da #68.
 Simulação com script roda pelo mesmo
 motor de passo do runtime (construtor único + hooks determinísticos);
-o MCP não tem caminho paralelo de script. Topologia do C0 (ADR
-0010): `engine-mcp` promove `engine-runtime` — hoje só
-dev-dependency do teste de paridade — a dependência de produção;
-executor comum em crate próprio só se o acoplamento doer, com ADR.
+o MCP não tem caminho paralelo de script. `engine-mcp` promoveu
+`engine-runtime` a dependência de produção (ADR 0010, residual da
+#8); executor comum em crate próprio só se o acoplamento doer, com
+ADR.
+
+## Script no `physics_step` (residual da #8)
+
+Cena com componente `script` executa o módulo WASM referenciado pelo
+`Runtime` (`attach_script` + um `step` por tick, deadline checado
+entre ticks), com os limites do ADR 0009. No máximo um módulo
+distinto por cena e entry só `on_tick` — mais de um módulo ou entry
+diferente é erro estruturado explícito, espelhando o player. O
+módulo é lido contido na raiz do projeto (relativo `.wasm`, sem
+`..`/backslash, symlink em qualquer componente recusado, teto de
+16 MiB com leitura limitada); ausente é `PHYSICS_SCRIPT_NOT_FOUND`
+nomeando o módulo. Trap/limite do guest é erro de ferramenta com o
+código do runtime/script (`PHYSICS_SCRIPT_FAILED` etc.), sem sucesso
+parcial e sem persistir nada; estado não-finito interrompe com
+`nan_detected: true` sobre o último tick confirmado. A resposta
+ganha `script_module`/`script_hash` (sha256 dos bytes do `.wasm`) e
+o `simulation_result_hash` usa o composto `simulation-result-v2`:
+campos da v1 na mesma ordem + `script` (módulo + hash do artefato,
+com framing) + `inputs` canônicos (vazio nesta fatia; `inputs`
+não-vazio segue `PHYSICS_UNSUPPORTED_INPUT`). Sem script, caminho,
+resposta e composto v1 ficam byte a byte como estavam. Hot-reload
+como experiência do agente (trocar módulo entre chamadas com estado
+preservado) segue residual da #8 — cada chamada anexa o módulo do
+zero, como o player.
 
 ## Limites do servidor local (hardening, issue #67)
 
