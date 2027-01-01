@@ -195,8 +195,10 @@ ele não expressa são estas:
   FOV/`near`/`far`, ortográfica com `ortho_size`). Cadeia de `parent`
   é composta como matriz afim de mundo para malha e câmera (fatia 6
   da #143, shear exato); corpos AABB seguem posições declaradas, como
-  no `physics_step`. Hierarquia inválida com malha é
-  `RENDER_HIERARCHY_INVALID`, sem PNG parcial. Entidade nomeada
+  no `physics_step`. Hierarquia inválida da malha ou da câmera
+  (com `parent`) é `RENDER_HIERARCHY_INVALID`, sem PNG parcial e
+  sem fallback para pose local; hierarquia inválida de entidade
+  sem relação com malha/câmera não reprova a captura. Entidade nomeada
   sem componente `camera` captura mesmo assim, com warning
   `RENDER_CAMERA_COMPONENT_MISSING` — nunca em silêncio.
 - **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula

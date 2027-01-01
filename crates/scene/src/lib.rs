@@ -445,79 +445,99 @@ impl Scene {
         v
     }
 
-    /// Transform afim de mundo por entidade, composto pela cadeia de
-    /// pais. `None` se pai ausente, ciclo, ID duplicado ou transform
-    /// inválido em qualquer ancestral — nunca pose parcial.
+    /// Cadeia entidade→raiz; `None` se ID ausente/duplicado na
+    /// cadeia, pai ausente ou ciclo. Entidades fora da cadeia não
+    /// afetam o resultado.
+    fn ancestor_chain(&self, id: &str) -> Option<Vec<&Entity>> {
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut current_id = id;
+        loop {
+            if !seen.insert(current_id) {
+                return None;
+            }
+            let mut matches = self.entities.iter().filter(|e| e.id.as_str() == current_id);
+            let entity = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            chain.push(entity);
+            match &entity.parent {
+                None => return Some(chain),
+                Some(parent) => current_id = parent.as_str(),
+            }
+        }
+    }
+
+    /// Transform afim de mundo de uma entidade, composto pela cadeia
+    /// de pais. `None` se pai ausente, ciclo, ID duplicado na cadeia
+    /// ou transform inválido em qualquer ancestral — nunca pose
+    /// parcial. Hierarquia inválida de entidade sem relação não
+    /// invalida esta.
     #[must_use]
-    pub fn world_transforms(&self) -> Option<BTreeMap<String, AffineTransform>> {
-        let mut by_id: BTreeMap<&str, &Entity> = BTreeMap::new();
-        for e in &self.entities {
-            if by_id.insert(e.id.as_str(), e).is_some() {
+    pub fn world_transform(&self, id: &str) -> Option<AffineTransform> {
+        let chain = self.ancestor_chain(id)?;
+        let mut world = AffineTransform::IDENTITY;
+        for ancestor in chain.iter().rev() {
+            world = AffineTransform::from(ancestor.transform).then(world);
+            if !world.is_valid() {
                 return None;
             }
         }
-        let mut out = BTreeMap::new();
-        for e in &self.entities {
-            let mut chain = Vec::new();
-            let mut seen = BTreeSet::new();
-            let mut cur = e;
-            loop {
-                if !seen.insert(cur.id.as_str()) {
-                    return None;
-                }
-                chain.push(cur);
-                match &cur.parent {
-                    None => break,
-                    Some(parent) => cur = by_id.get(parent.as_str())?,
-                }
-            }
-            let mut world = AffineTransform::IDENTITY;
-            for ancestor in chain.iter().rev() {
-                world = AffineTransform::from(ancestor.transform).then(world);
-                if !world.is_valid() {
-                    return None;
-                }
-            }
-            out.insert(e.id.as_str().to_owned(), world);
-        }
-        Some(out)
+        Some(world)
     }
 
-    /// Rotação de mundo (quaternion) por entidade: produto dos
-    /// quaternions dos ancestrais (escala não gira câmera). `None`
-    /// nas mesmas condições de [`Scene::world_transforms`].
+    /// Transform afim de mundo por entidade. `None` se qualquer
+    /// entidade tiver hierarquia inválida (ver
+    /// [`Scene::world_transform`]).
     #[must_use]
-    pub fn world_rotations(&self) -> Option<BTreeMap<String, [f64; 4]>> {
-        self.world_transforms()?;
-        let by_id: BTreeMap<&str, &Entity> =
-            self.entities.iter().map(|e| (e.id.as_str(), e)).collect();
+    pub fn world_transforms(&self) -> Option<BTreeMap<String, AffineTransform>> {
         let mut out = BTreeMap::new();
         for e in &self.entities {
-            let mut chain = Vec::new();
-            let mut cur = e;
-            loop {
-                chain.push(cur);
-                match &cur.parent {
-                    None => break,
-                    Some(p) => cur = by_id.get(p.as_str())?,
-                }
-            }
-            let mut q = [0.0, 0.0, 0.0, 1.0];
-            for a in chain.iter().rev() {
-                let l = a.transform.rotation;
-                let len = l.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let l = l.map(|v| v / len);
-                // q = q ⊗ l (aplica l primeiro)
-                q = [
-                    q[3] * l[0] + q[0] * l[3] + q[1] * l[2] - q[2] * l[1],
-                    q[3] * l[1] - q[0] * l[2] + q[1] * l[3] + q[2] * l[0],
-                    q[3] * l[2] + q[0] * l[1] - q[1] * l[0] + q[2] * l[3],
-                    q[3] * l[3] - q[0] * l[0] - q[1] * l[1] - q[2] * l[2],
-                ];
-            }
-            out.insert(e.id.as_str().to_owned(), q);
+            out.insert(
+                e.id.as_str().to_owned(),
+                self.world_transform(e.id.as_str())?,
+            );
         }
-        Some(out)
+        // ID duplicado já reprova em world_transform; tamanho confere.
+        (out.len() == self.entities.len()).then_some(out)
+    }
+
+    /// Rotação de mundo (quaternion) de uma entidade: produto dos
+    /// quaternions dos ancestrais (escala não gira câmera). `None`
+    /// nas mesmas condições de [`Scene::world_transform`].
+    #[must_use]
+    pub fn world_rotation(&self, id: &str) -> Option<[f64; 4]> {
+        self.world_transform(id)?;
+        let chain = self.ancestor_chain(id)?;
+        let mut q = [0.0, 0.0, 0.0, 1.0];
+        for a in chain.iter().rev() {
+            let l = a.transform.rotation;
+            let len = l.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let l = l.map(|v| v / len);
+            // q = q ⊗ l (aplica l primeiro)
+            q = [
+                q[3] * l[0] + q[0] * l[3] + q[1] * l[2] - q[2] * l[1],
+                q[3] * l[1] - q[0] * l[2] + q[1] * l[3] + q[2] * l[0],
+                q[3] * l[2] + q[0] * l[1] - q[1] * l[0] + q[2] * l[3],
+                q[3] * l[3] - q[0] * l[0] - q[1] * l[1] - q[2] * l[2],
+            ];
+        }
+        Some(q)
+    }
+
+    /// Rotação de mundo por entidade. `None` se qualquer entidade
+    /// tiver hierarquia inválida (ver [`Scene::world_rotation`]).
+    #[must_use]
+    pub fn world_rotations(&self) -> Option<BTreeMap<String, [f64; 4]>> {
+        let mut out = BTreeMap::new();
+        for e in &self.entities {
+            out.insert(
+                e.id.as_str().to_owned(),
+                self.world_rotation(e.id.as_str())?,
+            );
+        }
+        (out.len() == self.entities.len()).then_some(out)
     }
 
     /// Validação semântica completa (não para no primeiro erro).
@@ -1368,5 +1388,13 @@ mod tests {
         assert!(Scene::from_entities(vec![orphan])
             .world_transforms()
             .is_none());
+        // Inválida sem relação não invalida a entidade consultada.
+        let mut orphan = entity("orphan");
+        orphan.parent = Some(EntityId::from_raw("ghost"));
+        let scene = Scene::from_entities(vec![entity("solo"), orphan]);
+        assert!(scene.world_transform("solo").is_some());
+        assert!(scene.world_rotation("solo").is_some());
+        assert!(scene.world_transform("orphan").is_none());
+        assert!(scene.world_transforms().is_none());
     }
 }

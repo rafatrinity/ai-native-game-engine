@@ -270,19 +270,16 @@ fn render_scene_frame(
     entities: &[Entity],
 ) -> Result<(String, usize, Vec<u8>, Vec<String>), PlayerError> {
     let mut warnings = Vec::new();
+    // Hierarquia resolvida por dependente (malha/câmera): inválida
+    // sem relação não reprova o frame; dependente inválido nunca
+    // cai para pose local.
     let scene_model = Scene::from_entities(entities.to_vec());
-    let worlds = scene_model.world_transforms().ok_or_else(|| {
+    let hierarchy_error = |id: &str| {
         PlayerError::invalid(
             "EXPORT_PLAYER_HIERARCHY_INVALID",
-            "Hierarquia de pais inválida (ciclo, pai ausente ou transform inválido).",
+            format!("Hierarquia de pais da entidade '{id}' inválida (ciclo, pai ausente ou transform inválido)."),
         )
-    })?;
-    let rotations = scene_model.world_rotations().ok_or_else(|| {
-        PlayerError::invalid(
-            "EXPORT_PLAYER_HIERARCHY_INVALID",
-            "Hierarquia de pais inválida.",
-        )
-    })?;
+    };
     // Vista a partir da câmera principal (ou primeira câmera).
     let mut camera_position = [0.0, 0.0, 0.0];
     let mut camera_rotation = [0.0, 0.0, 0.0, 1.0];
@@ -325,8 +322,18 @@ fn render_scene_frame(
                 ..
             },
         )) => {
-            camera_position = worlds[entity.id.as_str()].transform_point([0.0, 0.0, 0.0]);
-            camera_rotation = rotations[entity.id.as_str()];
+            if entity.parent.is_some() {
+                camera_position = scene_model
+                    .world_transform(entity.id.as_str())
+                    .map(|w| w.transform_point([0.0, 0.0, 0.0]))
+                    .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
+                camera_rotation = scene_model
+                    .world_rotation(entity.id.as_str())
+                    .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
+            } else {
+                camera_position = entity.transform.position;
+                camera_rotation = entity.transform.rotation;
+            }
             match projection {
                 Projection::Orthographic => {
                     if let Some(size) = ortho_size.filter(|s| s.is_finite() && *s > 0.0) {
@@ -417,7 +424,12 @@ fn render_scene_frame(
                         })?;
                 imported.insert(mesh.path.clone(), asset);
             }
-            draws.push((mesh.path.clone(), worlds[entity.id.as_str()]));
+            draws.push((
+                mesh.path.clone(),
+                scene_model
+                    .world_transform(entity.id.as_str())
+                    .ok_or_else(|| hierarchy_error(entity.id.as_str()))?,
+            ));
         }
     }
     let mesh_draws: Vec<MeshDraw<'_>> = draws

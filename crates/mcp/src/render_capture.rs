@@ -1279,8 +1279,6 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
             .filter_map(|e| serde_json::from_value::<Entity>(e.clone()).ok())
             .collect(),
     );
-    let worlds = scene_model.world_transforms();
-    let world_rotations = scene_model.world_rotations();
 
     // Câmera: a entidade precisa existir na cena; o centro da vista é a
     // posição declarada dela. Sem componente camera é warning, não
@@ -1460,7 +1458,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         .and_then(|m| m.get("sha256"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    transform: worlds.as_ref().and_then(|w| w.get(id)).copied().ok_or_else(|| ToolError::new("RENDER_HIERARCHY_INVALID", format!("Hierarquia da entidade '{id}' inválida (ciclo, pai ausente ou transform inválido)."), Some("Corrija parent/transform dos ancestrais.")).file(scene_path.clone()).pointer(format!("/entities/{entity_index}/parent")))?,
+                    transform: scene_model.world_transform(id).ok_or_else(|| ToolError::new("RENDER_HIERARCHY_INVALID", format!("Hierarquia da entidade '{id}' inválida (ciclo, pai ausente ou transform inválido)."), Some("Corrija parent/transform dos ancestrais.")).file(scene_path.clone()).pointer(format!("/entities/{entity_index}/parent")))?,
                     pointer,
                 });
             }
@@ -1614,18 +1612,34 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                     .as_ref()
                     .and_then(|c| c.get("projection"))
                     .and_then(Value::as_str);
-                let (camera_position, camera_rotation) = (
-                    worlds
-                        .as_ref()
-                        .and_then(|w| w.get(camera_entity))
-                        .map(|w| w.transform_point([0.0, 0.0, 0.0]))
-                        .unwrap_or(camera_position),
-                    world_rotations
-                        .as_ref()
-                        .and_then(|w| w.get(camera_entity))
-                        .copied()
-                        .unwrap_or(camera_rotation),
-                );
+                // Câmera com pai: pose de mundo obrigatória, sem
+                // fallback silencioso para a pose local. Sem pai,
+                // pose local declarada (legado).
+                let (camera_position, camera_rotation) = if camera
+                    .get("parent")
+                    .is_some_and(|p| !p.is_null())
+                {
+                    let hierarchy_error = || {
+                        ToolError::new(
+                                "RENDER_HIERARCHY_INVALID",
+                                format!("Hierarquia da câmera '{camera_entity}' inválida (ciclo, pai ausente ou transform inválido)."),
+                                Some("Corrija parent/transform dos ancestrais da câmera."),
+                            )
+                            .file(scene_path.clone())
+                            .pointer(format!("/entities/{camera_index}/parent"))
+                    };
+                    (
+                        scene_model
+                            .world_transform(camera_entity)
+                            .map(|w| w.transform_point([0.0, 0.0, 0.0]))
+                            .ok_or_else(hierarchy_error)?,
+                        scene_model
+                            .world_rotation(camera_entity)
+                            .ok_or_else(hierarchy_error)?,
+                    )
+                } else {
+                    (camera_position, camera_rotation)
+                };
                 let rendered = match projection {
                     Some("perspective") => {
                         let component = camera_component.as_ref().ok_or_else(|| {
@@ -2380,6 +2394,37 @@ mod tests {
             .root
             .join("artifacts/render/main_hall-color.png")
             .exists());
+    }
+
+    #[test]
+    fn camera_parent_world_overflow_fails_closed_without_publishing() {
+        // Câmera dependente de hierarquia inválida nunca cai para a
+        // pose local em silêncio.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"rig","transform":{"scale":[1e308,1.0,1.0]},"components":[]},{"id":"main_camera","parent":"rig","transform":{"position":[0.0,0.0,8.0],"scale":[1e308,1.0,1.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_HIERARCHY_INVALID".to_owned())
+        );
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
+    }
+
+    #[test]
+    fn unrelated_parent_world_overflow_does_not_block_mesh_capture() {
+        // Hierarquia inválida sem relação com malha/câmera não reprova
+        // a captura: só dependentes da hierarquia inválida falham.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"a","transform":{"scale":[1e308,1.0,1.0]},"components":[]},{"id":"b","parent":"a","transform":{"scale":[1e308,1.0,1.0]},"components":[]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["images"].as_array().map(Vec::len), Some(1), "{value}");
+        assert_eq!(value["black_frame"], false, "{value}");
     }
 
     #[test]
