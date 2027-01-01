@@ -37,17 +37,27 @@
 //! color/albedo/normal + depth, heatmap derivado na CPU do depth lido).
 //! Sem a feature, nada muda no gate CPU.
 //!
+//! Fatia 1 da #127: raster CPU de malhas glTF importadas com PBR por
+//! fatores ([`render_meshes_ortho`]) — o consumidor gráfico do
+//! `engine-assets` no tier CPU, base da integração vertical até o
+//! player. Textura declarada gera warning explícito, sem amostragem.
+//!
 //! Fatia da #48: produtor CPU dos passes de debug
 //! ([`rasterize_debug_ortho`], color/albedo/normal/depth com depth
 //! test pela face frontal) para o tier CPU diagnosticar sem Vulkan.
 //! LPIPS segue fora até haver modelo pinado neste repo.
 
+pub mod mesh;
 pub mod png;
 pub mod raster;
 /// Backend Vulkan headless (feature `vulkan`): ver o módulo.
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
+pub use mesh::{
+    render_meshes_ortho, MeshDraw, MeshRender, MeshRenderError, MeshView, MAX_MESH_PIXELS,
+    MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
+};
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
     rasterize_debug_ortho, rasterize_debug_ortho_cancellable, rasterize_ortho,

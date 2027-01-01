@@ -456,3 +456,35 @@ fn declared_external_uris_lists_dependencies() {
         vec!["textures/hero.png".to_string()]
     );
 }
+
+#[test]
+fn declared_external_uris_invalid_uri_fails_closed() {
+    // URI externa inválida nunca some do conjunto em silêncio:
+    // reprova com ASSET_INVALID_URI e pointer da declaração.
+    for (mutate, pointer) in [
+        ("../segredo.png", "/images/0/uri"),
+        ("https://exemplo.com/hero.png", "/images/0/uri"),
+        ("", "/images/0/uri"),
+    ] {
+        let mut document = triangle_document();
+        document["images"][0]["uri"] = json!(mutate);
+        let bytes = document_bytes(&document);
+        let result = engine_assets::declared_external_uris(&bytes);
+        assert!(
+            result.is_err(),
+            "URI {mutate:?} deveria reprovar: {result:?}"
+        );
+        let Err(diagnostics) = &result else { return };
+        assert!(
+            diagnostics.iter().any(
+                |d| d.code == "ASSET_INVALID_URI" && d.json_pointer.as_deref() == Some(pointer)
+            ),
+            "{diagnostics:?}"
+        );
+    }
+    // URI presente mas não-string também reprova.
+    let mut document = triangle_document();
+    document["images"][0]["uri"] = json!(42);
+    let bytes = document_bytes(&document);
+    assert!(engine_assets::declared_external_uris(&bytes).is_err());
+}

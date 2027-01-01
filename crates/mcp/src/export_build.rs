@@ -239,7 +239,7 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     deadline.check()?;
 
     // Coleta: documentos empacotáveis já varridos + assets
-    // referenciados (cenas/chunks/materiais/scripts). Referência
+    // referenciados (cenas/chunks/materiais/scripts/meshes). Referência
     // ausente falha aqui, antes da validação genérica e de escrever.
     let mut files: BTreeMap<String, Vec<u8>> = loaded
         .raw
@@ -258,6 +258,37 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(referenced) {
             let content = read_referenced_asset(&loaded.root, entry.key())?;
             entry.insert(content);
+        }
+    }
+    // Fatia 1 da #127: dependências declaradas dos glTF empacotados
+    // (.bin/imagens) entram relativas ao mesh, como no export
+    // standalone; ausente/escapando é falha antes de escrever.
+    let meshes: Vec<String> = files
+        .keys()
+        .filter(|path| path.ends_with(".gltf") || path.ends_with(".glb"))
+        .cloned()
+        .collect();
+    for mesh in meshes {
+        deadline.check()?;
+        let bytes = files.get(&mesh).cloned().unwrap_or_default();
+        let dependencies =
+            engine_assets::declared_dependency_paths(&mesh, &bytes).map_err(|diagnostics| {
+                let first = diagnostics.into_iter().next();
+                match first {
+                    Some(d) => ToolError::new(&d.code, &d.message, d.suggestion.as_deref()),
+                    None => ToolError::new(
+                        "ASSET_DEPENDENCY_INVALID",
+                        "Dependência de glTF inválida.",
+                        None,
+                    ),
+                }
+            })?;
+        for dependency in dependencies {
+            deadline.check()?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(dependency) {
+                let content = read_referenced_asset(&loaded.root, entry.key())?;
+                entry.insert(content);
+            }
         }
     }
     // A saída nunca sobrescreve documento/asset do próprio projeto
@@ -481,6 +512,50 @@ mod tests {
                 "world.physics.json"
             ]
         );
+    }
+
+    #[test]
+    fn export_packs_mesh_and_declared_gltf_dependency() {
+        // Fatia 1 da #127: mesh_renderer + dependência externa do
+        // glTF entram no .pak do export_build, como no standalone.
+        let fixture = Fixture::new();
+        let scene = SCENE.replace(
+            r#"{"type":"rigid_body""#,
+            r#"{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"},{"type":"rigid_body""#,
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        for dir in ["assets", "materials"] {
+            assert!(fs::create_dir_all(fixture.root.join(dir)).is_ok());
+        }
+        assert!(fs::write(
+            fixture.root.join("materials/hero.material.json"),
+            r#"{"schema_version":1,"material":{"id":"hero","name":"Hero"},"shading_model":"pbr_metallic_roughness","base_color":[1.0,0.0,0.0,1.0],"metallic":0.0,"roughness":0.9}"#
+        )
+        .is_ok());
+        assert!(fs::write(
+            fixture.root.join("assets/hero.gltf"),
+            br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"hero.bin"}]}"#
+        )
+        .is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.bin"), [1, 2, 3, 4]).is_ok());
+        let player = fixture.fake_player();
+        let deadline = Deadline::from_request(&json!({}));
+        let response = with_player_env(Some(&player), || {
+            export_build(
+                &fixture.request("unit-export-1271", "linux-x64", "dist/demo"),
+                &deadline,
+            )
+        });
+        assert!(response.is_ok(), "{response:?}");
+        let pak = fs::read(fixture.root.join("dist/game.pak")).unwrap_or_default();
+        let read = engine_ir::pak::read_pak(&pak);
+        assert!(read.is_ok(), "{read:?}");
+        let paths: Vec<&str> = read
+            .as_ref()
+            .map(|p| p.entries().iter().map(|e| e.path.as_str()).collect())
+            .unwrap_or_default();
+        assert!(paths.contains(&"assets/hero.gltf"), "{paths:?}");
+        assert!(paths.contains(&"assets/hero.bin"), "{paths:?}");
     }
 
     #[test]

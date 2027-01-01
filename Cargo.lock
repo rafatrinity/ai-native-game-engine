@@ -519,8 +519,10 @@ name = "engine-export"
 version = "0.1.0"
 dependencies = [
  "engine-artifact",
+ "engine-assets",
  "engine-ir",
  "engine-physics",
+ "engine-render",
  "engine-runtime",
  "engine-scene",
  "serde_json",
@@ -542,6 +544,7 @@ dependencies = [
 name = "engine-mcp"
 version = "0.1.0"
 dependencies = [
+ "engine-assets",
  "engine-core",
  "engine-ir",
  "engine-physics",
@@ -565,6 +568,8 @@ dependencies = [
 name = "engine-render"
 version = "0.1.0"
 dependencies = [
+ "engine-artifact",
+ "engine-assets",
  "engine-core",
  "engine-ir",
  "engine-scene",

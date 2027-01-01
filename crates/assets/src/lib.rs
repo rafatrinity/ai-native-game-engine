@@ -2495,20 +2495,95 @@ fn decode_primitive(
 pub fn declared_external_uris(document_bytes: &[u8]) -> Result<BTreeSet<String>, Vec<Diagnostic>> {
     let (document, _) = parse_container("<documento>", document_bytes)?;
     let mut uris = BTreeSet::new();
+    let mut diagnostics = Vec::new();
     for key in ["buffers", "images"] {
         if let Some(items) = as_array(&document, key) {
-            for item in items {
-                if let Some(uri) = item.get("uri").and_then(Value::as_str) {
-                    if !uri.starts_with("data:") {
-                        if let Ok(normalized) = normalize_uri(uri) {
-                            uris.insert(normalized);
-                        }
+            for (index, item) in items.iter().enumerate() {
+                let Some(raw_uri) = item.get("uri") else {
+                    continue;
+                };
+                let pointer = format!("/{key}/{index}/uri");
+                let Some(uri) = raw_uri.as_str() else {
+                    diagnostics.push(diag(
+                        "ASSET_INVALID_URI",
+                        "<documento>",
+                        Some(pointer),
+                        "URI declarada não é string.".into(),
+                        Some("Use URI relativa sem '..' nem esquema.".into()),
+                    ));
+                    continue;
+                };
+                if uri.starts_with("data:") {
+                    continue;
+                }
+                // Fail-closed: URI externa inválida reprova — nunca é
+                // omitida em silêncio do conjunto de dependências
+                // (quem empacota omitiria o arquivo sem avisar).
+                match normalize_uri(uri) {
+                    Ok(normalized) => {
+                        uris.insert(normalized);
                     }
+                    Err(message) => diagnostics.push(diag(
+                        "ASSET_INVALID_URI",
+                        "<documento>",
+                        Some(pointer),
+                        message,
+                        Some("Use URI relativa sem '..' nem esquema.".into()),
+                    )),
                 }
             }
         }
     }
-    Ok(uris)
+    if diagnostics.is_empty() {
+        Ok(uris)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Paths relativos ao projeto das dependências externas declaradas de
+/// um glTF em `mesh_path` (buffers + imagens), resolvidos relativos ao
+/// diretório do mesh e normalizados (`.`/`..` internos). Dependência
+/// que escapa da raiz do projeto reprova com diagnóstico — quem
+/// empacota (export/MCP) nunca omite nem segue para fora (#127).
+pub fn declared_dependency_paths(
+    mesh_path: &str,
+    document_bytes: &[u8],
+) -> Result<BTreeSet<String>, Vec<Diagnostic>> {
+    let uris = declared_external_uris(document_bytes)?;
+    let dir: Vec<&str> = mesh_path
+        .rsplit_once('/')
+        .map_or_else(Vec::new, |(dir, _)| dir.split('/').collect());
+    let mut paths = BTreeSet::new();
+    for uri in uris {
+        let mut parts: Vec<&str> = dir.clone();
+        let mut escaped = false;
+        for segment in uri.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        escaped = true;
+                    }
+                }
+                other => parts.push(other),
+            }
+        }
+        if escaped || parts.is_empty() {
+            return Err(vec![Diagnostic {
+                code: "ASSET_DEPENDENCY_ESCAPES_PROJECT".into(),
+                severity: Severity::Error,
+                message: format!("Dependência '{uri}' de '{mesh_path}' escapa da raiz do projeto."),
+                file: Some(mesh_path.to_owned()),
+                line: None,
+                json_pointer: None,
+                suggestion: Some("Mantenha buffers/imagens dentro do projeto.".into()),
+                retryable: false,
+            }]);
+        }
+        paths.insert(parts.join("/"));
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -2522,6 +2597,41 @@ mod tests {
             Ok(_) => Vec::new(),
             Err(diagnostics) => diagnostics.iter().map(|d| d.code.as_str()).collect(),
         }
+    }
+
+    #[test]
+    fn declared_dependency_paths_resolve_relative_and_reject_escape() {
+        // Fatia 1 da #127: dependências relativas ao mesh, normalizadas.
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 4, "uri": "hero.bin"}],
+            "images": [{"uri": "textures/hero.png"}]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+        let paths = declared_dependency_paths("assets/hero.gltf", &bytes);
+        assert_eq!(
+            paths,
+            Ok(BTreeSet::from([
+                "assets/hero.bin".to_owned(),
+                "assets/textures/hero.png".to_owned()
+            ]))
+        );
+        // URI com `..` reprova fail-closed: nunca é omitida em
+        // silêncio nem vira dependência fora do projeto.
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 4, "uri": "../../fora.bin"}]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+        let result = declared_dependency_paths("assets/hero.gltf", &bytes);
+        assert!(result.is_err(), "URI inválida deveria reprovar: {result:?}");
+        let Err(diagnostics) = &result else { return };
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "ASSET_INVALID_URI");
+        assert_eq!(
+            diagnostics[0].json_pointer.as_deref(),
+            Some("/buffers/0/uri")
+        );
     }
 
     #[test]

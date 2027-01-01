@@ -11,6 +11,7 @@ engine-core = { path = "../core" }
 engine-ir = { path = "../ir" }
 engine-physics = { path = "../physics" }
 engine-render = { path = "../render" }
+engine-assets = { path = "../assets" }
 engine-runtime = { path = "../runtime" }
 engine-scene = { path = "../scene" }
 engine-shaders = { path = "../shaders" }

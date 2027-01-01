@@ -331,6 +331,26 @@ fn collect_packed_files(
             entry.insert(content);
         }
     }
+    // Fatia 1 da #127: dependências externas declaradas dos glTF
+    // empacotados (.bin/imagens) entram relativas ao mesh; ausente ou
+    // escapando do projeto é falha do export, nunca omissão — sem
+    // elas o player não importa a malha da cena.
+    let meshes: Vec<String> = files
+        .keys()
+        .filter(|path| path.ends_with(".gltf") || path.ends_with(".glb"))
+        .cloned()
+        .collect();
+    for mesh in meshes {
+        let bytes = files.get(&mesh).cloned().unwrap_or_default();
+        let dependencies = engine_assets::declared_dependency_paths(&mesh, &bytes)
+            .map_err(|diagnostics| ExportError::InvalidProject { diagnostics })?;
+        for dependency in dependencies {
+            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(dependency) {
+                let content = read_asset(entry.key())?;
+                entry.insert(content);
+            }
+        }
+    }
     Ok(files)
 }
 
@@ -1212,13 +1232,18 @@ mod tests {
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&root);
-            for dir in ["scenes", "materials", "logic"] {
+            for dir in ["scenes", "materials", "logic", "assets"] {
                 assert!(fs::create_dir_all(root.join(dir)).is_ok());
             }
             assert!(fs::write(root.join("project.toml"), MANIFEST).is_ok());
             assert!(fs::write(root.join("scenes/main.scene.json"), SCENE).is_ok());
             assert!(fs::write(root.join("materials/hero.material.json"), MATERIAL).is_ok());
             assert!(fs::write(root.join("world.physics.json"), PHYSICS).is_ok());
+            assert!(fs::write(
+                root.join("assets/hero.gltf"),
+                br#"{"asset":{"version":"2.0"}}"#
+            )
+            .is_ok());
             if with_wasm {
                 assert!(fs::write(root.join("logic/hero.wasm"), [0, 97, 115, 109]).is_ok());
             }
@@ -1240,6 +1265,7 @@ mod tests {
         assert_eq!(
             report.packed_files,
             [
+                "assets/hero.gltf",
                 "logic/hero.wasm",
                 "materials/hero.material.json",
                 "project.toml",
@@ -1291,6 +1317,7 @@ mod tests {
         assert_eq!(
             include_paths,
             [
+                "assets/hero.gltf",
                 "logic/hero.wasm",
                 "materials/hero.material.json",
                 "scenes/main.scene.json",

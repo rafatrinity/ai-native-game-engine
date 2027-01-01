@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Gate visual CPU, raster ortográfico determinístico e PNG próprio; backend Vulkan headless (lavapipe) atrás da feature `vulkan`, RT/PBR são alvo futuro."
+description = "Gate visual CPU, raster ortográfico determinístico, PNG próprio e raster CPU de malhas glTF com PBR por fatores; backend Vulkan headless (lavapipe) atrás da feature `vulkan`."
 
 [features]
 # Backend Vulkan headless offscreen (fatia 1 da #11). Desligada por
@@ -16,6 +16,7 @@ vulkan = ["dep:wgpu", "dep:engine-shaders", "dep:pollster"]
 engine-core = { path = "../core" }
 engine-ir = { path = "../ir" }
 engine-scene = { path = "../scene" }
+engine-assets = { path = "../assets" }
 # Só com a feature `vulkan`: SPIR-V produzido pelo pipeline Slang
 # pinado (engine-shaders) consumido pelo backend wgpu/Vulkan.
 engine-shaders = { path = "../shaders", optional = true }
@@ -24,3 +25,6 @@ pollster = { version = "0.4", optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+engine-artifact = { path = "../artifact" }
