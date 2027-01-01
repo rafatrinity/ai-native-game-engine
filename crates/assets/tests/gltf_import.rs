@@ -549,7 +549,10 @@ fn raiz_pode_ser_reutilizada_em_cenas_distintas_e_ciclo_desconectado_reprova() {
     document["scene"] = json!(0);
     let bytes = document_bytes(&document);
     let imported = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
-    assert!(imported.is_ok(), "raiz compartilhada entre cenas é válida: {imported:?}");
+    assert!(
+        imported.is_ok(),
+        "raiz compartilhada entre cenas é válida: {imported:?}"
+    );
     let Ok(asset) = imported else { return };
     assert_eq!(asset.scene_roots, vec![0]);
 
@@ -564,4 +567,35 @@ fn raiz_pode_ser_reutilizada_em_cenas_distintas_e_ciclo_desconectado_reprova() {
     assert!(importer()
         .import("assets/hero.gltf", &bytes, &hero_resolver())
         .is_err());
+}
+
+#[test]
+fn node_com_matrix_e_trs_juntos_reprova() {
+    let matrix = json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    for extra in [
+        json!({"translation": [1.0, 0.0, 0.0]}),
+        json!({"rotation": [0.0, 0.0, 0.0, 1.0]}),
+        json!({"scale": [2.0, 1.0, 1.0]}),
+    ] {
+        let mut node = json!({"mesh": 0, "matrix": matrix});
+        node.as_object_mut()
+            .unwrap_or_else(|| std::process::abort())
+            .extend(
+                extra
+                    .as_object()
+                    .unwrap_or_else(|| std::process::abort())
+                    .clone(),
+            );
+        let mut document = triangle_document();
+        document["nodes"] = json!([node]);
+        let bytes = document_bytes(&document);
+        let result = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+        let Err(diagnostics) = result else {
+            std::process::abort()
+        };
+        assert!(
+            format!("{diagnostics:?}").contains("matrix e TRS"),
+            "{diagnostics:?}"
+        );
+    }
 }
