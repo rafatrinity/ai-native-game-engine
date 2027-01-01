@@ -68,6 +68,15 @@
 //!   divergente nunca vira hit — é descartada, recompilada e
 //!   sobrescrita. Ver a seção "Cache" de
 //!   `docs/architecture/06-shaders-pipeline.md`.
+//! - Diagnósticos completos (issue #10, fatia 2 restante): falha de
+//!   compilação preserva o bruto de stderr (+ stdout rotulado, nunca
+//!   descartado) em `ShaderDiagnostic::message` — contrato atual do
+//!   `shader_check` intacto — e expõe a visão estruturada via
+//!   [`ShaderDiagnostic::compiler_diagnostics`] /
+//!   [`parse_compiler_diagnostics`]: severidade, arquivo:linha:coluna e
+//!   código do compilador quando declarados, continuações anexadas,
+//!   linha sem formato só no bruto (nada inventado), com tetos
+//!   [`MAX_COMPILER_DIAGNOSTICS`]/[`MAX_DIAGNOSTIC_RAW_BYTES`].
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -130,6 +139,343 @@ fn diag(code: &'static str, message: impl Into<String>) -> ShaderDiagnostic {
     ShaderDiagnostic {
         code,
         message: message.into(),
+    }
+}
+
+/// Teto de diagnósticos estruturados extraídos de uma falha de
+/// compilação; excedente é omitido e contado em
+/// [`CompilerDiagnostics::omitted`], nunca silencioso.
+pub const MAX_COMPILER_DIAGNOSTICS: usize = 64;
+/// Teto de bytes da cópia bruta em [`CompilerDiagnostics::raw`] (a
+/// `message` do [`ShaderDiagnostic`] continua sendo o bruto completo,
+/// já limitado pelo orçamento de 1 MiB por stream do subprocesso).
+pub const MAX_DIAGNOSTIC_RAW_BYTES: usize = 64 * 1024;
+
+/// Severidade de um diagnóstico emitido pelo `slangc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    /// `fatal error`: compilação abortada pelo compilador.
+    FatalError,
+    /// `error`: a fonte foi recusada.
+    Error,
+    /// `warning`: emitido junto a erros (ou sozinho, sem falhar).
+    Warning,
+    /// `note`: contexto de um diagnóstico anterior.
+    Note,
+    /// `info`: informação do compilador.
+    Info,
+}
+
+impl DiagnosticSeverity {
+    /// Nome estável da severidade, como emitido pelo compilador.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FatalError => "fatal error",
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Note => "note",
+            Self::Info => "info",
+        }
+    }
+}
+
+/// Um diagnóstico do compilador, estruturado sem inventar campo: o que a
+/// saída não declarou é `None`, e a linha bruta (com continuações como
+/// snippet/caret) fica em `raw`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompilerDiagnostic {
+    /// Severidade declarada pelo compilador.
+    pub severity: DiagnosticSeverity,
+    /// Arquivo declarado (caminho como emitido; na compilação deste
+    /// pipeline é o `shader.slang` materializado no diretório único).
+    pub file: Option<String>,
+    /// Linha 1-based declarada.
+    pub line: Option<u32>,
+    /// Coluna 1-based declarada, quando o formato a traz.
+    pub column: Option<u32>,
+    /// Código do compilador (`30015`, `E30015`), quando declarado.
+    pub compiler_code: Option<String>,
+    /// Mensagem após severidade/código, aparada.
+    pub message: String,
+    /// Linha(s) bruta(s) deste diagnóstico, continuações inclusive.
+    pub raw: String,
+}
+
+/// Visão estruturada da saída de uma falha de compilação (#10, fatia 2):
+/// diagnósticos parseados + bruto preservado com tetos explícitos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompilerDiagnostics {
+    /// Diagnósticos reconhecidos, na ordem emitida (teto
+    /// [`MAX_COMPILER_DIAGNOSTICS`]).
+    pub diagnostics: Vec<CompilerDiagnostic>,
+    /// Saída bruta aparada, limitada a [`MAX_DIAGNOSTIC_RAW_BYTES`].
+    /// Linha sem formato reconhecível vive só aqui — nunca vira
+    /// diagnóstico com severidade/localização fabricadas.
+    pub raw: String,
+    /// `true` se `raw` foi cortado no teto de bytes.
+    pub truncated: bool,
+    /// Diagnósticos reconhecidos além do teto de contagem.
+    pub omitted: usize,
+}
+
+impl ShaderDiagnostic {
+    /// Visão estruturada da falha de compilação, quando este diagnóstico
+    /// é `SHADER_COMPILE_FAILED`: parseia a saída bruta preservada em
+    /// `message`. Outros códigos retornam `None` — estrutura de
+    /// compilador não é fingida para falha que não veio dele. O contrato
+    /// atual (`code` + `message`, consumido pelo `shader_check`) não
+    /// muda; mapear severidade/linha para a resposta MCP é fatia própria.
+    #[must_use]
+    pub fn compiler_diagnostics(&self) -> Option<CompilerDiagnostics> {
+        (self.code == "SHADER_COMPILE_FAILED").then(|| parse_compiler_diagnostics(&self.message))
+    }
+}
+
+/// Severidades reconhecidas, da mais longa para a mais curta (`fatal
+/// error` antes de `error`).
+const SEVERITIES: [(&str, DiagnosticSeverity); 5] = [
+    ("fatal error", DiagnosticSeverity::FatalError),
+    ("error", DiagnosticSeverity::Error),
+    ("warning", DiagnosticSeverity::Warning),
+    ("note", DiagnosticSeverity::Note),
+    ("info", DiagnosticSeverity::Info),
+];
+
+/// Linha/coluna válida: dígitos, 1-based, cabe em `u32`. Zero ou
+/// overflow não é localização — é linha não reconhecida (fail-closed).
+fn parse_position(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok().filter(|value| *value > 0)
+}
+
+/// Parseia `severidade [código]: mensagem` no início de `rest`.
+/// Código aceito: `[E30015]` ou token solto (`30015`) seguido de `:`.
+/// Sem `:` após severidade/código, ou mensagem vazia, não é cabeçalho.
+fn parse_severity(rest: &str) -> Option<(DiagnosticSeverity, Option<String>, String)> {
+    let lower = rest.to_ascii_lowercase();
+    let (word, severity) = SEVERITIES
+        .iter()
+        .find(|(word, _)| lower.starts_with(word))?;
+    let after = &rest[word.len()..];
+    // Fronteira de palavra: `errors:` não é severidade.
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let after = after.trim_start();
+    let (compiler_code, message_part) = if let Some(bracketed) = after.strip_prefix('[') {
+        let (code, tail) = bracketed.split_once(']')?;
+        if code.is_empty()
+            || code.len() > 32
+            || !code.bytes().any(|b| b.is_ascii_digit())
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        (Some(code.to_owned()), tail.trim_start().strip_prefix(':')?)
+    } else if let Some(tail) = after.strip_prefix(':') {
+        (None, tail)
+    } else {
+        // Código solto: token curto seguido de `:` (`error 30015: ...`).
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        // Código do compilador tem dígito (`30015`, `E30015`); palavra
+        // sem dígito é começo de mensagem, não código.
+        if token_len == 0
+            || token_len > 32
+            || !after[..token_len].bytes().any(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let tail = after[token_len..].trim_start().strip_prefix(':')?;
+        (Some(after[..token_len].to_owned()), tail)
+    };
+    let message = message_part.trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some((*severity, compiler_code, message.to_owned()))
+}
+
+/// Arquivo declarado válido: não-vazio, sem controle, com teto — caminho
+/// absurdo não vira localização estruturada.
+fn valid_file(file: &str) -> Option<String> {
+    let file = file.trim();
+    if file.is_empty() || file.len() > 1024 || file.chars().any(char::is_control) {
+        return None;
+    }
+    Some(file.to_owned())
+}
+
+fn header(
+    severity: DiagnosticSeverity,
+    file: Option<String>,
+    line: Option<u32>,
+    column: Option<u32>,
+    compiler_code: Option<String>,
+    message: String,
+    raw: &str,
+) -> CompilerDiagnostic {
+    CompilerDiagnostic {
+        severity,
+        file,
+        line,
+        column,
+        compiler_code,
+        message,
+        raw: raw.to_owned(),
+    }
+}
+
+/// Cabeçalho no formato clássico do slangc:
+/// `arquivo(linha[,coluna]): severidade [código]: mensagem`.
+fn parse_parenthesized(line: &str) -> Option<CompilerDiagnostic> {
+    let open = line.find('(')?;
+    let close = line[open..].find(')')? + open;
+    let rest = line[close + 1..].strip_prefix(':')?.trim_start();
+    let (severity, code, message) = parse_severity(rest)?;
+    let inside = &line[open + 1..close];
+    let (line_no, column) = match inside.split_once([',', ':']) {
+        Some((line_part, column_part)) => (
+            parse_position(line_part.trim())?,
+            Some(parse_position(column_part.trim())?),
+        ),
+        None => (parse_position(inside.trim())?, None),
+    };
+    Some(header(
+        severity,
+        Some(valid_file(&line[..open])?),
+        Some(line_no),
+        column,
+        code,
+        message,
+        line,
+    ))
+}
+
+/// Cabeçalho `arquivo:linha[:coluna]: severidade [código]: mensagem`
+/// (clang-like) ou severidade solta sem localização. A localização é
+/// lida da direita para a esquerda, então `C:\...` não confunde; número
+/// inválido (zero/overflow) reprova a linha inteira, sem reinterpretar
+/// coluna como linha.
+fn parse_colon_or_bare(line: &str) -> Option<CompilerDiagnostic> {
+    if let Some((severity, code, message)) = parse_severity(line.trim_start()) {
+        return Some(header(severity, None, None, None, code, message, line));
+    }
+    // Procura `: severidade` e valida o prefixo como arquivo:linha[:col].
+    let bytes = line.as_bytes();
+    for idx in 0..bytes.len() {
+        if bytes[idx] != b':' {
+            continue;
+        }
+        let rest = line[idx + 1..].trim_start();
+        let Some((severity, code, message)) = parse_severity(rest) else {
+            continue;
+        };
+        let prefix = &line[..idx];
+        let mut parts = prefix.rsplitn(3, ':');
+        let last = parts.next().unwrap_or_default();
+        let Some(last_no) = parse_position(last) else {
+            continue;
+        };
+        let second = parts.next().unwrap_or_default();
+        if second.bytes().all(|b| b.is_ascii_digit()) && !second.is_empty() {
+            // arquivo:linha:coluna — linha inválida reprova sem fallback.
+            let line_no = parse_position(second)?;
+            let file = valid_file(parts.next().unwrap_or_default())?;
+            return Some(header(
+                severity,
+                Some(file),
+                Some(line_no),
+                Some(last_no),
+                code,
+                message,
+                line,
+            ));
+        }
+        // arquivo:linha (o arquivo pode conter `:` de drive).
+        let file_text = prefix[..prefix.len() - last.len() - 1].to_owned();
+        let file = valid_file(&file_text)?;
+        return Some(header(
+            severity,
+            Some(file),
+            Some(last_no),
+            None,
+            code,
+            message,
+            line,
+        ));
+    }
+    None
+}
+
+/// Extrai os diagnósticos estruturados da saída bruta do `slangc`
+/// (fatia 2 restante da #10).
+///
+/// Formatos reconhecidos: `arquivo(linha[,coluna]): severidade
+/// [código]: mensagem` (clássico do slangc), `arquivo:linha[:coluna]:
+/// severidade ...` (clang-like) e severidade solta (`fatal error: ...`),
+/// com código `[E30015]` ou solto (`30015`). Linha de continuação
+/// (snippet, caret, indentação) anexa ao `raw` do diagnóstico anterior;
+/// linha antes do primeiro cabeçalho ou sem formato reconhecível vive
+/// só em [`CompilerDiagnostics::raw`] — severidade/localização nunca
+/// são inventadas (fail-closed). Tetos: [`MAX_COMPILER_DIAGNOSTICS`]
+/// diagnósticos (excedente contado em `omitted`) e
+/// [`MAX_DIAGNOSTIC_RAW_BYTES`] de bruto (`truncated` quando cortado).
+#[must_use]
+pub fn parse_compiler_diagnostics(raw: &str) -> CompilerDiagnostics {
+    let trimmed = raw.trim();
+    let (bounded, truncated) = if trimmed.len() > MAX_DIAGNOSTIC_RAW_BYTES {
+        let mut end = MAX_DIAGNOSTIC_RAW_BYTES;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&trimmed[..end], true)
+    } else {
+        (trimmed, false)
+    };
+    let mut diagnostics: Vec<CompilerDiagnostic> = Vec::new();
+    let mut omitted = 0usize;
+    let mut current_omitted = false;
+    for line in bounded.lines() {
+        let parsed = parse_parenthesized(line).or_else(|| parse_colon_or_bare(line));
+        match parsed {
+            Some(diagnostic) => {
+                if diagnostics.len() < MAX_COMPILER_DIAGNOSTICS {
+                    diagnostics.push(diagnostic);
+                    current_omitted = false;
+                } else {
+                    omitted += 1;
+                    current_omitted = true;
+                }
+            }
+            None => {
+                // Continuação do diagnóstico anterior (snippet/caret);
+                // preâmbulo ou continuação de omitido fica só no bruto.
+                if !current_omitted {
+                    if let Some(last) = diagnostics.last_mut() {
+                        last.raw.push('\n');
+                        last.raw.push_str(line);
+                    }
+                }
+            }
+        }
+    }
+    CompilerDiagnostics {
+        diagnostics,
+        raw: bounded.to_owned(),
+        truncated,
+        omitted,
     }
 }
 
@@ -1386,10 +1732,23 @@ fn compile_verified(
         ),
     })?;
     if !output.success {
-        return Err(diag(
-            "SHADER_COMPILE_FAILED",
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
+        // Bruto completo preservado (#10, fatia 2): diagnósticos vão em
+        // stderr, mas stdout de uma falha nunca é descartado — sozinho
+        // ele é a mensagem; junto, é anexado rotulado. Sem saída alguma,
+        // a mensagem diz isso em vez de vir vazia. A visão estruturada
+        // sai de `ShaderDiagnostic::compiler_diagnostics`.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (stderr, stdout) = (stderr.trim(), stdout.trim());
+        let message = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, true) => stderr.to_owned(),
+            (true, false) => stdout.to_owned(),
+            (false, false) => format!("{stderr}\n[stdout do compilador]\n{stdout}"),
+            (true, true) => {
+                "slangc falhou sem emitir diagnóstico (stderr e stdout vazios)".to_owned()
+            }
+        };
+        return Err(diag("SHADER_COMPILE_FAILED", message));
     }
     let spirv = read_output_capped(&spv, MAX_SPIRV_BYTES, "SHADER_SPIRV_TOO_LARGE", "SPIR-V")?;
     let reflection_bytes = read_output_capped(
