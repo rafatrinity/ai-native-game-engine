@@ -624,7 +624,7 @@ fn scene_default_usa_primeira_e_scene_presente_exige_indice_valido() {
 
     // Campo presente precisa ser um índice inteiro não-negativo e dentro
     // do array; nenhum tipo inválido pode cair silenciosamente em scene 0.
-    for invalid_scene in [json!("1"), json!(-1), json!(1.5), json!(2), Value::Null] {
+    for invalid_scene in [json!("1"), json!(-1), json!(1.5), json!(2), json!(u64::MAX), Value::Null] {
         let mut invalid_document = document.clone();
         invalid_document["scene"] = invalid_scene;
         let bytes = document_bytes(&invalid_document);
