@@ -132,7 +132,11 @@ confundem:
    profundidade > 0 é combinação inválida, `pixelDepth > 0` é
    proibido em formato depth/stencil e `levelCount = 0` (gerar mips)
    é proibido em qualquer block-compressed — tudo com
-   `ASSET_KTX2_INVALID_DIMENSIONS`.
+   `ASSET_KTX2_INVALID_DIMENSIONS`. Offsets seguem os alinhamentos da
+   especificação: DFD, KVD e dados de nível em múltiplo de 4, SGD em
+   múltiplo de 8 — desalinhado reprova no código da seção
+   (`INVALID_DFD`/`INVALID_METADATA`/`INVALID_LEVEL`/
+   `INVALID_GLOBAL_DATA`).
 
 Imagens glTF declaradas KTX2 (`mimeType: image/ktx2` ou URI `.ktx2`)
 são validadas na resolução — via URI, data URI ou `bufferView`

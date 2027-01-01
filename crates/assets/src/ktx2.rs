@@ -459,14 +459,19 @@ impl Ktx2Texture {
         // u32 e a soma cabe em u64 hoje; o checked mantém a
         // invariante se o layout mudar.
         let dfd_end = dfd_offset.checked_add(dfd_length);
+        // Alinhamentos da especificação: DFD/KVD e dados de nível em
+        // múltiplo de 4, SGD em múltiplo de 8 (align(8) antes dos
+        // dados globais). Offset desalinhado é arquivo corrompido —
+        // consumidor que mapeia as seções como u32/u64 leria lixo.
         if dfd_length < 28
             || dfd_end.is_none_or(|end| end > file_len)
             || dfd_offset < HEADER_LEN as u64
+            || dfd_offset % 4 != 0
         {
             push(
                 "ASSET_KTX2_INVALID_DFD",
                 format!(
-                    "DFD fora do arquivo ou curto demais (offset {dfd_offset}, {dfd_length} bytes)"
+                    "DFD fora do arquivo, curto demais ou desalinhado de 4 (offset {dfd_offset}, {dfd_length} bytes)"
                 ),
                 "Regere o KTX2 com a ferramenta oficial (toktx).",
             );
@@ -613,18 +618,24 @@ impl Ktx2Texture {
                     || (sgd_length > 0 && sgd_end.is_none_or(|end| end > file_len))
             }
         };
-        if sgd_invalid {
+        if sgd_invalid || (sgd_length > 0 && sgd_offset % 8 != 0) {
             push(
                 "ASSET_KTX2_INVALID_GLOBAL_DATA",
-                format!("SGD incoerente para o esquema (offset {sgd_offset}, {sgd_length} bytes)"),
+                format!(
+                    "SGD incoerente para o esquema ou desalinhado de 8 (offset {sgd_offset}, {sgd_length} bytes)"
+                ),
                 "Regere o KTX2 com a ferramenta oficial (toktx).",
             );
         }
         let kvd_end = kvd_offset.checked_add(kvd_length);
-        if (kvd_length == 0) != (kvd_offset == 0) || kvd_end.is_none_or(|end| end > file_len) {
+        if (kvd_length == 0) != (kvd_offset == 0)
+            || kvd_end.is_none_or(|end| end > file_len)
+            || (kvd_length > 0 && kvd_offset % 4 != 0)
+        {
             push(
                 "ASSET_KTX2_INVALID_METADATA",
-                "KVD com offset/comprimento incoerentes ou fora do arquivo".into(),
+                "KVD com offset/comprimento incoerentes, fora do arquivo ou desalinhado de 4"
+                    .into(),
                 "Regere o KTX2 com a ferramenta oficial (toktx).",
             );
         }
@@ -686,11 +697,14 @@ impl Ktx2Texture {
                     uncompressed_byte_length: u64_at(bytes, at + 16),
                 };
                 let end = entry.byte_offset.checked_add(entry.byte_length);
-                if entry.byte_length == 0 || end.is_none_or(|end| end > file_len) {
+                if entry.byte_length == 0
+                    || end.is_none_or(|end| end > file_len)
+                    || entry.byte_offset % 4 != 0
+                {
                     push(
                         "ASSET_KTX2_INVALID_LEVEL",
                         format!(
-                            "nível {level} fora do arquivo (offset {}, {} bytes)",
+                            "nível {level} fora do arquivo ou desalinhado de 4 (offset {}, {} bytes)",
                             entry.byte_offset, entry.byte_length
                         ),
                         "Forneça o arquivo KTX2 completo e íntegro.",

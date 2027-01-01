@@ -51,7 +51,13 @@ fn build_ktx2_full(
     let dfd_len = 60usize;
     let dfd_offset = header + index;
     let sgd: &[u8] = if with_sgd { &[7u8; 32] } else { &[] };
-    let sgd_offset = dfd_offset + dfd_len;
+    // SGD começa em múltiplo de 8 (align(8) da especificação):
+    // padding entre o fim do DFD e os dados globais.
+    let sgd_offset = if with_sgd {
+        (dfd_offset + dfd_len).next_multiple_of(8)
+    } else {
+        dfd_offset + dfd_len
+    };
     let level_offset = sgd_offset + sgd.len();
     let mut out = vec![0u8; level_offset + level.len()];
     out[..12].copy_from_slice(&engine_assets::ktx2::KTX2_IDENTIFIER);
@@ -977,4 +983,72 @@ fn dimensoes_pixel_height_zero_e_combinacoes_invalidas_reprovam() {
     let mut bytes = build_ktx2(146, 0, 0, true, &[1u8; 128]);
     put32(&mut bytes, 32, 2); // 2D array
     Ktx2Texture::parse("t.ktx2", &bytes).must();
+}
+
+#[test]
+fn offsets_desalinhados_reprovam_dfd_kvd_nivel_4_sgd_8() {
+    // Alinhamentos da especificação KTX2: DFD, KVD e dados de nível
+    // em múltiplo de 4; SGD em múltiplo de 8. Cada caso desloca a
+    // seção intacta (padding inserido), então a reprovação vem só
+    // do alinhamento, não de conteúdo/faixa.
+    let insert = |bytes: &[u8], at: usize, pad: usize| -> Vec<u8> {
+        let mut out = bytes[..at].to_vec();
+        out.extend(std::iter::repeat_n(0u8, pad));
+        out.extend_from_slice(&bytes[at..]);
+        out
+    };
+
+    // DFD em 105 (104 + 1): nível também desloca, mas o código do
+    // DFD só pode vir do alinhamento — conteúdo do DFD intacto.
+    let base = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    let mut bytes = insert(&base, 104, 1);
+    put32(&mut bytes, 48, 105); // dfdByteOffset
+    put64(&mut bytes, 80, 165); // nível deslocado junto
+    assert!(
+        codes(&bytes).contains(&"ASSET_KTX2_INVALID_DFD".to_string()),
+        "DFD desalinhado: {:?}",
+        codes(&bytes)
+    );
+
+    // KVD presente em 165 (desalinhado de 4), par coerente e dentro
+    // do arquivo: só o alinhamento reprova o metadado.
+    let mut bytes = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    put32(&mut bytes, 56, 165); // kvdByteOffset
+    put32(&mut bytes, 60, 4); // kvdByteLength
+    assert!(
+        codes(&bytes).contains(&"ASSET_KTX2_INVALID_METADATA".to_string()),
+        "KVD desalinhado: {:?}",
+        codes(&bytes)
+    );
+    // KVD alinhado (164, sobre o nível) não reprova metadado — a
+    // sobreposição é outro diagnóstico.
+    let mut bytes = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    put32(&mut bytes, 56, 164);
+    put32(&mut bytes, 60, 4);
+    assert!(!codes(&bytes).contains(&"ASSET_KTX2_INVALID_METADATA".to_string()));
+
+    // SGD em 172 (168 alinhado + 4): múltiplo de 4, não de 8.
+    let base = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+    let mut bytes = insert(&base, 168, 4);
+    put64(&mut bytes, 64, 172); // sgdByteOffset
+    put64(&mut bytes, 80, 204); // nível deslocado junto (alinhado)
+    assert!(
+        codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()),
+        "SGD desalinhado de 8: {:?}",
+        codes(&bytes)
+    );
+
+    // Nível em 165 (164 + 1), conteúdo intacto.
+    let base = build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    let mut bytes = insert(&base, 164, 1);
+    put64(&mut bytes, 80, 165);
+    assert!(
+        codes(&bytes).contains(&"ASSET_KTX2_INVALID_LEVEL".to_string()),
+        "nível desalinhado: {:?}",
+        codes(&bytes)
+    );
+
+    // Fixtures alinhados seguem válidos (SGD do builder em 168).
+    Ktx2Texture::parse("t.ktx2", &build_ktx2(146, 0, 0, true, &[5u8; 64])).must();
+    Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, true, &[3u8; 64])).must();
 }
