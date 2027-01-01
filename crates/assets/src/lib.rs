@@ -2030,6 +2030,16 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
 
     // scenes/nodes: referências e ciclo na hierarquia.
+    if document.get("scenes").is_some_and(|value| !value.is_array()) {
+        push_diag(
+            &mut out,
+            source_path,
+            "ASSET_INVALID_DOCUMENT",
+            "/scenes".into(),
+            "scenes deve ser array".into(),
+            Some("Declare scenes como uma lista de cenas glTF.".into()),
+        );
+    }
     if let Some(scene) = document.get("scene") {
         let scenes_len = array_len(document, "scenes");
         check_ref(
