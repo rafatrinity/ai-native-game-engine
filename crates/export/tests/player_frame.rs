@@ -174,7 +174,7 @@ fn missing_or_invalid_mesh_fails_structured() {
 }
 
 #[test]
-fn camera_perspectiva_luz_e_pai_geram_warnings() {
+fn camera_perspectiva_renderiza_e_luz_e_pai_geram_warnings() {
     let bin = quad_bin();
     let scene = SCENE
         .replace(r#""projection":"orthographic","ortho_size":4.0,"#, r#""projection":"perspective","fov_deg":60.0,"#)
@@ -191,11 +191,19 @@ fn camera_perspectiva_luz_e_pai_geram_warnings() {
     );
     let report = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
     assert_eq!(report.rendered_meshes, 1);
+    // Perspectiva é renderizada de verdade (fatia 4 da #139): sem
+    // warning de fallback, frame determinístico com quad no centro.
     assert!(
-        report.warnings.iter().any(|w| w.contains("perspectiva")),
+        !report.warnings.iter().any(|w| w.contains("perspectiva")),
         "{:?}",
         report.warnings
     );
+    let again = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(report.frame_hash, again.frame_hash);
+    let frame =
+        engine_render::decode_png(&report.frame_png).unwrap_or_else(|_| std::process::abort());
+    let center = ((90 * 320) + 160) * 4;
+    assert!(frame.pixels[center] > 100, "quad no centro em perspectiva");
     assert!(
         report.warnings.iter().any(|w| w.contains("luzes")),
         "{:?}",

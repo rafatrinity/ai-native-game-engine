@@ -157,12 +157,17 @@ consumidor executa com o decodificador da plataforma.
   MCP empacotam mesh + dependências externas declaradas
   (`declared_dependency_paths`, relativas ao mesh, sem escapar do
   projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler — `magFilter`/`minFilter` pelo footprint UV por pixel (sem mipmaps: minificação amostra o nível base), baseColor/emissive convertidos sRGB→linear por texel antes de interpolar; PNG de qualquer variante (grayscale, grayscale-alpha, RGB, indexed, RGBA) normalizado para RGBA8 no `engine-assets` com tetos de pixels, JPEG/KTX2 geram warning explícito; normal mapping tangente-espaço na fatia 3 da #137: atributo TANGENT somente FLOAT VEC4 — quantizado exige `KHR_mesh_quantization`, não suportada — validado (handedness w exatamente ±1, na importação e no renderer), TBN com handedness e scale (backface `doubleSided`: normal invertida, handedness original mantido), RGB linear, sem TANGENT/UV0 warning + normal geométrica)
-  no tier CPU (`engine-render::render_meshes_ortho`), reportando
+  no tier CPU (`engine-render::render_meshes_ortho` e, para câmera
+  perspectiva da cena, `render_meshes_perspective` — fatia 4 da #139:
+  FOV vertical/`near`/`far` reais, clipping near/far com atributos
+  interpolados no corte, interpolação perspective-correct de
+  UV/normal/tangente e depth `1/d`; FOV ausente usa default declarado
+  de 60°), reportando
   `frame_hash` e PNG via `--frame`. Normais sob escala não-uniforme
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
   (posição + orientação) gira o mundo para o espaço de câmera
   (`MeshView`). JPEG, Basis/KTX2 decodificado,
-  mipmaps, perspectiva, sombras, nós do documento e render no MCP são
+  mipmaps, sombras, nós do documento e render no MCP são
   fatias seguintes.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.

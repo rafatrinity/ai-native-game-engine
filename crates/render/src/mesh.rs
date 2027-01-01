@@ -20,7 +20,7 @@
 //! (explícito, nunca silencioso): `texCoord != 0`, JPEG/KTX2,
 //! normal map sem TANGENT/UV0 — geram warning em
 //! [`MeshRender::warnings`] e sombreiam só pelos fatores nesses
-//! slots —, mipmaps (usa `magFilter`), perspectiva, sombras e nós do
+//! slots —, mipmaps, sombras e nós do
 //! documento glTF (todas as malhas do asset são desenhadas com o
 //! transform da entidade).
 
@@ -57,6 +57,27 @@ pub const MAX_MESH_PIXELS: usize = 8_388_608;
 pub struct MeshView {
     /// Dimensões/escala/centro ortográficos.
     pub view: OrthoView,
+    /// Posição da câmera no mundo, finita.
+    pub camera_position: [f64; 3],
+    /// Orientação da câmera, quaternion `[x, y, z, w]` não-nulo.
+    pub camera_rotation: [f64; 4],
+}
+
+/// Vista perspectiva: FOV vertical + near/far + pose da câmera.
+/// Câmera olha `-z` no seu espaço; visível é `near <= -z <= far`,
+/// com clipping determinístico e interpolação perspective-correct.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshPerspectiveView {
+    /// Largura do frame.
+    pub width: u32,
+    /// Altura do frame.
+    pub height: u32,
+    /// FOV vertical em graus, em `(0, 180)`.
+    pub fov_deg: f64,
+    /// Plano próximo, `> 0`.
+    pub near: f64,
+    /// Plano distante, `> near`.
+    pub far: f64,
     /// Posição da câmera no mundo, finita.
     pub camera_position: [f64; 3],
     /// Orientação da câmera, quaternion `[x, y, z, w]` não-nulo.
@@ -619,6 +640,76 @@ struct Triangle {
     centroid_z: f64,
 }
 
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    point: V3,
+    normal: V3,
+    tangent: Option<[f64; 4]>,
+    uv: Option<[f64; 2]>,
+}
+
+fn lerp_vertex(a: ClipVertex, b: ClipVertex, t: f64) -> ClipVertex {
+    let l3 = |x: V3, y: V3| {
+        [
+            x[0] + (y[0] - x[0]) * t,
+            x[1] + (y[1] - x[1]) * t,
+            x[2] + (y[2] - x[2]) * t,
+        ]
+    };
+    ClipVertex {
+        point: l3(a.point, b.point),
+        normal: l3(a.normal, b.normal),
+        tangent: match (a.tangent, b.tangent) {
+            (Some(x), Some(y)) => Some(std::array::from_fn(|i| x[i] + (y[i] - x[i]) * t)),
+            _ => None,
+        },
+        uv: match (a.uv, b.uv) {
+            (Some(x), Some(y)) => Some([x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t]),
+            _ => None,
+        },
+    }
+}
+
+/// Sutherland–Hodgman contra `z <= limit` (`keep_below`) ou
+/// `z >= limit`, interpolando todos os atributos no corte.
+fn clip_plane(poly: Vec<ClipVertex>, limit: f64, keep_below: bool) -> Vec<ClipVertex> {
+    if poly.is_empty() {
+        return poly;
+    }
+    let inside = |v: &ClipVertex| {
+        if keep_below {
+            v.point[2] <= limit
+        } else {
+            v.point[2] >= limit
+        }
+    };
+    let mut out = Vec::new();
+    for i in 0..poly.len() {
+        let (cur, prev) = (poly[i], poly[(i + poly.len() - 1) % poly.len()]);
+        let (cur_in, prev_in) = (inside(&cur), inside(&prev));
+        if cur_in != prev_in {
+            let t = (limit - prev.point[2]) / (cur.point[2] - prev.point[2]);
+            out.push(lerp_vertex(prev, cur, t.clamp(0.0, 1.0)));
+        }
+        if cur_in {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+enum Projection {
+    Ortho {
+        pixels_per_meter: f64,
+        center: [f64; 2],
+    },
+    Perspective {
+        tan_half_fov: f64,
+        near: f64,
+        far: f64,
+    },
+}
+
 /// Renderiza os draws na vista ortográfica. Determinístico: mesma
 /// entrada, mesmos bytes (depth test resolve oclusão; empate exato de
 /// `z` mantém o triângulo anterior na ordem de entrada).
@@ -631,41 +722,94 @@ pub fn render_meshes_ortho(
     mesh_view: MeshView,
 ) -> Result<MeshRender, MeshRenderError> {
     let view = mesh_view.view;
-    // Teto de pixels com checked_mul antes de qualquer alocação:
-    // eixo dentro do PNG não basta (frame+depth hostis = OOM/overflow).
-    let pixel_count = (view.width as usize).checked_mul(view.height as usize);
-    if view.width == 0
-        || view.height == 0
-        || view.width > MAX_PNG_DIMENSION
-        || view.height > MAX_PNG_DIMENSION
-        || pixel_count.is_none_or(|pixels| pixels > MAX_MESH_PIXELS)
-    {
-        return Err(MeshRenderError::InvalidDimensions {
-            width: view.width,
-            height: view.height,
-        });
-    }
-    let pixel_count = pixel_count.unwrap_or(0);
-    let cam_qlen = mesh_view
-        .camera_rotation
-        .iter()
-        .map(|v| v * v)
-        .sum::<f64>()
-        .sqrt();
     if !view.pixels_per_meter.is_finite()
         || view.pixels_per_meter <= 0.0
         || !view.center[0].is_finite()
         || !view.center[1].is_finite()
-        || !mesh_view.camera_position.iter().all(|v| v.is_finite())
-        || !mesh_view.camera_rotation.iter().all(|v| v.is_finite())
+    {
+        return Err(MeshRenderError::InvalidView);
+    }
+    render_meshes(
+        draws,
+        view.width,
+        view.height,
+        Projection::Ortho {
+            pixels_per_meter: view.pixels_per_meter,
+            center: view.center,
+        },
+        mesh_view.camera_position,
+        mesh_view.camera_rotation,
+    )
+}
+
+/// Renderiza os draws em perspectiva (fatia 4 da #139): FOV vertical,
+/// clipping near/far e interpolação perspective-correct, com o mesmo
+/// PBR/texturas/normal map da vista ortográfica. Determinístico.
+///
+/// # Errors
+/// [`MeshRenderError`] em vista/draw inválido ou teto de triângulos;
+/// nenhum frame parcial é devolvido.
+pub fn render_meshes_perspective(
+    draws: &[MeshDraw<'_>],
+    view: MeshPerspectiveView,
+) -> Result<MeshRender, MeshRenderError> {
+    if !view.fov_deg.is_finite()
+        || view.fov_deg <= 0.0
+        || view.fov_deg >= 180.0
+        || !view.near.is_finite()
+        || view.near <= 0.0
+        || !view.far.is_finite()
+        || view.far <= view.near
+    {
+        return Err(MeshRenderError::InvalidView);
+    }
+    render_meshes(
+        draws,
+        view.width,
+        view.height,
+        Projection::Perspective {
+            tan_half_fov: (view.fov_deg.to_radians() / 2.0).tan(),
+            near: view.near,
+            far: view.far,
+        },
+        view.camera_position,
+        view.camera_rotation,
+    )
+}
+
+fn render_meshes(
+    draws: &[MeshDraw<'_>],
+    width_px: u32,
+    height_px: u32,
+    projection: Projection,
+    camera_position: [f64; 3],
+    camera_rotation: [f64; 4],
+) -> Result<MeshRender, MeshRenderError> {
+    // Teto de pixels com checked_mul antes de qualquer alocação:
+    // eixo dentro do PNG não basta (frame+depth hostis = OOM/overflow).
+    let pixel_count = (width_px as usize).checked_mul(height_px as usize);
+    if width_px == 0
+        || height_px == 0
+        || width_px > MAX_PNG_DIMENSION
+        || height_px > MAX_PNG_DIMENSION
+        || pixel_count.is_none_or(|pixels| pixels > MAX_MESH_PIXELS)
+    {
+        return Err(MeshRenderError::InvalidDimensions {
+            width: width_px,
+            height: height_px,
+        });
+    }
+    let pixel_count = pixel_count.unwrap_or(0);
+    let cam_qlen = camera_rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !camera_position.iter().all(|v| v.is_finite())
+        || !camera_rotation.iter().all(|v| v.is_finite())
         || !(cam_qlen.is_finite() && cam_qlen > 0.0)
     {
         return Err(MeshRenderError::InvalidView);
     }
     // Inversa do quaternion unitário = conjugado.
-    let q = mesh_view.camera_rotation.map(|v| v / cam_qlen);
+    let q = camera_rotation.map(|v| v / cam_qlen);
     let inv_rotation = [-q[0], -q[1], -q[2], q[3]];
-    let camera_position = mesh_view.camera_position;
     let mut total = 0usize;
     for (index, draw) in draws.iter().enumerate() {
         total += validate_draw(index, draw)?;
@@ -715,11 +859,17 @@ pub fn render_meshes_ortho(
                     });
                     let face = cross(sub(points[1], points[0]), sub(points[2], points[0]));
                     let face_normal = normalize(face).unwrap_or([0.0, 0.0, 0.0]);
-                    // Câmera em +z: frente é normal com z > 0.
-                    if face_normal[2] <= 0.0 && !material.double_sided {
+                    // Frente: orto = normal z > 0; perspectiva =
+                    // normal voltada para a câmera (origem).
+                    let centroid = scale(add(add(points[0], points[1]), points[2]), 1.0 / 3.0);
+                    let facing = match projection {
+                        Projection::Ortho { .. } => face_normal[2],
+                        Projection::Perspective { .. } => dot(face_normal, scale(centroid, -1.0)),
+                    };
+                    if facing <= 0.0 && !material.double_sided {
                         continue;
                     }
-                    let flip = face_normal[2] < 0.0;
+                    let flip = facing < 0.0;
                     let normals = idx.map(|i| {
                         let n = prim.normals.as_ref().map_or(face_normal, |ns| {
                             // Normal de mundo -> câmera (rotação pura).
@@ -763,23 +913,42 @@ pub fn render_meshes_ortho(
                             [cam[0], cam[1], cam[2], f64::from(t[3])]
                         })
                     });
-                    let centroid_z = (points[0][2] + points[1][2] + points[2][2]) / 3.0;
                     let uvs = prim
                         .tex_coords
                         .as_ref()
                         .map(|uvs| idx.map(|i| [f64::from(uvs[i][0]), f64::from(uvs[i][1])]));
-                    let triangle = Triangle {
-                        points,
-                        normals,
-                        tangents,
-                        uvs,
-                        material: Rc::clone(&resolved),
-                        centroid_z,
-                    };
-                    if material.alpha_mode == AlphaMode::Blend {
-                        blended.push(triangle);
-                    } else {
-                        opaque.push(triangle);
+                    // Perspectiva: clipa contra near/far antes de
+                    // projetar (atributos interpolados no corte);
+                    // polígono resultante vira fan de triângulos.
+                    let mut poly: Vec<ClipVertex> = (0..3)
+                        .map(|i| ClipVertex {
+                            point: points[i],
+                            normal: normals[i],
+                            tangent: tangents.map(|t| t[i]),
+                            uv: uvs.map(|u| u[i]),
+                        })
+                        .collect();
+                    if let Projection::Perspective { near, far, .. } = projection {
+                        poly = clip_plane(poly, -near, true);
+                        poly = clip_plane(poly, -far, false);
+                    }
+                    for fan in 1..poly.len().saturating_sub(1) {
+                        let verts = [poly[0], poly[fan], poly[fan + 1]];
+                        let triangle = Triangle {
+                            points: verts.map(|v| v.point),
+                            normals: verts.map(|v| v.normal),
+                            tangents: verts[0]
+                                .tangent
+                                .map(|_| verts.map(|v| v.tangent.unwrap_or([0.0; 4]))),
+                            uvs: verts[0].uv.map(|_| verts.map(|v| v.uv.unwrap_or([0.0; 2]))),
+                            material: Rc::clone(&resolved),
+                            centroid_z: verts.iter().map(|v| v.point[2]).sum::<f64>() / 3.0,
+                        };
+                        if material.alpha_mode == AlphaMode::Blend {
+                            blended.push(triangle);
+                        } else {
+                            opaque.push(triangle);
+                        }
                     }
                 }
             }
@@ -788,7 +957,7 @@ pub fn render_meshes_ortho(
     // Blend de trás para frente (menor z primeiro); ordem estável.
     blended.sort_by(|a, b| a.centroid_z.total_cmp(&b.centroid_z));
 
-    let (width, height) = (view.width as usize, view.height as usize);
+    let (width, height) = (width_px as usize, height_px as usize);
     let mut pixels = vec![0u8; pixel_count * 4];
     for chunk in pixels.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&BACKGROUND_RGBA);
@@ -803,13 +972,35 @@ pub fn render_meshes_ortho(
     let mut drawn = 0usize;
 
     let rasterize = |tri: &Triangle, write_depth: bool, pixels: &mut [u8], depth: &mut [f64]| {
-        // Projeção ortográfica: mundo -> pixel (y para cima).
-        let proj = tri.points.map(|p| {
-            [
-                (p[0] - view.center[0]) * view.pixels_per_meter + width as f64 / 2.0,
-                height as f64 / 2.0 - (p[1] - view.center[1]) * view.pixels_per_meter,
-            ]
-        });
+        // Projeção -> pixel (y para cima). Perspectiva: d=-z já
+        // clipado em [near, far]; inv_depth pondera os atributos.
+        let (proj, inv_depth) = match projection {
+            Projection::Ortho {
+                pixels_per_meter,
+                center,
+            } => (
+                tri.points.map(|p| {
+                    [
+                        (p[0] - center[0]) * pixels_per_meter + width as f64 / 2.0,
+                        height as f64 / 2.0 - (p[1] - center[1]) * pixels_per_meter,
+                    ]
+                }),
+                [1.0; 3],
+            ),
+            Projection::Perspective { tan_half_fov, .. } => {
+                let aspect = width as f64 / height as f64;
+                (
+                    tri.points.map(|p| {
+                        let d = -p[2];
+                        [
+                            (p[0] / (d * tan_half_fov * aspect) + 1.0) * width as f64 / 2.0,
+                            (1.0 - p[1] / (d * tan_half_fov)) * height as f64 / 2.0,
+                        ]
+                    }),
+                    tri.points.map(|p| 1.0 / -p[2]),
+                )
+            }
+        };
         let area = (proj[1][0] - proj[0][0]) * (proj[2][1] - proj[0][1])
             - (proj[1][1] - proj[0][1]) * (proj[2][0] - proj[0][0]);
         if area == 0.0 || !area.is_finite() {
@@ -836,14 +1027,30 @@ pub fn render_meshes_ortho(
                 if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
                     continue;
                 }
-                let z = w0 * tri.points[0][2] + w1 * tri.points[1][2] + w2 * tri.points[2][2];
+                // Depth: orto z (maior vence); perspectiva 1/d
+                // linear na tela (maior = mais perto vence).
+                let z = match projection {
+                    Projection::Ortho { .. } => {
+                        w0 * tri.points[0][2] + w1 * tri.points[1][2] + w2 * tri.points[2][2]
+                    }
+                    Projection::Perspective { .. } => {
+                        w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2]
+                    }
+                };
                 let pixel = row as usize * width + col as usize;
                 if z <= depth[pixel] {
                     continue;
                 }
+                // Pesos perspective-correct (orto: inv_depth=1).
+                let denom = w0 * inv_depth[0] + w1 * inv_depth[1] + w2 * inv_depth[2];
+                let (c0, c1, c2) = (
+                    w0 * inv_depth[0] / denom,
+                    w1 * inv_depth[1] / denom,
+                    w2 * inv_depth[2] / denom,
+                );
                 let normal = add(
-                    add(scale(tri.normals[0], w0), scale(tri.normals[1], w1)),
-                    scale(tri.normals[2], w2),
+                    add(scale(tri.normals[0], c0), scale(tri.normals[1], c1)),
+                    scale(tri.normals[2], c2),
                 );
                 let uv = tri.uvs.map(|uvs| {
                     // Derivadas UV por pixel via gradientes baricêntricos
@@ -858,28 +1065,41 @@ pub fn render_meshes_ortho(
                             (proj[0][0] - proj[2][0]) / area,
                         ],
                     ];
+                    // UV perspective-correct: A/B com A=sum(w*uv/d),
+                    // B=sum(w/d); derivada pelo quociente.
+                    let a = [
+                        w0 * uvs[0][0] * inv_depth[0]
+                            + w1 * uvs[1][0] * inv_depth[1]
+                            + w2 * uvs[2][0] * inv_depth[2],
+                        w0 * uvs[0][1] * inv_depth[0]
+                            + w1 * uvs[1][1] * inv_depth[1]
+                            + w2 * uvs[2][1] * inv_depth[2],
+                    ];
+                    let b = denom;
                     let deriv = |axis: usize| {
+                        let da = [
+                            grad[0][axis] * (uvs[0][0] * inv_depth[0] - uvs[2][0] * inv_depth[2])
+                                + grad[1][axis]
+                                    * (uvs[1][0] * inv_depth[1] - uvs[2][0] * inv_depth[2]),
+                            grad[0][axis] * (uvs[0][1] * inv_depth[0] - uvs[2][1] * inv_depth[2])
+                                + grad[1][axis]
+                                    * (uvs[1][1] * inv_depth[1] - uvs[2][1] * inv_depth[2]),
+                        ];
+                        let db = grad[0][axis] * (inv_depth[0] - inv_depth[2])
+                            + grad[1][axis] * (inv_depth[1] - inv_depth[2]);
                         [
-                            grad[0][axis] * (uvs[0][0] - uvs[2][0])
-                                + grad[1][axis] * (uvs[1][0] - uvs[2][0]),
-                            grad[0][axis] * (uvs[0][1] - uvs[2][1])
-                                + grad[1][axis] * (uvs[1][1] - uvs[2][1]),
+                            (da[0] * b - a[0] * db) / (b * b),
+                            (da[1] * b - a[1] * db) / (b * b),
                         ]
                     };
-                    (
-                        [
-                            w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0],
-                            w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1],
-                        ],
-                        [deriv(0), deriv(1)],
-                    )
+                    ([a[0] / b, a[1] / b], [deriv(0), deriv(1)])
                 });
                 let tangent = tri.tangents.map(|tangents| {
                     let mut out = [0.0; 4];
                     for (axis, value) in out.iter_mut().enumerate() {
-                        *value = w0 * tangents[0][axis]
-                            + w1 * tangents[1][axis]
-                            + w2 * tangents[2][axis];
+                        *value = c0 * tangents[0][axis]
+                            + c1 * tangents[1][axis]
+                            + c2 * tangents[2][axis];
                     }
                     out
                 });
@@ -922,8 +1142,8 @@ pub fn render_meshes_ortho(
 
     Ok(MeshRender {
         frame: Rgba8Frame {
-            width: view.width,
-            height: view.height,
+            width: width_px,
+            height: height_px,
             pixels,
         },
         triangles_drawn: drawn,

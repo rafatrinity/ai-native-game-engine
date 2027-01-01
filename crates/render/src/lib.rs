@@ -40,7 +40,7 @@
 //! Fatia 1 da #127: raster CPU de malhas glTF importadas com PBR por
 //! fatores ([`render_meshes_ortho`]) — o consumidor gráfico do
 //! `engine-assets` no tier CPU, base da integração vertical até o
-//! player. Textura declarada gera warning explícito, sem amostragem.
+//! player. Perspectiva CPU na fatia 4 da #139 ([`render_meshes_perspective`]).
 //!
 //! Fatia da #48: produtor CPU dos passes de debug
 //! ([`rasterize_debug_ortho`], color/albedo/normal/depth com depth
@@ -55,8 +55,8 @@ pub mod raster;
 pub mod vulkan;
 
 pub use mesh::{
-    render_meshes_ortho, MeshDraw, MeshRender, MeshRenderError, MeshView, MAX_MESH_PIXELS,
-    MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
+    render_meshes_ortho, render_meshes_perspective, MeshDraw, MeshPerspectiveView, MeshRender,
+    MeshRenderError, MeshView, MAX_MESH_PIXELS, MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
 };
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
