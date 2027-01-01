@@ -13,7 +13,7 @@ stack:
 
 verify:
   command: cargo test --workspace --locked
-  # Os 8 checks required do ruleset protect-main, na ordem do
+  # Os 9 checks required do ruleset protect-main, na ordem do
   # ruleset. Nome exato do check-run, incluindo maiúsculas.
   required_checks:
     - policy-and-scope
@@ -24,6 +24,7 @@ verify:
     - schema-fixtures
     - golden-hashes
     - coverage
+    - arm64-golden
 
 process:
   cross_family_review: required

@@ -26,10 +26,16 @@
 //!   pode ser reusada como nova — a janela de retry segura é o TTL. Só
 //!   respostas de sucesso são registradas. Após reinício, repetir um patch
 //!   já aplicado falha com `SCENE_REVISION_CONFLICT`.
-//! - Single-writer explícito: escritas são serializadas dentro do processo
-//!   pelo mutex do registro (espera limitada pelo deadline da chamada). Não
-//!   há lock entre processos; rodar duas instâncias sobre o mesmo projeto
-//!   não é suportado nesta fatia.
+//! - Single-writer explícito em dois níveis: dentro do processo, o mutex
+//!   do registro serializa as escritas; entre processos, `scene_patch` e
+//!   `export_build` adquirem o lock exclusivo inter-processo
+//!   `.engine.lock` na raiz do projeto (flock via std, sem dependência
+//!   nova) cobrindo leitura→escrita, com espera limitada pelo deadline
+//!   da chamada. Lock ocupado até o deadline é `SCENE_PROJECT_LOCKED`
+//!   (`retryable: true`) sem gravar nada; symlink no caminho do lock é
+//!   recusado fail-closed. O registro de idempotência continua por
+//!   processo (acima): repetir em outro processo um patch já aplicado
+//!   conflita na revisão, nunca reaplica.
 //! - A escrita exige contenção: o diretório alvo é canonicalizado, precisa
 //!   estar dentro da raiz do projeto e nenhum componente do caminho pode
 //!   ser symlink; a checagem repete imediatamente antes do `rename`.
@@ -57,6 +63,10 @@ use super::{hash_project, io_error, load_project, project_root, Clock, Deadline,
 const REVISION_KEY: &str = "engine:revision";
 const REVISION_POINTER: &str = "/extensions/engine:revision";
 const STATE_FILE: &str = ".engine-state.json";
+/// Arquivo do lock exclusivo inter-processo do projeto (issue #7).
+/// Fora do IR e do `ir_hash`, como o estado lateral; o conteúdo é
+/// irrelevante — o lock é o flock do descritor aberto.
+const LOCK_FILE: &str = ".engine.lock";
 /// Teto de revisão: 2^53 − 1, maior inteiro representável com exatidão em
 /// JSON/JavaScript. Acima disso a revisão é inválida, não apenas improvável.
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
@@ -779,6 +789,97 @@ fn write_state_atomic(root: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     write_atomic(root, STATE_FILE, bytes)
 }
 
+/// Lock exclusivo inter-processo do projeto, segurado pelo descritor
+/// aberto até o fim da chamada (drop libera, inclusive em panic/erro).
+pub(super) struct ProjectLock {
+    _file: fs::File,
+}
+
+fn project_locked(retryable: bool, message: String, suggestion: &str) -> ToolError {
+    let mut error =
+        ToolError::new("SCENE_PROJECT_LOCKED", message, Some(suggestion)).file(LOCK_FILE);
+    error.retryable = retryable;
+    error
+}
+
+/// Adquire `.engine.lock` na raiz do projeto esperando só até o
+/// deadline da chamada. Symlink/FIFO/dispositivo no caminho são
+/// recusados (em Unix a abertura usa `O_NOFOLLOW`, sem janela
+/// check-then-open; fora de Unix a checagem de symlink é prévia).
+pub(super) fn acquire_project_lock(
+    root: &Path,
+    deadline: &Deadline,
+) -> Result<ProjectLock, ToolError> {
+    let path = root.join(LOCK_FILE);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if !metadata.is_file() {
+            return Err(project_locked(
+                false,
+                format!(
+                    "{LOCK_FILE} deve ser um arquivo regular; symlink, FIFO e dispositivo são recusados."
+                ),
+                "Substitua o caminho por um arquivo regular ou remova-o.",
+            ));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(STATE_OPEN_FLAGS);
+    }
+    let file = options.open(&path).map_err(|error| {
+        project_locked(
+            false,
+            format!("Não foi possível abrir {LOCK_FILE}: {error}"),
+            "Verifique permissões da raiz do projeto e se o caminho é um arquivo regular.",
+        )
+    })?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(project_locked(
+            false,
+            format!("{LOCK_FILE} deve ser um arquivo regular."),
+            "Substitua o caminho por um arquivo regular ou remova-o.",
+        ));
+    }
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(ProjectLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return Err(project_locked(
+                        true,
+                        "Outro processo detém o lock de escrita do projeto e o deadline da chamada venceu esperando.".to_owned(),
+                        "Repita a chamada; se persistir, verifique outra instância do servidor sobre o mesmo projeto.",
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(project_locked(
+                    false,
+                    format!("Falha ao travar {LOCK_FILE}: {error}"),
+                    "Verifique o filesystem do projeto (flock precisa de suporte local).",
+                ));
+            }
+        }
+    }
+}
+
 pub(super) fn scene_patch(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let key = text(request, "idempotency_key")?;
     with_idempotency(key, request, deadline, || execute(request, deadline))
@@ -834,6 +935,9 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     deadline.check()?;
     let project_path = text(request, "project_path")?;
     let scene_id = text(request, "scene_id")?;
+    // Lock inter-processo antes da leitura: revisão/hash conferidos e
+    // escrita acontecem sob o mesmo lock (sem janela entre processos).
+    let _project_lock = acquire_project_lock(&project_root(project_path)?, deadline)?;
     let mut loaded = load_project(project_path, deadline)?;
     let scene_path = loaded
         .project
@@ -1177,6 +1281,48 @@ mod tests {
             assert_eq!(error["code"], code, "{error}");
             assert_eq!(fixture.read(), SCENE);
         }
+    }
+
+    #[test]
+    fn project_lock_excludes_second_holder_until_deadline() {
+        let fixture = Fixture::new();
+        let root = PathBuf::from(&fixture.dir);
+        let deadline = Deadline::from_request(&json!({"timeout_ms": 5_000}));
+        let first = acquire_project_lock(&root, &deadline);
+        assert!(first.is_ok(), "primeiro lock deveria travar");
+        // Segundo detentor (outro descritor, como outro processo)
+        // espera só até o deadline curto e falha retryable.
+        let short = Deadline::from_request(&json!({"timeout_ms": 30}));
+        let second = acquire_project_lock(&root, &short);
+        assert!(
+            second.is_err(),
+            "segundo lock não pode travar sob o primeiro"
+        );
+        if let Err(error) = second {
+            assert_eq!(&*error.code, "SCENE_PROJECT_LOCKED");
+            assert!(error.retryable);
+        }
+        drop(first);
+        assert!(
+            acquire_project_lock(&root, &deadline).is_ok(),
+            "após liberar, o lock volta a travar"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_lock_is_refused_fail_closed() {
+        let fixture = Fixture::new();
+        let root = PathBuf::from(&fixture.dir);
+        assert!(fs::write(root.join("alvo.lock"), b"").is_ok());
+        assert!(
+            std::os::unix::fs::symlink("alvo.lock", root.join(LOCK_FILE)).is_ok(),
+            "symlink do lock deveria ser criado"
+        );
+        let response = patch(fixture.request("lock-symlink", 0, move_hero(1.0)));
+        assert_eq!(response["code"], "SCENE_PROJECT_LOCKED", "{response}");
+        assert_eq!(response["retryable"], false, "{response}");
+        assert_eq!(fixture.validate()["revision"], 0);
     }
 
     #[test]

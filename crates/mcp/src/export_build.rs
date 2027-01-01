@@ -33,7 +33,7 @@ use engine_ir::{DocumentKind, Severity};
 use serde_json::{json, Value};
 
 use super::render_capture::{write_artifact_pair, ArtifactDestination, ArtifactWrite};
-use super::{io_error, load_project, Clock, Deadline, ToolError};
+use super::{io_error, load_project, project_root, Clock, Deadline, ToolError};
 
 /// Nome fixo do pacote ao lado do executável do jogo.
 const GAME_PAK_NAME: &str = "game.pak";
@@ -231,6 +231,10 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         )
         .pointer("/output_path"));
     }
+    // Mesmo lock inter-processo do `scene_patch`: o export lê um
+    // retrato consistente e nunca concorre com uma escrita em curso.
+    let _project_lock =
+        super::scene_patch::acquire_project_lock(&project_root(project_path)?, deadline)?;
     let loaded = load_project(project_path, deadline)?;
     deadline.check()?;
 

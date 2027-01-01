@@ -46,6 +46,15 @@ ferramentas do contrato v1 estão implementadas e expostas.
   `idempotency_key`. Repetir a mesma chave com o mesmo payload devolve o
   resultado original sem reaplicar; mesma chave com payload diferente é
   `INTERNAL_IDEMPOTENCY_KEY_REUSE` (`retryable: false`).
+- **Lock inter-processo:** `scene_patch` e `export_build` adquirem o
+  lock exclusivo `.engine.lock` na raiz do projeto (flock via std, sem
+  dependência nova) cobrindo leitura→escrita, com espera limitada pelo
+  deadline da chamada. Ocupado até o deadline é `SCENE_PROJECT_LOCKED`
+  (`retryable: true`) sem gravar nada; symlink/FIFO/dispositivo no
+  caminho do lock é recusado fail-closed. Duas instâncias do servidor
+  sobre o mesmo projeto são seguras para essas escritas; o registro de
+  idempotência continua por processo (repetir em outro processo um
+  patch já aplicado conflita na revisão, nunca reaplica).
 - **Leituras** (`project_validate`, `scene_get`, `entity_list`,
   `shader_check`, `physics_step`, `regression_diff`) não mutam o projeto
   e podem rodar em paralelo. Escritas no mesmo projeto são serializadas
@@ -154,16 +163,17 @@ convenções que ele não expressa são estas, registradas na #91:
   do compilador têm tetos próprios (SPIR-V 16 MiB, reflexão 4 MiB)
   com diagnóstico estruturado acima deles.
 - **Modelo de ameaça (mutação concorrente):** o servidor local é
-  single-writer sem lock entre processos (ver limites do servidor
-  local). Mutação concorrente do workspace durante uma chamada — outro
+  single-writer; o lock inter-processo cobre `scene_patch`/
+  `export_build`, não esta leitura. Mutação concorrente do workspace
+  durante uma chamada — outro
   processo trocando arquivo ou criando symlink entre a validação do
   caminho e a leitura/compilação (janela TOCTOU) — está **fora do
   modelo de ameaça**: as garantias de contenção/sem-symlink valem para
   o estado do projeto estável durante a chamada, como nas demais
-  leituras e na escrita do `scene_patch`. Quem roda outro processo
-  mutando o projeto em paralelo assume essa janela; fechá-la exigiria
-  lock inter-processo ou abertura por descritor com `openat2`, decisão
-  de arquitetura própria, não desta fatia.
+  leituras. Quem roda outro processo mutando o projeto em paralelo
+  assume essa janela; fechá-la para leituras exigiria lock
+  compartilhado ou abertura por descritor com `openat2`, decisão de
+  arquitetura própria, não desta fatia.
 
 ## Captura de render (`render_capture`, issue #91 fatia 2; debug #48)
 
@@ -272,14 +282,15 @@ ele não expressa são estas:
   sincroniza nem renomeia, e o temporário é removido; só `sync_all` e
   `rename` são unidades não-interrompíveis.
 - **Modelo de ameaça (mutação concorrente):** o mesmo do
-  `shader_check`/`scene_patch`: servidor local single-writer sem lock
-  entre processos; outro processo trocando diretório/arquivo por
+  `shader_check`: servidor local single-writer e esta escrita de
+  artefato fora do lock inter-processo de `scene_patch`/`export_build`;
+  outro processo trocando diretório/arquivo por
   symlink entre a validação do destino e o `rename` (janela TOCTOU)
   está **fora do modelo de ameaça**. As garantias de
   contenção/sem-symlink valem para o estado do projeto estável
   durante a chamada, com revalidação imediatamente antes do `rename`;
-  fechá-la exigiria lock inter-processo ou `openat2`, decisão de
-  arquitetura própria, não desta fatia.
+  fechá-la exigiria estender o lock a esta ferramenta ou `openat2`,
+  decisão de arquitetura própria, não desta fatia.
 
 
 ## Diff de regressão visual (`regression_diff`, issue #91 fatia 3)
@@ -370,8 +381,8 @@ são estas:
   um frame (limitado pelos tetos de pixels) é unidade
   não-interrompível, com checkpoint antes.
 - **Modelo de ameaça (mutação concorrente):** o mesmo do
-  `shader_check`/`render_capture`: servidor local single-writer sem
-  lock entre processos; outro processo trocando diretório/arquivo
+  `shader_check`/`render_capture`: servidor local single-writer, sem
+  lock para esta leitura; outro processo trocando diretório/arquivo
   por symlink entre a validação do ref e a leitura (janela TOCTOU)
   está **fora do modelo de ameaça**. As garantias de
   contenção/sem-symlink valem para o estado do projeto estável
@@ -544,8 +555,10 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
 - Idempotência de `scene_patch`: teto de 1_024 entradas (evicção da mais
   antiga) e TTL de 1 h desde a aplicação. A janela de retry segura é o
   TTL; depois de expirar/evictar, a chave pode ser reusada como nova.
-- Single-writer: escritas são serializadas dentro do processo; não há
-  lock entre processos. A escrita exige contenção na raiz do projeto e
+- Single-writer: escritas são serializadas dentro do processo e, para
+  `scene_patch`/`export_build`, entre processos pelo lock
+  `.engine.lock` (ver Atomicidade). A escrita exige contenção na raiz
+  do projeto e
   recusa symlink em qualquer componente do caminho
   (`SCENE_WRITE_PATH_UNSAFE`).
 - Leituras de cena: `scene_get` até 1.000 entidades, `entity_list`

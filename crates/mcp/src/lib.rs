@@ -6,8 +6,9 @@
 //! da request ou teto interno de 30 s) checado cooperativamente no scan, no
 //! despacho e a cada tick da simulação. Estourar o deadline cancela o
 //! trabalho com `INTERNAL_TIMEOUT`, não só a resposta. O servidor é
-//! single-writer: escritas são serializadas neste processo (ver
-//! `scene_patch`); não há lock entre processos. Cada chamada de ferramenta
+//! single-writer: escritas são serializadas neste processo e, para
+//! `scene_patch`/`export_build`, entre processos pelo lock
+//! `.engine.lock` na raiz do projeto (ver `scene_patch`). Cada chamada
 //! gera uma linha de log JSON em `stderr` (ferramenta, duração, ok/erro, id
 //! de correlação, sem payload); `stdout` carrega só JSON-RPC.
 use std::collections::BTreeMap;
