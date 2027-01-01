@@ -115,7 +115,9 @@ confundem:
 3. **Suporte real do dispositivo**: `DeviceTextureSupport` é declarado
    pelo chamador a partir da consulta à API gráfica. BC7 não é
    universal; `Ktx2Texture::plan` escolhe BC7 → ASTC 4×4 → ETC2 RGBA →
-   RGBA8 (fallback só com opt-in explícito) e reprova com
+   RGBA8 (`VK_FORMAT_R8G8B8A8_UNORM/SRGB` = 37/43; fallback só com
+   opt-in explícito — 44/50 são BGRA8, canais trocados, e só sobem
+   direto com suporte BGRA8 declarado) e reprova com
    `ASSET_KTX2_DEVICE_UNSUPPORTED` quando nenhum alvo serve. `VkFormat`
    armazenado sem suporte no dispositivo também reprova, e `VkFormat`
    fora da tabela de suporte conhecida reprova fail-closed — nunca

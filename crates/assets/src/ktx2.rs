@@ -42,9 +42,14 @@ pub const VK_FORMAT_ETC2_RGBA_UNORM: u32 = 151;
 /// `VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK`.
 pub const VK_FORMAT_ETC2_RGBA_SRGB: u32 = 152;
 /// `VK_FORMAT_R8G8B8A8_UNORM`.
-pub const VK_FORMAT_RGBA8_UNORM: u32 = 44;
+pub const VK_FORMAT_RGBA8_UNORM: u32 = 37;
 /// `VK_FORMAT_R8G8B8A8_SRGB`.
-pub const VK_FORMAT_RGBA8_SRGB: u32 = 50;
+pub const VK_FORMAT_RGBA8_SRGB: u32 = 43;
+/// `VK_FORMAT_B8G8R8A8_UNORM` (canais trocados vs RGBA8: nunca é o
+/// alvo RGBA8 do fallback).
+pub const VK_FORMAT_BGRA8_UNORM: u32 = 44;
+/// `VK_FORMAT_B8G8R8A8_SRGB`.
+pub const VK_FORMAT_BGRA8_SRGB: u32 = 50;
 
 const HEADER_LEN: usize = 80;
 const LEVEL_INDEX_ENTRY: usize = 24;
@@ -127,6 +132,9 @@ pub struct DeviceTextureSupport {
     pub astc_4x4: bool,
     /// ETC2 RGBA.
     pub etc2_rgba: bool,
+    /// BGRA8 armazenado sobe direto (suporte declarado, nunca presumido).
+    #[serde(default)]
+    pub bgra8: bool,
     /// Aceita decodificar para RGBA8 sem compressão quando nenhum
     /// formato comprimido serve (custo de memória explícito, opt-in).
     pub allow_rgba8_fallback: bool,
@@ -225,8 +233,11 @@ fn known_block(format: u32) -> Option<(u32, u32, u64)> {
         | VK_FORMAT_ETC2_RGBA_SRGB => Some((4, 4, 16)),
         // BC1/BC4/ETC2 RGB: bloco 4×4 de 8 bytes.
         131 | 132 | 133 | 134 | 139 | 140 | 147 | 148 => Some((4, 4, 8)),
-        // RGBA8: sem bloco, 4 bytes por texel.
-        VK_FORMAT_RGBA8_UNORM | VK_FORMAT_RGBA8_SRGB => Some((1, 1, 4)),
+        // RGBA8/BGRA8: sem bloco, 4 bytes por texel.
+        VK_FORMAT_RGBA8_UNORM
+        | VK_FORMAT_RGBA8_SRGB
+        | VK_FORMAT_BGRA8_UNORM
+        | VK_FORMAT_BGRA8_SRGB => Some((1, 1, 4)),
         _ => None,
     }
 }
@@ -251,7 +262,8 @@ fn format_expects_srgb(format: u32) -> Option<bool> {
         | 150
         | VK_FORMAT_ETC2_RGBA_SRGB
         | VK_FORMAT_ASTC_4X4_SRGB
-        | VK_FORMAT_RGBA8_SRGB => Some(true),
+        | VK_FORMAT_RGBA8_SRGB
+        | VK_FORMAT_BGRA8_SRGB => Some(true),
         // ASTC demais tamanhos: UNORM ímpar, _SRGB par (157..=186).
         159..=186 => Some(format % 2 == 0),
         // UNORM/SNORM/float conhecidos (incl. BC6H HDR): linear.
@@ -273,7 +285,8 @@ fn format_expects_srgb(format: u32) -> Option<bool> {
         | 155
         | 156
         | VK_FORMAT_ASTC_4X4_UNORM
-        | VK_FORMAT_RGBA8_UNORM => Some(false),
+        | VK_FORMAT_RGBA8_UNORM
+        | VK_FORMAT_BGRA8_UNORM => Some(false),
         _ => None,
     }
 }
@@ -693,8 +706,8 @@ impl Ktx2Texture {
                 "ASSET_KTX2_DEVICE_UNSUPPORTED",
                 source_path,
                 format!(
-                    "{what} sem alvo suportado (bc7={}, astc={}, etc2={}, rgba8_fallback={})",
-                    support.bc7, support.astc_4x4, support.etc2_rgba,
+                    "{what} sem alvo suportado (bc7={}, astc={}, etc2={}, bgra8={}, rgba8_fallback={})",
+                    support.bc7, support.astc_4x4, support.etc2_rgba, support.bgra8,
                     support.allow_rgba8_fallback
                 ),
                 "Transcodifique no build para um formato do dispositivo ou autorize o fallback RGBA8.",
@@ -720,6 +733,7 @@ impl Ktx2Texture {
                     VK_FORMAT_ASTC_4X4_UNORM | VK_FORMAT_ASTC_4X4_SRGB => support.astc_4x4,
                     VK_FORMAT_ETC2_RGBA_UNORM | VK_FORMAT_ETC2_RGBA_SRGB => support.etc2_rgba,
                     VK_FORMAT_RGBA8_UNORM | VK_FORMAT_RGBA8_SRGB => true,
+                    VK_FORMAT_BGRA8_UNORM | VK_FORMAT_BGRA8_SRGB => support.bgra8,
                     // Formato fora da tabela de suporte conhecida:
                     // fail-closed. Sem saber o que o formato é, não
                     // presumimos suporte do dispositivo nem capacidade

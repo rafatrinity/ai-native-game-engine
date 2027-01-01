@@ -3,7 +3,8 @@
 
 use engine_assets::ktx2::{
     DeviceTextureSupport, Ktx2Storage, Ktx2Texture, Supercompression, TranscodeTarget,
-    VK_FORMAT_BC7_SRGB, VK_FORMAT_RGBA8_SRGB,
+    VK_FORMAT_BC7_SRGB, VK_FORMAT_BGRA8_SRGB, VK_FORMAT_BGRA8_UNORM, VK_FORMAT_RGBA8_SRGB,
+    VK_FORMAT_RGBA8_UNORM,
 };
 
 /// `expect`/`unwrap` são negados pelos lints do workspace, inclusive
@@ -309,6 +310,7 @@ fn vk_format_desconhecido_reprova_no_plano_fail_closed() {
                 bc7: true,
                 astc_4x4: true,
                 etc2_rgba: true,
+                bgra8: true,
                 allow_rgba8_fallback: true,
             },
         )
@@ -460,7 +462,7 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
     }
 
     // Formatos conhecidos e dimensões especiais válidos.
-    for (format, level) in [(137u32, 64usize), (131, 32), (44, 256)] {
+    for (format, level) in [(137u32, 64usize), (131, 32), (37, 256), (44, 256)] {
         let bytes = build_ktx2(format, 0, 0, false, &vec![1u8; level]);
         Ktx2Texture::parse("t.ktx2", &bytes).must();
     }
@@ -489,6 +491,7 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
         bc7,
         astc_4x4: astc,
         etc2_rgba: etc2,
+        bgra8: false,
         allow_rgba8_fallback: rgba,
     };
     assert_eq!(
@@ -526,20 +529,38 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
             .target_vk_format(),
         152
     );
+    // IDs VkFormat: RGBA8 = 37/43; 44/50 são BGRA8 (canais trocados),
+    // nunca o alvo do fallback RGBA8.
+    assert_eq!(
+        (
+            VK_FORMAT_RGBA8_UNORM,
+            VK_FORMAT_RGBA8_SRGB,
+            VK_FORMAT_BGRA8_UNORM,
+            VK_FORMAT_BGRA8_SRGB
+        ),
+        (37, 43, 44, 50)
+    );
     assert_eq!(
         etc1s(false)
             .plan("t", support(false, false, false, true))
             .must()
             .target_vk_format(),
-        44
+        37
+    );
+    assert_eq!(
+        etc1s(true)
+            .plan("t", support(false, false, false, true))
+            .must()
+            .target_vk_format(),
+        43
     );
     // VkFormat armazenado direto (ASTC/ETC2/RGBA8) e fallback de BC7.
     for (format, sup) in [
         (158u32, support(false, true, false, false)),
         (152, support(false, false, true, false)),
-        (50, support(false, false, false, false)),
+        (43, support(false, false, false, false)),
     ] {
-        let level = if format == 50 { 256 } else { 64 };
+        let level = if format == 43 { 256 } else { 64 };
         let texture =
             Ktx2Texture::parse("t.ktx2", &build_ktx2(format, 0, 0, true, &vec![1u8; level])).must();
         let plan = texture.plan("t", sup).must();
@@ -550,6 +571,26 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
     let plan = texture.plan("t", support(false, true, false, true)).must();
     assert_eq!(plan.target, TranscodeTarget::Rgba8);
     assert!(plan.requires_transcode);
+
+    // BGRA8 armazenado (44/50): direto só com suporte declarado;
+    // sem ele, fallback RGBA8 opt-in (43) ou reprova — nunca sobe
+    // como se fosse RGBA8.
+    let bgra = Ktx2Texture::parse("t.ktx2", &build_ktx2(50, 0, 0, true, &vec![1u8; 256])).must();
+    let plan = bgra
+        .plan(
+            "t",
+            DeviceTextureSupport {
+                bgra8: true,
+                ..Default::default()
+            },
+        )
+        .must();
+    assert_eq!(plan.target, TranscodeTarget::DirectVulkan(50));
+    assert_eq!(plan.target_vk_format(), VK_FORMAT_BGRA8_SRGB);
+    assert!(bgra.plan("t", support(false, false, false, false)).is_err());
+    let plan = bgra.plan("t", support(false, false, false, true)).must();
+    assert_eq!(plan.target, TranscodeTarget::Rgba8);
+    assert_eq!(plan.target_vk_format(), 43);
 }
 
 #[test]
@@ -584,8 +625,10 @@ fn transferencia_hdr_e_inconsistencia_vkformat_dfd_reprovam() {
         (157, true, 64),          // ASTC_UNORM × sRGB
         (152, false, 64),         // ETC2_SRGB × linear
         (151, true, 64),          // ETC2_UNORM × sRGB
-        (50, false, 256),         // RGBA8_SRGB × linear
-        (44, true, 256),          // RGBA8_UNORM × sRGB
+        (43, false, 256),         // RGBA8_SRGB × linear
+        (37, true, 256),          // RGBA8_UNORM × sRGB
+        (50, false, 256),         // BGRA8_SRGB × linear
+        (44, true, 256),          // BGRA8_UNORM × sRGB
         (143, true, 64),          // BC6H float × sRGB
         (160, false, 64),         // ASTC 5×4 _SRGB × linear
     ] {
@@ -600,6 +643,8 @@ fn transferencia_hdr_e_inconsistencia_vkformat_dfd_reprovam() {
     for (format, srgb, level) in [
         (145u32, false, 64usize),
         (146, true, 64),
+        (37, false, 256),
+        (43, true, 256),
         (44, false, 256),
         (50, true, 256),
         (143, false, 64),
