@@ -327,4 +327,10 @@ versão pinada, registra versão e checksums no step summary e roda
 `SLANGC_REAL_REQUIRED=1`. Qualquer etapa que falhar reprova o job; o
 fake determinístico continua restrito aos testes unitários/integração
 declarados. Sem `SLANGC_REAL_REQUIRED=1`, o teste real é no-op
-declarado (não finge cobertura).
+declarado (não finge cobertura). O teste `real_slangc_same_input_bit_identical_spirv`
+(`crates/shaders/tests/real_determinism.rs`, rodado pelo mesmo job)
+compila a fixture duas vezes, em diretórios de trabalho distintos e
+sem cache, e exige
+SPIR-V bit-idêntico (bytes, `spirv_hash`, bindings e proveniência) —
+é a prova em CI do critério de determinismo da #10 com a toolchain
+real pinada, não com o fake.
