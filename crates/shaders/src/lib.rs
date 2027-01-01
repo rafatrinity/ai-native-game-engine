@@ -3178,13 +3178,16 @@ mod tests {
         ));
     }
 
-    /// Integrado, simulando a janela que a revisão apontou: a
-    /// conferência pré-spawn passa, mas a tentativa só retorna sucesso
-    /// depois do deadline (preempção conferência→syscall). Não dá para
-    /// impedir a syscall tardia em userspace; o contrato é descartar
-    /// o retry tardio e devolver o ETXTBSY anterior. A tentativa
-    /// injetada dorme além do orçamento antes de "spawnar", o que
-    /// reproduz deterministicamente o retorno pós-deadline.
+    /// Simulação da janela que a revisão apontou: a conferência
+    /// pré-spawn passa, mas a tentativa só retorna sucesso depois do
+    /// deadline (preempção conferência→syscall). Não dá para impedir
+    /// a syscall tardia em userspace; o contrato é descartar o retry
+    /// tardio e devolver o ETXTBSY anterior. A tentativa injetada
+    /// dorme além do orçamento antes de "spawnar", o que reproduz
+    /// deterministicamente o retorno pós-deadline. Isto prova só a
+    /// recusa e a invocação do descarte — que o descarte mata/colhe
+    /// um processo real é provado em
+    /// `etxtbsy_late_real_process_is_killed_and_reaped`.
     #[cfg(unix)]
     #[test]
     fn etxtbsy_retry_spawned_after_deadline_is_discarded() {
@@ -3228,6 +3231,140 @@ mod tests {
         );
         assert!(matches!(result, Ok(2)), "retry a tempo devia suceder");
         assert_eq!(discarded, 0);
+    }
+
+    /// Processo real tardio (Unix): a segunda tentativa só spawna
+    /// depois do deadline e o filho comprovadamente executou
+    /// (marcador `started` + heartbeat de um descendente em segundo
+    /// plano) antes de o loop devolver o controle — ou seja, o
+    /// descarte recebe um processo vivo, não um inteiro simulado. O
+    /// descarte é o mesmo do chamador de produção
+    /// (`kill_process_tree` + `wait_bounded`): a árvore inteira
+    /// morre (grupo inexistente na sonda, heartbeat parado,
+    /// marcador `finished` nunca aparece) e o líder é colhido
+    /// (`try_wait` com status), com o ETXTBSY anterior como
+    /// resultado. Efeitos anteriores ao descarte podem ter ocorrido
+    /// — é o limite best-effort documentado, não garantia de
+    /// não-execução.
+    #[cfg(unix)]
+    #[test]
+    fn etxtbsy_late_real_process_is_killed_and_reaped() {
+        use super::{group_probe, kill_process_tree, GroupProbe, TreeKill};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "engine-shaders-etxtbsy-late-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let script = dir.join("late-fake");
+        let started = dir.join("started");
+        let heartbeat = dir.join("heartbeat");
+        let finished = dir.join("finished");
+        // Líder marca execução, deixa descendente escrevendo
+        // heartbeat no mesmo grupo e dorme muito além do teste:
+        // matar só o líder não basta para o heartbeat parar.
+        let body = "#!/bin/sh\n\
+                    echo started > \"$1\"\n\
+                    ( while :; do echo tick >> \"$2\"; sleep 0.05; done ) &\n\
+                    sleep 30\n\
+                    echo finished > \"$3\"\n";
+        assert!(std::fs::write(&script, body).is_ok());
+        assert!(std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).is_ok());
+
+        let mut attempts = 0;
+        let mut discarded = 0;
+        let mut late_pid = 0;
+        let mut tree_confirmed = false;
+        let mut reaped = false;
+        let result = spawn_with_etxtbsy_retry(
+            std::time::Instant::now(),
+            Duration::from_millis(120),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(std::io::Error::from_raw_os_error(26));
+                }
+                // "Preemptida" até depois do deadline, então spawna
+                // de verdade, em grupo próprio como em produção.
+                std::thread::sleep(Duration::from_millis(200));
+                let mut child = std::process::Command::new(&script)
+                    .arg(&started)
+                    .arg(&heartbeat)
+                    .arg(&finished)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .process_group(0)
+                    .spawn()?;
+                // Só devolve com execução comprovada: sem isto o
+                // descarte poderia matar o filho antes de ele rodar
+                // e o teste não provaria nada sobre processo vivo.
+                let wait_start = std::time::Instant::now();
+                loop {
+                    let beating = std::fs::metadata(&heartbeat)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                    if started.is_file() && beating {
+                        break;
+                    }
+                    if wait_start.elapsed() >= Duration::from_secs(5) {
+                        let _ = kill_process_tree(&mut child);
+                        wait_bounded(&mut child, Duration::from_secs(2));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "processo tardio não marcou execução",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(child)
+            },
+            |mut late| {
+                discarded += 1;
+                late_pid = late.id();
+                tree_confirmed = matches!(kill_process_tree(&mut late), TreeKill::Confirmed);
+                wait_bounded(&mut late, Duration::from_secs(2));
+                reaped = matches!(late.try_wait(), Ok(Some(_)));
+            },
+        );
+
+        assert!(
+            matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
+            "retry tardio real devia ser recusado com o ETXTBSY anterior"
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(discarded, 1, "processo tardio devia ser descartado");
+        assert!(started.is_file(), "processo tardio devia ter executado");
+        assert!(
+            tree_confirmed,
+            "kill_process_tree devia confirmar a morte do grupo"
+        );
+        assert!(reaped, "wait_bounded devia colher o líder tardio");
+        let real_kill = pick_kill(&KILL_CANDIDATES, |c| c.is_file());
+        assert!(real_kill.is_some(), "kill real deve existir");
+        if let Some(real_kill) = real_kill {
+            assert!(
+                matches!(group_probe(real_kill, late_pid), GroupProbe::Gone),
+                "grupo do processo tardio devia estar inexistente"
+            );
+        }
+        // Descendente morto junto: heartbeat não cresce mais e o
+        // marcador de conclusão nunca aparece.
+        let beats_before = std::fs::metadata(&heartbeat).map(|m| m.len()).unwrap_or(0);
+        assert!(beats_before > 0, "heartbeat devia ter batido");
+        std::thread::sleep(Duration::from_millis(250));
+        let beats_after = std::fs::metadata(&heartbeat).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            beats_after, beats_before,
+            "descendente do processo tardio seguiu escrevendo após o descarte"
+        );
+        assert!(
+            !finished.exists(),
+            "processo tardio não devia ter concluído"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ETXTBSY (#116): executável aberto para escrita falha o `exec`
