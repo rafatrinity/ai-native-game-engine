@@ -24,7 +24,15 @@
     },
     "simulation_result_hash": {
       "$ref": "common.schema.json#/$defs/irHash",
-      "description": "Hash composto versionado da execução (ADR 0010): mundo + ir_hash + cena + rotações + parâmetros (seed, dt, ticks solicitado e simulado, substeps, gravidade)."
+      "description": "Hash composto versionado da execução (ADR 0010): mundo + ir_hash + cena + rotações + parâmetros (seed, dt, ticks solicitado e simulado, substeps, gravidade). Com script na cena, composto simulation-result-v2 acrescenta identidade do artefato (script_module/script_hash) e inputs canônicos."
+    },
+    "script_module": {
+      "type": "string",
+      "description": "Módulo WASM executado na simulação (componente script da cena), presente só quando a cena referencia script."
+    },
+    "script_hash": {
+      "$ref": "common.schema.json#/$defs/irHash",
+      "description": "sha256 dos bytes do módulo WASM executado; identidade do artefato no composto simulation-result-v2 (ADR 0010)."
     },
     "ticks_simulated": {
       "type": "integer",
