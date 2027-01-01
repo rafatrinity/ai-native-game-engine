@@ -743,3 +743,34 @@ fn uncompressed_byte_length_supercomprimido_e_o_esperado() {
     put64(&mut bytes, 96, 256);
     Ktx2Texture::parse("t.ktx2", &bytes).must();
 }
+
+#[test]
+fn sgd_com_overflow_de_offset_reprova_sem_panic() {
+    // SGD adversarial: sgd_offset + sgd_length estoura u64. A faixa
+    // nao pode dar panic (debug) nem wrap silencioso (release)
+    // escapando da deteccao de sobreposicao; reprova fail-closed
+    // com ASSET_KTX2_INVALID_GLOBAL_DATA.
+    for (offset, length) in [
+        (u64::MAX - 10, 32u64),
+        (u64::MAX, 1),
+        (u64::MAX, u64::MAX),
+        (164, u64::MAX),
+        (u64::MAX / 2 + 1, u64::MAX / 2 + 1),
+    ] {
+        let mut bytes = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+        put64(&mut bytes, 64, offset);
+        put64(&mut bytes, 72, length);
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()),
+            "BasisLZ sgd offset={offset} length={length}: {:?}",
+            codes(&bytes)
+        );
+    }
+    // SGD presente fora de BasisLZ com overflow: mesmo fail-closed.
+    let mut bytes = build_ktx2_full(146, 0, 0, true, &[5u8; 64], true);
+    put64(&mut bytes, 64, u64::MAX - 10);
+    put64(&mut bytes, 72, 32);
+    assert!(codes(&bytes).contains(&"ASSET_KTX2_INVALID_GLOBAL_DATA".to_string()));
+    // SGD valido continua parseando (sem regressao do caminho feliz).
+    Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, true, &[3u8; 64])).must();
+}

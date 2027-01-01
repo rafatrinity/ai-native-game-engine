@@ -552,7 +552,11 @@ impl Ktx2Texture {
         };
         match supercompression {
             Some(Supercompression::BasisLz) => {
-                if sgd_length == 0 || sgd_offset.saturating_add(sgd_length) > file_len {
+                if sgd_length == 0
+                    || sgd_offset
+                        .checked_add(sgd_length)
+                        .is_none_or(|end| end > file_len)
+                {
                     push(
                         "ASSET_KTX2_INVALID_GLOBAL_DATA",
                         "BasisLZ sem dados globais (SGD) válidos".into(),
@@ -598,7 +602,14 @@ impl Ktx2Texture {
                 ranges.push((kvd_offset, kvd_offset + kvd_length, "KVD".into()));
             }
             if sgd_length > 0 {
-                ranges.push((sgd_offset, sgd_offset + sgd_length, "SGD".into()));
+                // checked_add: offset+comprimento hostis estouram
+                // u64 — panic em debug, wrap em release escapando da
+                // sobreposição. Overflow já foi diagnosticado acima
+                // (INVALID_GLOBAL_DATA) e o parse reprova; a faixa só
+                // entra quando o fim é representável.
+                if let Some(sgd_end) = sgd_offset.checked_add(sgd_length) {
+                    ranges.push((sgd_offset, sgd_end, "SGD".into()));
+                }
             }
             for level in 0..present_levels {
                 let at = HEADER_LEN + level * LEVEL_INDEX_ENTRY;
