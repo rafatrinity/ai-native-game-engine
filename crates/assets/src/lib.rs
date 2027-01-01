@@ -2767,16 +2767,19 @@ fn decode_primitive(
 
     let tangents = match attribute_accessor(primitive, "TANGENT") {
         Some(accessor_index) => {
-            // glTF 2.0: TANGENT é VEC4 float ou byte/short normalized.
+            // glTF 2.0 base: TANGENT é somente VEC4 float. BYTE/SHORT
+            // normalized só são autorizados por KHR_mesh_quantization,
+            // extensão não suportada (extensionsRequired reprova acima).
             let valid_shape = matches!(
                 accessor_shape(prepared, accessor_index),
-                Some(("VEC4", 5126, false) | ("VEC4", 5120 | 5122, true))
+                Some(("VEC4", 5126, false))
             );
             if !valid_shape {
                 return Err(invalid(
                     "ASSET_INVALID_GEOMETRY",
                     format!("{pointer}/attributes/TANGENT"),
-                    "TANGENT deve ser VEC4 float ou byte/short normalized".into(),
+                    "TANGENT deve ser VEC4 float (quantizado exige KHR_mesh_quantization, não suportada)"
+                        .into(),
                 ));
             }
             let raw = read_accessor_f32(
@@ -2796,8 +2799,7 @@ fn decode_primitive(
                 let tangent = [value[0], value[1], value[2], value[3]];
                 let xyz_len2 = tangent[..3].iter().map(|c| c * c).sum::<f32>();
                 // glTF 2.0: handedness é exatamente +1 ou -1, sem
-                // tolerância — byte/short normalized -128/-32768 já
-                // chegam clampados a -1.0 pela leitura do accessor.
+                // tolerância.
                 if !tangent.iter().all(|c| c.is_finite())
                     || xyz_len2 <= 0.0
                     || !(tangent[3] == 1.0 || tangent[3] == -1.0)
