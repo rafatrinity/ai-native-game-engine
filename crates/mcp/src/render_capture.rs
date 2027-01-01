@@ -2252,7 +2252,7 @@ mod tests {
         // Fatia 5 da #141: color é o frame PBR da malha real.
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
-        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"perspective","fov_deg":60.0,"near":0.1,"far":100.0,"main":true}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[4.0,4.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"perspective","fov_deg":60.0,"near":0.1,"far":100.0,"main":true}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[4.0,4.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]},{"id":"hero2","transform":{"position":[2.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
         let first = fixture.capture(json!({})).unwrap_or(Value::Null);
         let second = fixture.capture(json!({})).unwrap_or(Value::Null);
