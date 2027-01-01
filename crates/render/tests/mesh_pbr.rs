@@ -7,8 +7,9 @@ use engine_assets::{
     Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
-    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective, MeshDraw,
-    MeshLight, MeshLightKind, MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
+    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
+    render_meshes_perspective_with_lights, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView,
+    MeshRenderError, MeshView, OrthoView,
 };
 use engine_scene::Transform;
 
@@ -1228,4 +1229,67 @@ fn luzes_cena_directional_point_spot_e_invalidas() {
     let mut bad = shadow;
     bad.intensity = f64::NAN;
     assert!(render_meshes_ortho_with_lights(&[draw], view(), &[bad]).is_err());
+}
+
+#[test]
+fn luzes_invalidas_e_perspectiva() {
+    let asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    let base = MeshLight {
+        kind: MeshLightKind::Point,
+        position: [0.0, 0.0, 2.0],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        cast_shadow: false,
+    };
+    for bad in [
+        MeshLight {
+            color: [-1.0, 0.0, 0.0],
+            ..base
+        },
+        MeshLight {
+            range: Some(0.0),
+            ..base
+        },
+        MeshLight {
+            angle_deg: Some(0.0),
+            kind: MeshLightKind::Spot,
+            ..base
+        },
+        MeshLight {
+            direction: [0.0; 3],
+            kind: MeshLightKind::Directional,
+            ..base
+        },
+        MeshLight {
+            position: [f64::INFINITY, 0.0, 0.0],
+            ..base
+        },
+    ] {
+        assert!(render_meshes_ortho_with_lights(&[draw], view(), &[bad]).is_err());
+    }
+    assert!(render_meshes_ortho_with_lights(&[draw], view(), &vec![base; 65]).is_err());
+    let coincident = MeshLight {
+        position: [0.0, 0.0, 0.0],
+        ..base
+    };
+    assert!(render_meshes_ortho_with_lights(&[draw], view(), &[coincident]).is_ok());
+    let persp = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 10.0,
+        camera_position: [0.0, 0.0, 2.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let lit = render_meshes_perspective_with_lights(&[draw], persp, &[base])
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(center_pixel(&lit.frame)[0] > 100);
 }
