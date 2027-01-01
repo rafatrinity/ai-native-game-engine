@@ -1123,16 +1123,26 @@ fn recv_bounded(rx: &mpsc::Receiver<Vec<u8>>, budget: Duration) -> Option<Vec<u8
 /// pipes — tem deadline. No estouro (ou em erro de `try_wait`) a árvore
 /// inteira é morta, para descendente nenhum segurar pipe nem seguir
 /// rodando além do teto.
-/// Espera antes de retentar spawn após ETXTBSY: nunca além do restante
-/// do orçamento; `None` quando o orçamento acabou (erro definitivo).
+/// Espera antes de retentar spawn após ETXTBSY: só se o próximo spawn
+/// ainda nasce estritamente antes do deadline. Backoff maior ou igual
+/// ao restante é `None` (erro definitivo) — dormir o restante inteiro
+/// só acordaria no limite para spawnar com o orçamento esgotado.
 /// Função pura para o teto ser provado sem depender de relógio de parede
 /// (sleep/escalonamento sob contenção estouram qualquer margem fixa).
 fn etxtbsy_retry_wait(backoff: Duration, remaining: Duration) -> Option<Duration> {
-    if remaining.is_zero() {
-        None
+    if backoff < remaining {
+        Some(backoff)
     } else {
-        Some(backoff.min(remaining))
+        None
     }
+}
+
+/// Deadline de spawn atingido (limite exato conta como esgotado).
+/// Conferido antes de cada novo spawn: overshoot de `sleep` ou o tempo
+/// da tentativa anterior podem cruzar o limite entre a espera planejada
+/// e o retry.
+fn spawn_deadline_reached(deadline: std::time::Instant, now: std::time::Instant) -> bool {
+    now >= deadline
 }
 
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutput, RunError> {
@@ -1151,7 +1161,16 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
     let spawn_start = std::time::Instant::now();
     let spawn_deadline = spawn_start + spawn_budget;
     let mut spawn_backoff = Duration::from_millis(5);
+    let mut last_etxtbsy: Option<std::io::Error> = None;
     let mut child = loop {
+        // Retry só nasce antes do deadline: se a espera (com overshoot
+        // de escalonamento) cruzou o limite, o erro ETXTBSY anterior é
+        // definitivo — nenhum spawn com orçamento esgotado.
+        if spawn_deadline_reached(spawn_deadline, std::time::Instant::now()) {
+            if let Some(e) = last_etxtbsy.take() {
+                return Err(RunError::Spawn(e));
+            }
+        }
         match command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1168,6 +1187,7 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
                 };
                 std::thread::sleep(wait);
                 spawn_backoff = (spawn_backoff * 2).min(Duration::from_millis(100));
+                last_etxtbsy = Some(e);
             }
             Err(e) => return Err(RunError::Spawn(e)),
         }
@@ -2548,10 +2568,10 @@ mod tests {
     use super::{
         compile_with_toolchain, etxtbsy_retry_wait, parse_reflection, pick_kill, read_capped,
         read_output_capped, resolve_path, run_with_timeout, sha256_hex, shader_provenance,
-        spawn_diag, unique_run_dir, validate_bindings, validate_includes, verify_cached,
-        verify_tarball_sha256, wait_bounded, Binding, Budget, RunError, ToolchainIdentity,
-        KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES, MAX_REFLECTION_BYTES,
-        MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256, SLANG_VERSION,
+        spawn_deadline_reached, spawn_diag, unique_run_dir, validate_bindings, validate_includes,
+        verify_cached, verify_tarball_sha256, wait_bounded, Binding, Budget, RunError,
+        ToolchainIdentity, KILL_CANDIDATES, MAX_INCLUDE_FILE_BYTES, MAX_INCLUDE_TOTAL_BYTES,
+        MAX_REFLECTION_BYTES, MAX_SPIRV_BYTES, SLANG_TARBALL_SHA256, SLANG_VERSION,
     };
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -3053,20 +3073,24 @@ mod tests {
         assert!(matches!(result, Err(RunError::Spawn(_))));
     }
 
-    /// Teto da espera ETXTBSY provado sem relógio de parede: backoff
-    /// nominal maior que o restante é cortado no restante (sem o corte,
-    /// orçamento de 120 ms esperaria 5+10+20+40+80=155 ms); restante
-    /// zero encerra o retry. Asserção de parede com margem fixa seria
+    /// Teto da espera ETXTBSY provado sem relógio de parede: só espera
+    /// se o próximo spawn ainda nasce antes do deadline — backoff maior
+    /// ou igual ao restante encerra o retry em vez de dormir até o
+    /// deadline e spawnar com o orçamento já esgotado (sem isso,
+    /// orçamento de 120 ms dormiria 5+10+20+40+45 e tentaria spawnar
+    /// exatamente no limite). Asserção de parede com margem fixa seria
     /// flaky sob contenção do runner.
     #[test]
     fn etxtbsy_retry_wait_never_exceeds_remaining_budget() {
         let ms = Duration::from_millis;
         assert_eq!(etxtbsy_retry_wait(ms(5), ms(120)), Some(ms(5)));
-        assert_eq!(etxtbsy_retry_wait(ms(80), ms(45)), Some(ms(45)));
-        assert_eq!(etxtbsy_retry_wait(ms(100), ms(1)), Some(ms(1)));
+        assert_eq!(etxtbsy_retry_wait(ms(44), ms(45)), Some(ms(44)));
+        assert_eq!(etxtbsy_retry_wait(ms(45), ms(45)), None);
+        assert_eq!(etxtbsy_retry_wait(ms(80), ms(45)), None);
+        assert_eq!(etxtbsy_retry_wait(ms(100), ms(1)), None);
         assert_eq!(etxtbsy_retry_wait(ms(5), Duration::ZERO), None);
-        // Sequência completa do orçamento de 120 ms: soma das esperas
-        // pedidas nunca passa do orçamento.
+        // Sequência completa do orçamento de 120 ms: a última espera
+        // planejada termina estritamente antes do deadline.
         let mut remaining = ms(120);
         let mut backoff = ms(5);
         let mut total = Duration::ZERO;
@@ -3075,7 +3099,29 @@ mod tests {
             remaining -= wait;
             backoff = (backoff * 2).min(ms(100));
         }
-        assert_eq!(total, ms(120));
+        assert_eq!(total, ms(75));
+        assert!(total < ms(120));
+    }
+
+    /// Overshoot de `sleep`/escalonamento pode acordar depois do
+    /// deadline mesmo com espera planejada dentro do orçamento: a
+    /// guarda antes de cada novo spawn barra no limite exato.
+    #[test]
+    fn spawn_deadline_reached_at_exact_limit() {
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        assert!(!spawn_deadline_reached(
+            deadline,
+            start + Duration::from_millis(119)
+        ));
+        assert!(spawn_deadline_reached(
+            deadline,
+            start + Duration::from_millis(120)
+        ));
+        assert!(spawn_deadline_reached(
+            deadline,
+            start + Duration::from_millis(121)
+        ));
     }
 
     /// ETXTBSY (#116): executável aberto para escrita falha o `exec`
