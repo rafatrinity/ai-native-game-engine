@@ -46,9 +46,16 @@ divergente retorna `SHADER_TOOLCHAIN_CHECKSUM` sem executar o binário:
 O spawn do `slangc` (verificação e compilação) retenta por janela
 curta e limitada quando o SO responde ETXTBSY (os error 26,
 executável aberto para escrita — janela transitória típica de `fork`
-concorrente herdando fd de escrita, #116); nenhum retry nasce no
-deadline ou depois dele, e persistindo além do teto da chamada segue
-diagnóstico estruturado. Nenhum outro erro de spawn é retentado.
+concorrente herdando fd de escrita, #116). O deadline do retry é
+**best-effort, sem garantia absoluta**: a espera planejada termina
+antes do limite e o limite é reconferido antes de cada retry, mas
+preempção entre a conferência e a syscall de spawn pode fazer um
+retry começar depois do deadline — janela impossível de fechar em
+userspace. Nesse caso o processo tardio é morto/colhido e o erro
+ETXTBSY anterior é o resultado (nenhum retry tardio segue rodando
+nem produz saída aceita, embora possa ter existido brevemente).
+Persistindo além do teto da chamada segue diagnóstico estruturado.
+Nenhum outro erro de spawn é retentado.
 
 `verify_toolchain_at(path, expected_sha256, timeout)` faz a mesma
 conferência sem cache. `compile_with_toolchain` recebe executável e teto
