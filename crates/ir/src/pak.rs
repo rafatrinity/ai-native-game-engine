@@ -378,10 +378,12 @@ pub fn read_pak(bytes: &[u8]) -> Result<Pak, PakError> {
 /// materiais (`mesh_renderer.material`) e módulos de script
 /// (`script.module`, `.wasm`) referenciados pelas cenas.
 ///
-/// Mesh/textura (`mesh.path`, mapas de material) ficam fora desta fatia:
-/// o player é headless (ticks de runtime) e não rasteriza; empacotar
-/// assets de render é o trabalho do `engine-assets` planejado (M3).
-/// Referência ausente no disco é falha do export, nunca omissão.
+/// Fatia 1 da #127: o mesh do `mesh_renderer` (`mesh.path`) e o mesh
+/// de colisão (`rigid_body.shape.mesh.path`) entram no pacote — o
+/// player importa o glTF e produz frame. Dependências externas do
+/// glTF (`.bin`/imagens declaradas) são resolvidas por quem empacota
+/// (`engine-export`), que conhece o formato. Referência ausente no
+/// disco é falha do export, nunca omissão.
 pub fn referenced_assets(project: &ProjectDocuments) -> BTreeSet<String> {
     let mut referenced = BTreeSet::new();
     for scene in project
@@ -425,6 +427,18 @@ pub fn referenced_assets(project: &ProjectDocuments) -> BTreeSet<String> {
                     Some("mesh_renderer") => {
                         if let Some(material) = component.get("material").and_then(Value::as_str) {
                             referenced.insert(material.to_owned());
+                        }
+                        if let Some(mesh) = component.pointer("/mesh/path").and_then(Value::as_str)
+                        {
+                            referenced.insert(mesh.to_owned());
+                        }
+                    }
+                    Some("rigid_body") => {
+                        if let Some(mesh) = component
+                            .pointer("/shape/mesh/path")
+                            .and_then(Value::as_str)
+                        {
+                            referenced.insert(mesh.to_owned());
                         }
                     }
                     Some("script") => {
@@ -613,12 +627,13 @@ mod tests {
         assert_eq!(
             referenced,
             BTreeSet::from([
+                "assets/hero.gltf".to_owned(),
                 "logic/hero.wasm".to_owned(),
                 "materials/hero.material.json".to_owned(),
                 "scenes/main.scene.json".to_owned(),
                 "scenes/west.scene.json".to_owned(),
             ]),
-            "mesh fica fora desta fatia (player headless)"
+            "mesh entra no pacote desde a fatia 1 da #127 (player renderiza)"
         );
     }
 

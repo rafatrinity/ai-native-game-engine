@@ -1,0 +1,489 @@
+//! Raster CPU de malhas glTF importadas com sombreamento PBR por
+//! fatores (fatia 1 da #127, integração vertical gráfica).
+//!
+//! Consome o [`ImportedAsset`] do `engine-assets` (geometria
+//! triangular e materiais metallic-roughness) com o [`Transform`] da
+//! entidade da cena e produz um frame ortográfico determinístico:
+//! depth test por pixel (câmera em `+z` olhando `-z`, como os passes
+//! de debug), backface culling respeitando `doubleSided`, normais
+//! interpoladas (fallback: normal da face) e sombreamento PBR por
+//! fatores (difuso Lambert escalado por `1 - metallic`, especular GGX
+//! simplificado com `roughness`/`metallic`, emissivo e `alphaMode`
+//! opaque/mask/blend, blend ordenado por profundidade sem escrever
+//! depth). Luz direcional fixa declarada em [`MESH_LIGHT_DIR`].
+//!
+//! Fora desta fatia (explícito, nunca silencioso): amostragem de
+//! texturas — material com textura declarada gera warning em
+//! [`MeshRender::warnings`] e sombreia só pelos fatores —, perspectiva,
+//! sombras e nós do documento glTF (todas as malhas do asset são
+//! desenhadas com o transform da entidade).
+
+use engine_assets::{AlphaMode, ImportedAsset, PbrMaterial};
+use engine_scene::Transform;
+
+use crate::png::MAX_PNG_DIMENSION;
+use crate::raster::{OrthoView, BACKGROUND_RGBA};
+use crate::Rgba8Frame;
+
+/// Direção da luz direcional fixa (da superfície para a luz),
+/// normalizada no uso. Declarada para o frame ser reproduzível e o
+/// sombreamento auditável; luzes da cena entram em fatia seguinte.
+pub const MESH_LIGHT_DIR: [f64; 3] = [-0.45, 0.75, 0.65];
+
+/// Teto de triângulos por frame (protege contra asset hostil forçando
+/// trabalho ilimitado no tier CPU).
+pub const MAX_MESH_TRIANGLES: usize = 2_000_000;
+
+/// Uma malha importada posicionada pelo transform da entidade.
+#[derive(Debug, Clone, Copy)]
+pub struct MeshDraw<'a> {
+    /// Asset importado (todas as malhas/primitivas são desenhadas).
+    pub asset: &'a ImportedAsset,
+    /// Transform local da entidade (`mesh_renderer`).
+    pub transform: Transform,
+}
+
+/// Frame produzido + contagem e warnings explícitos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshRender {
+    /// Frame RGBA8 opaco no tamanho da vista.
+    pub frame: Rgba8Frame,
+    /// Triângulos que passaram no culling e foram rasterizados.
+    pub triangles_drawn: usize,
+    /// Limitações aplicadas (ex.: textura declarada não amostrada).
+    pub warnings: Vec<String>,
+}
+
+/// Falha de render de malha, sem panic e sem frame parcial.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MeshRenderError {
+    /// Dimensões zero/acima do teto ou buffer com overflow.
+    InvalidDimensions {
+        /// Largura pedida.
+        width: u32,
+        /// Altura pedida.
+        height: u32,
+    },
+    /// Escala/centro da vista inválidos.
+    InvalidView,
+    /// Draw inválido (transform/geometria/material fora do contrato).
+    InvalidDraw {
+        /// Índice do draw na entrada.
+        index: usize,
+        /// Motivo factual.
+        reason: String,
+    },
+    /// Triângulos acima de [`MAX_MESH_TRIANGLES`].
+    TooManyTriangles {
+        /// Contagem declarada.
+        count: usize,
+    },
+}
+
+impl std::fmt::Display for MeshRenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDimensions { width, height } => {
+                write!(f, "mesh render: dimensões inválidas {width}x{height}")
+            }
+            Self::InvalidView => write!(f, "mesh render: vista inválida (escala/centro)"),
+            Self::InvalidDraw { index, reason } => {
+                write!(f, "mesh render: draw {index} inválido: {reason}")
+            }
+            Self::TooManyTriangles { count } => {
+                write!(f, "mesh render: {count} triângulos acima do teto")
+            }
+        }
+    }
+}
+impl std::error::Error for MeshRenderError {}
+
+type V3 = [f64; 3];
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn scale(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn normalize(a: V3) -> Option<V3> {
+    let len = dot(a, a).sqrt();
+    if len.is_finite() && len > 0.0 {
+        Some(scale(a, 1.0 / len))
+    } else {
+        None
+    }
+}
+
+/// Rotaciona `v` pelo quaternion `[x, y, z, w]` (normalizado no uso).
+fn rotate(q: [f64; 4], v: V3) -> V3 {
+    let [x, y, z, w] = q;
+    let u = [x, y, z];
+    // v' = v + 2 * cross(u, cross(u, v) + w*v)
+    add(v, scale(cross(u, add(cross(u, v), scale(v, w))), 2.0))
+}
+
+fn transform_point(t: &Transform, p: [f32; 3]) -> V3 {
+    let scaled = [
+        f64::from(p[0]) * t.scale[0],
+        f64::from(p[1]) * t.scale[1],
+        f64::from(p[2]) * t.scale[2],
+    ];
+    add(rotate(t.rotation, scaled), t.position)
+}
+
+fn transform_normal(t: &Transform, n: [f32; 3]) -> V3 {
+    // Escala não-uniforme exigiria inversa-transposta; nesta fatia a
+    // normal é rotacionada e renormalizada (declarado no módulo).
+    let rotated = rotate(
+        t.rotation,
+        [f64::from(n[0]), f64::from(n[1]), f64::from(n[2])],
+    );
+    normalize(rotated).unwrap_or([0.0, 0.0, 1.0])
+}
+
+fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderError> {
+    let invalid = |reason: &str| MeshRenderError::InvalidDraw {
+        index,
+        reason: reason.to_owned(),
+    };
+    let t = &draw.transform;
+    if !t.position.iter().all(|v| v.is_finite())
+        || !t.rotation.iter().all(|v| v.is_finite())
+        || !t.scale.iter().all(|v| v.is_finite() && *v > 0.0)
+    {
+        return Err(invalid("transform não-finito ou escala <= 0"));
+    }
+    let qlen = t.rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !(qlen.is_finite() && qlen > 0.0) {
+        return Err(invalid("quaternion nulo/não-finito"));
+    }
+    let mut triangles = 0usize;
+    for mesh in &draw.asset.meshes {
+        for prim in &mesh.primitives {
+            if prim.indices.len() % 3 != 0 {
+                return Err(invalid("índices não múltiplos de 3"));
+            }
+            if prim.positions.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(invalid("posição não-finita"));
+            }
+            if let Some(normals) = &prim.normals {
+                if normals.len() != prim.positions.len()
+                    || normals.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(invalid("normais divergentes/não-finitas"));
+                }
+            }
+            if prim
+                .indices
+                .iter()
+                .any(|i| (*i as usize) >= prim.positions.len())
+            {
+                return Err(invalid("índice fora das posições"));
+            }
+            if let Some(m) = prim.material {
+                if m >= draw.asset.materials.len() {
+                    return Err(invalid("material fora da lista"));
+                }
+            }
+            triangles += prim.indices.len() / 3;
+        }
+    }
+    for material in &draw.asset.materials {
+        let factors_ok = material.base_color_factor.iter().all(|v| v.is_finite())
+            && material.emissive_factor.iter().all(|v| v.is_finite())
+            && material.metallic_factor.is_finite()
+            && material.roughness_factor.is_finite()
+            && material.alpha_cutoff.is_finite();
+        if !factors_ok {
+            return Err(invalid("fator de material não-finito"));
+        }
+    }
+    Ok(triangles)
+}
+
+fn default_material() -> PbrMaterial {
+    PbrMaterial {
+        name: None,
+        base_color_factor: [1.0, 1.0, 1.0, 1.0],
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        emissive_factor: [0.0, 0.0, 0.0],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+        normal_texture: None,
+        occlusion_texture: None,
+        emissive_texture: None,
+    }
+}
+
+fn has_texture(m: &PbrMaterial) -> bool {
+    m.base_color_texture.is_some()
+        || m.metallic_roughness_texture.is_some()
+        || m.normal_texture.is_some()
+        || m.occlusion_texture.is_some()
+        || m.emissive_texture.is_some()
+}
+
+/// Sombreamento PBR por fatores: devolve RGB linear + alpha.
+fn shade(material: &PbrMaterial, normal: V3, light: V3) -> [f64; 4] {
+    let albedo = [
+        f64::from(material.base_color_factor[0]).clamp(0.0, 1.0),
+        f64::from(material.base_color_factor[1]).clamp(0.0, 1.0),
+        f64::from(material.base_color_factor[2]).clamp(0.0, 1.0),
+    ];
+    let alpha = f64::from(material.base_color_factor[3]).clamp(0.0, 1.0);
+    let metallic = f64::from(material.metallic_factor).clamp(0.0, 1.0);
+    let roughness = f64::from(material.roughness_factor).clamp(0.05, 1.0);
+    let n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
+    let view = [0.0, 0.0, 1.0];
+    let n_dot_l = dot(n, light).max(0.0);
+    let n_dot_v = dot(n, view).max(0.0);
+    // GGX simplificado (sem termo de geometria completo): D * F com
+    // F0 metallic-roughness padrão do glTF.
+    let half = normalize(add(light, view)).unwrap_or(view);
+    let n_dot_h = dot(n, half).max(0.0);
+    let a2 = (roughness * roughness).powi(2);
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    let distribution = a2 / (std::f64::consts::PI * denom * denom);
+    let mut rgb = [0.0; 3];
+    for (i, out) in rgb.iter_mut().enumerate() {
+        let f0 = 0.04 + (albedo[i] - 0.04) * metallic;
+        let fresnel = f0 + (1.0 - f0) * (1.0 - n_dot_v).powi(5);
+        let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
+        let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l;
+        let ambient = albedo[i] * 0.15 * (1.0 - metallic * 0.5);
+        *out = ambient + diffuse + specular + f64::from(material.emissive_factor[i]).max(0.0);
+    }
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
+
+fn encode_channel(linear: f64) -> u8 {
+    let clamped = linear.clamp(0.0, 1.0);
+    (clamped.powf(1.0 / 2.2) * 255.0).round() as u8
+}
+
+struct Triangle {
+    points: [V3; 3],
+    normals: [V3; 3],
+    material: PbrMaterial,
+    centroid_z: f64,
+}
+
+/// Renderiza os draws na vista ortográfica. Determinístico: mesma
+/// entrada, mesmos bytes (depth test resolve oclusão; empate exato de
+/// `z` mantém o triângulo anterior na ordem de entrada).
+///
+/// # Errors
+/// [`MeshRenderError`] em vista/draw inválido ou teto de triângulos;
+/// nenhum frame parcial é devolvido.
+pub fn render_meshes_ortho(
+    draws: &[MeshDraw<'_>],
+    view: OrthoView,
+) -> Result<MeshRender, MeshRenderError> {
+    if view.width == 0
+        || view.height == 0
+        || view.width > MAX_PNG_DIMENSION
+        || view.height > MAX_PNG_DIMENSION
+    {
+        return Err(MeshRenderError::InvalidDimensions {
+            width: view.width,
+            height: view.height,
+        });
+    }
+    if !view.pixels_per_meter.is_finite()
+        || view.pixels_per_meter <= 0.0
+        || !view.center[0].is_finite()
+        || !view.center[1].is_finite()
+    {
+        return Err(MeshRenderError::InvalidView);
+    }
+    let mut total = 0usize;
+    for (index, draw) in draws.iter().enumerate() {
+        total += validate_draw(index, draw)?;
+        if total > MAX_MESH_TRIANGLES {
+            return Err(MeshRenderError::TooManyTriangles { count: total });
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let mut opaque: Vec<Triangle> = Vec::new();
+    let mut blended: Vec<Triangle> = Vec::new();
+    for draw in draws {
+        // Quaternion normalizado uma vez por draw.
+        let qlen = draw
+            .transform
+            .rotation
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>()
+            .sqrt();
+        let mut transform = draw.transform;
+        transform.rotation = transform.rotation.map(|v| v / qlen);
+        for (mi, material) in draw.asset.materials.iter().enumerate() {
+            if has_texture(material) {
+                warnings.push(format!(
+                    "material {mi} declara textura; amostragem fora da fatia 1 da #127, sombreado só pelos fatores"
+                ));
+            }
+        }
+        for mesh in &draw.asset.meshes {
+            for prim in &mesh.primitives {
+                let material = prim
+                    .material
+                    .map_or_else(default_material, |m| draw.asset.materials[m].clone());
+                for tri in prim.indices.as_chunks::<3>().0 {
+                    let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                    let points = idx.map(|i| transform_point(&transform, prim.positions[i]));
+                    let face = cross(sub(points[1], points[0]), sub(points[2], points[0]));
+                    let face_normal = normalize(face).unwrap_or([0.0, 0.0, 0.0]);
+                    // Câmera em +z: frente é normal com z > 0.
+                    if face_normal[2] <= 0.0 && !material.double_sided {
+                        continue;
+                    }
+                    let flip = face_normal[2] < 0.0;
+                    let normals = idx.map(|i| {
+                        let n = prim
+                            .normals
+                            .as_ref()
+                            .map_or(face_normal, |ns| transform_normal(&transform, ns[i]));
+                        if flip {
+                            scale(n, -1.0)
+                        } else {
+                            n
+                        }
+                    });
+                    let centroid_z = (points[0][2] + points[1][2] + points[2][2]) / 3.0;
+                    let triangle = Triangle {
+                        points,
+                        normals,
+                        material: material.clone(),
+                        centroid_z,
+                    };
+                    if material.alpha_mode == AlphaMode::Blend {
+                        blended.push(triangle);
+                    } else {
+                        opaque.push(triangle);
+                    }
+                }
+            }
+        }
+    }
+    // Blend de trás para frente (menor z primeiro); ordem estável.
+    blended.sort_by(|a, b| a.centroid_z.total_cmp(&b.centroid_z));
+
+    let (width, height) = (view.width as usize, view.height as usize);
+    let mut pixels = vec![0u8; width * height * 4];
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&BACKGROUND_RGBA);
+    }
+    let mut depth = vec![f64::NEG_INFINITY; width * height];
+    let light = normalize(MESH_LIGHT_DIR).unwrap_or([0.0, 0.0, 1.0]);
+    let mut drawn = 0usize;
+
+    let rasterize = |tri: &Triangle, write_depth: bool, pixels: &mut [u8], depth: &mut [f64]| {
+        // Projeção ortográfica: mundo -> pixel (y para cima).
+        let proj = tri.points.map(|p| {
+            [
+                (p[0] - view.center[0]) * view.pixels_per_meter + width as f64 / 2.0,
+                height as f64 / 2.0 - (p[1] - view.center[1]) * view.pixels_per_meter,
+            ]
+        });
+        let area = (proj[1][0] - proj[0][0]) * (proj[2][1] - proj[0][1])
+            - (proj[1][1] - proj[0][1]) * (proj[2][0] - proj[0][0]);
+        if area == 0.0 || !area.is_finite() {
+            return;
+        }
+        let min_x = proj.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let max_x = proj.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = proj.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let max_y = proj.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        let x0 = (min_x.floor() as i64).clamp(0, width as i64 - 1);
+        let x1 = (max_x.ceil() as i64).clamp(0, width as i64 - 1);
+        let y0 = (min_y.floor() as i64).clamp(0, height as i64 - 1);
+        let y1 = (max_y.ceil() as i64).clamp(0, height as i64 - 1);
+        for row in y0..=y1 {
+            for col in x0..=x1 {
+                let (px, py) = (col as f64 + 0.5, row as f64 + 0.5);
+                let w0 = ((proj[1][0] - px) * (proj[2][1] - py)
+                    - (proj[1][1] - py) * (proj[2][0] - px))
+                    / area;
+                let w1 = ((proj[2][0] - px) * (proj[0][1] - py)
+                    - (proj[2][1] - py) * (proj[0][0] - px))
+                    / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let z = w0 * tri.points[0][2] + w1 * tri.points[1][2] + w2 * tri.points[2][2];
+                let pixel = row as usize * width + col as usize;
+                if z <= depth[pixel] {
+                    continue;
+                }
+                let normal = add(
+                    add(scale(tri.normals[0], w0), scale(tri.normals[1], w1)),
+                    scale(tri.normals[2], w2),
+                );
+                let rgba = shade(&tri.material, normal, light);
+                if tri.material.alpha_mode == AlphaMode::Mask
+                    && rgba[3] < f64::from(tri.material.alpha_cutoff)
+                {
+                    continue;
+                }
+                if write_depth {
+                    depth[pixel] = z;
+                }
+                let i = pixel * 4;
+                if tri.material.alpha_mode == AlphaMode::Blend {
+                    let a = rgba[3];
+                    for (c, channel) in rgba.iter().take(3).enumerate() {
+                        let src = encode_channel(*channel) as f64;
+                        let dst = f64::from(pixels[i + c]);
+                        pixels[i + c] = (src * a + dst * (1.0 - a)).round() as u8;
+                    }
+                    pixels[i + 3] = 255;
+                } else {
+                    pixels[i] = encode_channel(rgba[0]);
+                    pixels[i + 1] = encode_channel(rgba[1]);
+                    pixels[i + 2] = encode_channel(rgba[2]);
+                    pixels[i + 3] = 255;
+                }
+            }
+        }
+    };
+
+    for tri in &opaque {
+        rasterize(tri, true, &mut pixels, &mut depth);
+        drawn += 1;
+    }
+    for tri in &blended {
+        rasterize(tri, false, &mut pixels, &mut depth);
+        drawn += 1;
+    }
+
+    Ok(MeshRender {
+        frame: Rgba8Frame {
+            width: view.width,
+            height: view.height,
+            pixels,
+        },
+        triangles_drawn: drawn,
+        warnings,
+    })
+}

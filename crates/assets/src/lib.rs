@@ -2511,6 +2511,51 @@ pub fn declared_external_uris(document_bytes: &[u8]) -> Result<BTreeSet<String>,
     Ok(uris)
 }
 
+/// Paths relativos ao projeto das dependências externas declaradas de
+/// um glTF em `mesh_path` (buffers + imagens), resolvidos relativos ao
+/// diretório do mesh e normalizados (`.`/`..` internos). Dependência
+/// que escapa da raiz do projeto reprova com diagnóstico — quem
+/// empacota (export/MCP) nunca omite nem segue para fora (#127).
+pub fn declared_dependency_paths(
+    mesh_path: &str,
+    document_bytes: &[u8],
+) -> Result<BTreeSet<String>, Vec<Diagnostic>> {
+    let uris = declared_external_uris(document_bytes)?;
+    let dir: Vec<&str> = mesh_path
+        .rsplit_once('/')
+        .map_or_else(Vec::new, |(dir, _)| dir.split('/').collect());
+    let mut paths = BTreeSet::new();
+    for uri in uris {
+        let mut parts: Vec<&str> = dir.clone();
+        let mut escaped = false;
+        for segment in uri.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        escaped = true;
+                    }
+                }
+                other => parts.push(other),
+            }
+        }
+        if escaped || parts.is_empty() {
+            return Err(vec![Diagnostic {
+                code: "ASSET_DEPENDENCY_ESCAPES_PROJECT".into(),
+                severity: Severity::Error,
+                message: format!("Dependência '{uri}' de '{mesh_path}' escapa da raiz do projeto."),
+                file: Some(mesh_path.to_owned()),
+                line: None,
+                json_pointer: None,
+                suggestion: Some("Mantenha buffers/imagens dentro do projeto.".into()),
+                retryable: false,
+            }]);
+        }
+        paths.insert(parts.join("/"));
+    }
+    Ok(paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

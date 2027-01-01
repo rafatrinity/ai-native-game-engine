@@ -1,6 +1,6 @@
 //! Player standalone do jogo exportado (`engine-player`).
 //!
-//! Uso: `engine-player [game.pak] [--ticks N] [--seed S]`
+//! Uso: `engine-player [game.pak] [--ticks N] [--seed S] [--frame out.png]`
 //!
 //! Sem argumento de caminho, lê `game.pak` ao lado do executável — é
 //! assim que o binário do jogo exportado roda fora do workspace, sem
@@ -18,6 +18,7 @@ struct Args {
     pak_path: Option<PathBuf>,
     ticks: u64,
     seed: Option<u64>,
+    frame_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -25,6 +26,7 @@ fn parse_args() -> Result<Args, String> {
         pak_path: None,
         ticks: DEFAULT_TICKS,
         seed: None,
+        frame_path: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -43,8 +45,18 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| format!("--seed inválido: {value}"))?,
                 );
             }
+            "--frame" => {
+                let value = iter.next().ok_or("--frame exige um caminho")?;
+                if args.frame_path.is_some() {
+                    return Err(format!("--frame duplicado: {value}"));
+                }
+                args.frame_path = Some(PathBuf::from(value));
+            }
             "--help" | "-h" => {
-                return Err("uso: engine-player [game.pak] [--ticks N] [--seed S]".to_owned());
+                return Err(
+                    "uso: engine-player [game.pak] [--ticks N] [--seed S] [--frame out.png]"
+                        .to_owned(),
+                );
             }
             other if other.starts_with('-') => {
                 return Err(format!("argumento desconhecido: {other}"));
@@ -109,6 +121,22 @@ fn main() -> ExitCode {
                 println!("script={module}");
             }
             println!("state_hash={}", report.state_hash);
+            println!("frame_hash={}", report.frame_hash);
+            println!(
+                "frame_size={}x{}",
+                report.frame_size[0], report.frame_size[1]
+            );
+            println!("rendered_meshes={}", report.rendered_meshes);
+            if let Some(frame_path) = &args.frame_path {
+                if let Err(error) = std::fs::write(frame_path, &report.frame_png) {
+                    eprintln!(
+                        "EXPORT_PLAYER_FRAME_WRITE_FAILED: {}: {error}",
+                        frame_path.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                println!("frame={}", frame_path.display());
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

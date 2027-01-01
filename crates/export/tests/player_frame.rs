@@ -1,0 +1,174 @@
+//! Fatia 1 da #127: integração vertical gráfica executável — projeto
+//! com `mesh_renderer` → export empacota glTF + dependência externa →
+//! player importa do `.pak`, renderiza PBR CPU e reporta o frame.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use engine_export::export_project;
+use engine_export::player::run_pak;
+use engine_ir::pak::write_pak;
+
+static NONCE: AtomicU64 = AtomicU64::new(0);
+
+const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\ndefault_seed = 42\n";
+const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0,"main":true}]},{"id":"ground","transform":{"position":[0.0,-2.0,0.0]},"components":[{"type":"rigid_body","body_type":"static","shape":{"kind":"box","size":[10.0,1.0,1.0]}}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+const MATERIAL: &str = r#"{"schema_version":1,"material":{"id":"hero","name":"Hero"},"shading_model":"pbr_metallic_roughness","base_color":[1.0,0.0,0.0,1.0],"metallic":0.0,"roughness":0.9}"#;
+
+/// Quad 1x1 no plano XY, normais +z, índices u16.
+fn quad_bin() -> Vec<u8> {
+    let mut buffer = Vec::new();
+    for position in [
+        [-0.5f32, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ] {
+        for component in position {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    for _ in 0..4 {
+        for component in [0.0f32, 0.0, 1.0] {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    for index in [0u16, 1, 2, 0, 2, 3] {
+        buffer.extend_from_slice(&index.to_le_bytes());
+    }
+    buffer
+}
+
+fn quad_gltf(bin_len: usize) -> String {
+    format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.0,0.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}}}],"buffers":[{{"byteLength":{bin_len},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#
+    )
+}
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn fixture() -> Fixture {
+    let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "engine-player-frame-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    for dir in ["scenes", "materials", "assets"] {
+        fs::create_dir_all(root.join(dir)).unwrap_or_else(|_| std::process::abort());
+    }
+    fs::write(root.join("project.toml"), MANIFEST).unwrap_or_else(|_| std::process::abort());
+    fs::write(root.join("scenes/main.scene.json"), SCENE).unwrap_or_else(|_| std::process::abort());
+    fs::write(root.join("materials/hero.material.json"), MATERIAL)
+        .unwrap_or_else(|_| std::process::abort());
+    let bin = quad_bin();
+    fs::write(root.join("assets/hero.gltf"), quad_gltf(bin.len()))
+        .unwrap_or_else(|_| std::process::abort());
+    fs::write(root.join("assets/hero.bin"), bin).unwrap_or_else(|_| std::process::abort());
+    Fixture { root }
+}
+
+#[test]
+fn export_packs_gltf_and_dependency_and_player_renders_frame() {
+    let fixture = fixture();
+    let player = fixture.root.join("fake-player");
+    fs::write(&player, b"PLAYER-BYTES").unwrap_or_else(|_| std::process::abort());
+    let output = fixture.root.join("dist/demo");
+    let report =
+        export_project(&fixture.root, &player, &output).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        report.packed_files.contains(&"assets/hero.gltf".to_owned()),
+        "{:?}",
+        report.packed_files
+    );
+    assert!(
+        report.packed_files.contains(&"assets/hero.bin".to_owned()),
+        "dependência externa declarada empacotada: {:?}",
+        report.packed_files
+    );
+
+    let pak_bytes =
+        fs::read(fixture.root.join("dist/game.pak")).unwrap_or_else(|_| std::process::abort());
+    let first = run_pak(&pak_bytes, 60, None).unwrap_or_else(|_| std::process::abort());
+    let second = run_pak(&pak_bytes, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(first.rendered_meshes, 1);
+    assert_eq!(first.frame_size, [320, 180]);
+    assert_eq!(first.frame_hash, second.frame_hash, "frame determinístico");
+    assert!(first.frame_hash.starts_with("sha256:"));
+
+    let frame =
+        engine_render::decode_png(&first.frame_png).unwrap_or_else(|_| std::process::abort());
+    assert_eq!((frame.width, frame.height), (320, 180));
+    let center = ((90 * 320) + 160) * 4;
+    let px = &frame.pixels[center..center + 4];
+    assert!(
+        px[0] > 100 && px[0] > px[1],
+        "quad vermelho no centro: {px:?}"
+    );
+    assert_eq!(&frame.pixels[0..4], &[16, 24, 40, 255], "canto é fundo");
+}
+
+fn manual_pak(scene: &str, extra: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let mut files = vec![
+        ("project.toml".to_owned(), MANIFEST.as_bytes().to_vec()),
+        (
+            "scenes/main.scene.json".to_owned(),
+            scene.as_bytes().to_vec(),
+        ),
+        (
+            "materials/hero.material.json".to_owned(),
+            MATERIAL.as_bytes().to_vec(),
+        ),
+    ];
+    files.extend(
+        extra
+            .into_iter()
+            .map(|(path, content)| (path.to_owned(), content)),
+    );
+    write_pak(&files).unwrap_or_else(|_| std::process::abort())
+}
+
+#[test]
+fn missing_or_invalid_mesh_fails_structured() {
+    // Mesh referenciado ausente no .pak.
+    let pak = manual_pak(SCENE, vec![]);
+    assert_eq!(
+        run_pak(&pak, 60, None).err().map(|e| e.code()),
+        Some("EXPORT_PLAYER_ASSET_MISSING")
+    );
+    // glTF inválido.
+    let pak = manual_pak(SCENE, vec![("assets/hero.gltf", b"nao-e-gltf".to_vec())]);
+    assert_eq!(
+        run_pak(&pak, 60, None).err().map(|e| e.code()),
+        Some("EXPORT_PLAYER_ASSET_INVALID")
+    );
+    // sha256 declarado divergente.
+    let scene = SCENE.replace(
+        r#""mesh":{"path":"assets/hero.gltf"}"#,
+        &format!(
+            r#""mesh":{{"path":"assets/hero.gltf","sha256":"sha256:{}"}}"#,
+            "0".repeat(64)
+        ),
+    );
+    let bin = quad_bin();
+    let pak = manual_pak(
+        &scene,
+        vec![
+            ("assets/hero.gltf", quad_gltf(bin.len()).into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    );
+    assert_eq!(
+        run_pak(&pak, 60, None).err().map(|e| e.code()),
+        Some("EXPORT_PLAYER_ASSET_HASH_MISMATCH")
+    );
+}

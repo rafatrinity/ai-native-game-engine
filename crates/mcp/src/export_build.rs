@@ -239,7 +239,7 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     deadline.check()?;
 
     // Coleta: documentos empacotáveis já varridos + assets
-    // referenciados (cenas/chunks/materiais/scripts). Referência
+    // referenciados (cenas/chunks/materiais/scripts/meshes). Referência
     // ausente falha aqui, antes da validação genérica e de escrever.
     let mut files: BTreeMap<String, Vec<u8>> = loaded
         .raw
@@ -258,6 +258,37 @@ fn execute(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
         if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(referenced) {
             let content = read_referenced_asset(&loaded.root, entry.key())?;
             entry.insert(content);
+        }
+    }
+    // Fatia 1 da #127: dependências declaradas dos glTF empacotados
+    // (.bin/imagens) entram relativas ao mesh, como no export
+    // standalone; ausente/escapando é falha antes de escrever.
+    let meshes: Vec<String> = files
+        .keys()
+        .filter(|path| path.ends_with(".gltf") || path.ends_with(".glb"))
+        .cloned()
+        .collect();
+    for mesh in meshes {
+        deadline.check()?;
+        let bytes = files.get(&mesh).cloned().unwrap_or_default();
+        let dependencies =
+            engine_assets::declared_dependency_paths(&mesh, &bytes).map_err(|diagnostics| {
+                let first = diagnostics.into_iter().next();
+                match first {
+                    Some(d) => ToolError::new(&d.code, &d.message, d.suggestion.as_deref()),
+                    None => ToolError::new(
+                        "ASSET_DEPENDENCY_INVALID",
+                        "Dependência de glTF inválida.",
+                        None,
+                    ),
+                }
+            })?;
+        for dependency in dependencies {
+            deadline.check()?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(dependency) {
+                let content = read_referenced_asset(&loaded.root, entry.key())?;
+                entry.insert(content);
+            }
         }
     }
     // A saída nunca sobrescreve documento/asset do próprio projeto

@@ -1,4 +1,5 @@
-//! Núcleo do player standalone: `.pak` verificado → ticks do runtime.
+//! Núcleo do player standalone: `.pak` verificado → ticks do runtime
+//! + frame gráfico da cena (fatia 1 da #127).
 //!
 //! Sem rede, sem MCP e sem workspace: o player lê só o `game.pak` ao
 //! lado do executável (ou o caminho dado por argumento), verifica os
@@ -14,19 +15,27 @@
 //! seed pode ser sobrescrita por argumento. Nenhum relógio de parede
 //! entra na simulação.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use engine_ir::pak::{read_pak, Pak, PakError};
+use engine_artifact::ArtifactToolchain;
+use engine_assets::{GltfImporter, ImportedAsset};
+use engine_ir::pak::{read_pak, sha256_prefixed, Pak, PakError};
 use engine_ir::{parse_document, DocumentKind};
 use engine_physics::{Vec3, WorldConfig};
+use engine_render::{encode_png, render_meshes_ortho, MeshDraw, OrthoView};
 use engine_runtime::{Runtime, RuntimeError};
-use engine_scene::{Component, Entity, Scene};
+use engine_scene::{Component, Entity, Projection, Scene};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// Ticks rodados pelo player quando nenhum argumento informa outro valor.
 pub const DEFAULT_TICKS: u64 = 60;
 /// Teto de ticks por execução do player (mesmo teto do `physics_step`).
 pub const MAX_TICKS: u64 = 100_000;
+/// Largura do frame gráfico produzido pelo player (fatia 1 da #127).
+pub const FRAME_WIDTH: u32 = 320;
+/// Altura do frame gráfico produzido pelo player (fatia 1 da #127).
+pub const FRAME_HEIGHT: u32 = 180;
 
 /// Resultado de uma execução do player.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +50,15 @@ pub struct PlayerReport {
     pub state_hash: String,
     /// Módulo de script anexado, quando a cena referencia um.
     pub script_module: Option<String>,
-    /// Avisos do runtime (campos do IR sem efeito nesta fatia).
+    /// Hash do frame gráfico (`sha256:<hex>` dos pixels RGBA8).
+    pub frame_hash: String,
+    /// Dimensões do frame gráfico `[largura, altura]`.
+    pub frame_size: [u32; 2],
+    /// Entidades `mesh_renderer` desenhadas no frame.
+    pub rendered_meshes: usize,
+    /// PNG do frame gráfico (para `--frame` do binário).
+    pub frame_png: Vec<u8>,
+    /// Avisos do runtime/render (campos do IR sem efeito nesta fatia).
     pub warnings: Vec<String>,
 }
 
@@ -185,6 +202,239 @@ fn world_config(pak: &Pak, dt: f64, seed: u64) -> Result<WorldConfig, PlayerErro
     Ok(config)
 }
 
+/// Toolchain honesta do importador no player: checksum do executável
+/// do processo (mesma regra do exporter, #49), sem inventar digest.
+fn importer_toolchain() -> Result<ArtifactToolchain, PlayerError> {
+    // Cache por processo: hashear o executável a cada frame é custo
+    // puro; a identidade não muda durante a execução.
+    static CACHE: std::sync::OnceLock<ArtifactToolchain> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return Ok(cached.clone());
+    }
+    let exe = std::env::current_exe().map_err(|e| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_EXE_UNKNOWN",
+            format!("Executável atual ilegível: {e}"),
+        )
+    })?;
+    let bytes = std::fs::read(&exe).map_err(|e| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_EXE_UNKNOWN",
+            format!("Executável atual ilegível: {e}"),
+        )
+    })?;
+    let toolchain = ArtifactToolchain {
+        name: "engine-player".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        checksum: sha256_prefixed(&bytes),
+    };
+    let _ = CACHE.set(toolchain.clone());
+    Ok(toolchain)
+}
+
+/// Normaliza `dir + uri` dentro do pacote; `None` se escapa da raiz.
+fn join_pak_path(dir: &str, uri: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if dir.is_empty() {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    for segment in uri.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Frame gráfico da cena de entrada (fatia 1 da #127): importa os
+/// glTF dos `mesh_renderer` a partir do `.pak` (dependências contidas
+/// no pacote) e rasteriza com PBR por fatores no tier CPU. Mesh
+/// ausente/inválido/hash divergente é erro estruturado, sem frame
+/// parcial. Vista: câmera principal ortográfica da cena quando há;
+/// perspectiva/sem câmera usa vista declarada default com warning.
+fn render_scene_frame(
+    pak: &Pak,
+    entities: &[Entity],
+) -> Result<(String, usize, Vec<u8>, Vec<String>), PlayerError> {
+    let mut warnings = Vec::new();
+    // Vista a partir da câmera principal (ou primeira câmera).
+    let mut center = [0.0, 0.0];
+    let mut pixels_per_meter = 32.0;
+    let camera = entities
+        .iter()
+        .find_map(|entity| {
+            entity
+                .components
+                .iter()
+                .find_map(|component| match component {
+                    Component::Camera {
+                        projection,
+                        ortho_size,
+                        main,
+                        ..
+                    } if *main == Some(true) => Some((entity, *projection, *ortho_size)),
+                    _ => None,
+                })
+        })
+        .or_else(|| {
+            entities.iter().find_map(|entity| {
+                entity
+                    .components
+                    .iter()
+                    .find_map(|component| match component {
+                        Component::Camera {
+                            projection,
+                            ortho_size,
+                            ..
+                        } => Some((entity, *projection, *ortho_size)),
+                        _ => None,
+                    })
+            })
+        });
+    match camera {
+        Some((entity, Projection::Orthographic, ortho_size)) => {
+            center = [entity.transform.position[0], entity.transform.position[1]];
+            if let Some(size) = ortho_size.filter(|s| s.is_finite() && *s > 0.0) {
+                pixels_per_meter = f64::from(FRAME_HEIGHT) / size;
+            }
+        }
+        Some((entity, Projection::Perspective, _)) => {
+            center = [entity.transform.position[0], entity.transform.position[1]];
+            warnings.push(
+                "câmera perspectiva renderizada na vista ortográfica default da fatia 1 da #127"
+                    .to_owned(),
+            );
+        }
+        None => warnings.push(
+            "cena sem câmera; frame na vista ortográfica default da fatia 1 da #127".to_owned(),
+        ),
+    }
+    if entities
+        .iter()
+        .flat_map(|e| e.components.iter())
+        .any(|c| matches!(c, Component::Light { .. }))
+    {
+        warnings.push(
+            "luzes da cena ignoradas nesta fatia; sombreamento usa a luz fixa declarada do render CPU"
+                .to_owned(),
+        );
+    }
+
+    // Importa cada mesh distinto uma vez, contido no pacote.
+    let importer = GltfImporter::new(importer_toolchain()?, "standalone-player");
+    let mut imported: BTreeMap<String, ImportedAsset> = BTreeMap::new();
+    let mut draws: Vec<(String, engine_scene::Transform)> = Vec::new();
+    for entity in entities {
+        for component in &entity.components {
+            let Component::MeshRenderer { mesh, material, .. } = component else {
+                continue;
+            };
+            if pak.get(material).is_none() {
+                return Err(PlayerError::invalid(
+                    "EXPORT_PLAYER_ASSET_MISSING",
+                    format!("Material '{material}' referenciado pela cena ausente no .pak."),
+                ));
+            }
+            if entity.parent.is_some() {
+                warnings.push(format!(
+                    "entidade '{}' tem pai; frame usa só o transform local nesta fatia",
+                    entity.id.as_str()
+                ));
+            }
+            if !imported.contains_key(&mesh.path) {
+                let bytes = pak.get(&mesh.path).ok_or_else(|| {
+                    PlayerError::invalid(
+                        "EXPORT_PLAYER_ASSET_MISSING",
+                        format!(
+                            "Mesh '{}' referenciado pela cena ausente no .pak.",
+                            mesh.path
+                        ),
+                    )
+                })?;
+                if let Some(declared) = &mesh.sha256 {
+                    if sha256_prefixed(bytes) != *declared {
+                        return Err(PlayerError::invalid(
+                            "EXPORT_PLAYER_ASSET_HASH_MISMATCH",
+                            format!("Mesh '{}' diverge do sha256 declarado na cena.", mesh.path),
+                        ));
+                    }
+                }
+                let dir = mesh
+                    .path
+                    .rsplit_once('/')
+                    .map_or("", |(dir, _)| dir)
+                    .to_owned();
+                let resolver = |uri: &str, limit: usize| -> Option<Vec<u8>> {
+                    let path = join_pak_path(&dir, uri)?;
+                    let content = pak.get(&path)?;
+                    // Sentinela limite+1 do contrato do resolver.
+                    Some(content.iter().take(limit + 1).copied().collect())
+                };
+                let asset =
+                    importer
+                        .import(&mesh.path, bytes, &resolver)
+                        .map_err(|diagnostics| {
+                            PlayerError::invalid(
+                                "EXPORT_PLAYER_ASSET_INVALID",
+                                format!(
+                                    "Mesh '{}' inválido: {}",
+                                    mesh.path,
+                                    diagnostics
+                                        .iter()
+                                        .map(|d| format!("{}: {}", d.code, d.message))
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                ),
+                            )
+                        })?;
+                imported.insert(mesh.path.clone(), asset);
+            }
+            draws.push((mesh.path.clone(), entity.transform));
+        }
+    }
+    let mesh_draws: Vec<MeshDraw<'_>> = draws
+        .iter()
+        .map(|(path, transform)| MeshDraw {
+            asset: &imported[path],
+            transform: *transform,
+        })
+        .collect();
+    let rendered = render_meshes_ortho(
+        &mesh_draws,
+        OrthoView {
+            width: FRAME_WIDTH,
+            height: FRAME_HEIGHT,
+            pixels_per_meter,
+            center,
+        },
+    )
+    .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))?;
+    warnings.extend(rendered.warnings);
+    let frame_hash = {
+        let mut hasher = Sha256::new();
+        hasher.update(rendered.frame.pixels.as_slice());
+        let digest = hasher.finalize();
+        let mut hash = String::from("sha256:");
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hash, "{byte:02x}");
+        }
+        hash
+    };
+    let frame_png = encode_png(&rendered.frame)
+        .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))?;
+    Ok((frame_hash, draws.len(), frame_png, warnings))
+}
+
 /// Executa o jogo empacotado: verifica o `.pak`, carrega a cena de
 /// entrada, anexa o script WASM referenciado (no máximo um módulo
 /// distinto por cena nesta fatia — mais de um é erro explícito, nunca
@@ -300,6 +550,7 @@ pub fn run_pak(
     }
 
     let config = world_config(&pak, dt, seed)?;
+    let frame_entities = entities.clone();
     let mut runtime = Runtime::new_with_config(Scene::from_entities(entities), config)?;
     let script_module = script_modules.into_iter().next();
     if let Some(module) = &script_module {
@@ -311,14 +562,21 @@ pub fn run_pak(
         })?;
         runtime.attach_script(wasm)?;
     }
-    let warnings = runtime.warnings().to_vec();
+    let mut warnings = runtime.warnings().to_vec();
     runtime.run(ticks)?;
+    let (frame_hash, rendered_meshes, frame_png, frame_warnings) =
+        render_scene_frame(&pak, &frame_entities)?;
+    warnings.extend(frame_warnings);
     Ok(PlayerReport {
         scene_id: entry_scene.to_owned(),
         seed,
         ticks,
         state_hash: runtime.state_hash(),
         script_module,
+        frame_hash,
+        frame_size: [FRAME_WIDTH, FRAME_HEIGHT],
+        rendered_meshes,
+        frame_png,
         warnings,
     })
 }
@@ -356,6 +614,10 @@ mod tests {
             ticks: 0,
             state_hash: String::new(),
             script_module: None,
+            frame_hash: String::new(),
+            frame_size: [0, 0],
+            rendered_meshes: 0,
+            frame_png: Vec::new(),
             warnings: Vec::new(),
         });
         let first = first.unwrap_or(second.clone());

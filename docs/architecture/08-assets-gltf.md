@@ -152,9 +152,15 @@ dependência deste crate. O `TranscodePlan` é o contrato determinístico
 consumidor executa com o decodificador da plataforma.
 
 ## Limites e próximos passos
-- Integração com o manifesto IR (referenciar o asset importado por
-  `content_hash` na cena) e consumo por render/runtime/export ainda não
-  existem; esta fatia entrega o importador e o cache isolados.
+- Consumo (fatia 1 da #127): o `mesh_renderer` da cena referencia o
+  glTF por path (+ `sha256` opcional conferido pelo player); export e
+  MCP empacotam mesh + dependências externas declaradas
+  (`declared_dependency_paths`, relativas ao mesh, sem escapar do
+  projeto) e o player importa do `.pak` e renderiza PBR por fatores
+  no tier CPU (`engine-render::render_meshes_ortho`), reportando
+  `frame_hash` e PNG via `--frame`. Amostragem de textura/KTX2,
+  perspectiva, sombras, nós do documento e render no MCP são fatias
+  seguintes; textura declarada gera warning explícito no frame.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;
   o formato de identidade já é o do contrato #49, então persistir é
   armazenar `ImportedAsset` + proveniência sob o `artifact_hash`.
