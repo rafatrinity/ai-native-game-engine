@@ -227,7 +227,9 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || tangents.iter().any(|t| {
                         !t.iter().all(|v| v.is_finite())
                             || t[..3].iter().all(|v| *v == 0.0)
-                            || t[3] == 0.0
+                            // glTF 2.0: handedness exatamente ±1, mesmo
+                            // para asset construído direto (sem import).
+                            || !(t[3] == 1.0 || t[3] == -1.0)
                     })
                 {
                     return Err(invalid("tangentes divergentes/inválidas"));

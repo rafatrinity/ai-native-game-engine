@@ -295,12 +295,15 @@ fn tangent_importado_e_invalido_reprova() {
         asset.meshes[0].primitives[0].tangents,
         Some(vec![[1.0, 0.0, 0.0, -1.0]; 3])
     );
-    let err = importer()
-        .import("assets/a.gltf", &make(0.0), &resolver)
-        .err()
-        .unwrap_or_else(|| std::process::abort());
-    assert!(
-        err.iter().any(|d| d.code == "ASSET_INVALID_GEOMETRY"),
-        "{err:?}"
-    );
+    // glTF 2.0: handedness é exatamente ±1 — 0 e frações reprovam.
+    for w in [0.0, 0.5, -0.5] {
+        let err = importer()
+            .import("assets/a.gltf", &make(w), &resolver)
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            err.iter().any(|d| d.code == "ASSET_INVALID_GEOMETRY"),
+            "w={w}: {err:?}"
+        );
+    }
 }

@@ -2795,11 +2795,17 @@ fn decode_primitive(
             for value in &raw {
                 let tangent = [value[0], value[1], value[2], value[3]];
                 let xyz_len2 = tangent[..3].iter().map(|c| c * c).sum::<f32>();
-                if !tangent.iter().all(|c| c.is_finite()) || xyz_len2 <= 0.0 || tangent[3] == 0.0 {
+                // glTF 2.0: handedness é exatamente +1 ou -1, sem
+                // tolerância — byte/short normalized -128/-32768 já
+                // chegam clampados a -1.0 pela leitura do accessor.
+                if !tangent.iter().all(|c| c.is_finite())
+                    || xyz_len2 <= 0.0
+                    || !(tangent[3] == 1.0 || tangent[3] == -1.0)
+                {
                     return Err(invalid(
                         "ASSET_INVALID_GEOMETRY",
                         format!("{pointer}/attributes/TANGENT"),
-                        "tangente não finita, xyz nulo ou handedness w=0".into(),
+                        "tangente não finita, xyz nulo ou handedness w != ±1".into(),
                     ));
                 }
                 tangents.push(tangent);

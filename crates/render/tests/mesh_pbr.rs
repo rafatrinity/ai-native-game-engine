@@ -924,4 +924,22 @@ fn normal_map_perturba_com_tbn_e_handedness() {
     );
     // Determinístico.
     assert_eq!(plus, render(&make(1.0, true)));
+    // Asset construído direto: handedness fora de ±1 reprova na
+    // fronteira do renderer, sem reduzir ao sinal em silêncio.
+    for w in [0.0, 0.5, -0.5] {
+        let asset = make(w, true);
+        let err = render_meshes_ortho(
+            &[MeshDraw {
+                asset: &asset,
+                transform: Transform::default(),
+            }],
+            view(),
+        )
+        .err()
+        .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(err, MeshRenderError::InvalidDraw { .. }),
+            "w={w}: {err:?}"
+        );
+    }
 }
