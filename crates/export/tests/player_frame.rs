@@ -206,7 +206,7 @@ fn camera_perspectiva_e_hierarquia_pai_compoem_frame() {
     let center = ((90 * 320) + 160) * 4;
     assert!(frame.pixels[center] > 100, "quad no centro em perspectiva");
     assert!(
-        report.warnings.iter().any(|w| w.contains("luzes")),
+        !report.warnings.iter().any(|w| w.contains("luzes")),
         "{:?}",
         report.warnings
     );

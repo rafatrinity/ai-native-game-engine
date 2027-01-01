@@ -23,11 +23,11 @@ use engine_ir::pak::{read_pak, sha256_prefixed, Pak, PakError};
 use engine_ir::{parse_document, DocumentKind};
 use engine_physics::{Vec3, WorldConfig};
 use engine_render::{
-    encode_png, render_meshes_ortho, render_meshes_perspective, MeshDraw, MeshPerspectiveView,
-    MeshView, OrthoView,
+    encode_png, render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, MeshDraw,
+    MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView,
 };
 use engine_runtime::{Runtime, RuntimeError};
-use engine_scene::{AffineTransform, Component, Entity, Projection, Scene};
+use engine_scene::{AffineTransform, Component, Entity, LightKind, Projection, Scene};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -350,15 +350,37 @@ fn render_scene_frame(
             "cena sem câmera; frame na vista ortográfica default da fatia 1 da #127".to_owned(),
         ),
     }
-    if entities
-        .iter()
-        .flat_map(|e| e.components.iter())
-        .any(|c| matches!(c, Component::Light { .. }))
-    {
-        warnings.push(
-            "luzes da cena ignoradas nesta fatia; sombreamento usa a luz fixa declarada do render CPU"
-                .to_owned(),
-        );
+    let mut lights = Vec::new();
+    for entity in entities {
+        for component in &entity.components {
+            if let Component::Light {
+                kind,
+                color,
+                intensity,
+                range,
+                angle_deg,
+                cast_shadow,
+            } = component
+            {
+                let world = scene_model
+                    .world_transform(entity.id.as_str())
+                    .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
+                lights.push(MeshLight {
+                    kind: match kind {
+                        LightKind::Directional => MeshLightKind::Directional,
+                        LightKind::Point => MeshLightKind::Point,
+                        LightKind::Spot => MeshLightKind::Spot,
+                    },
+                    position: world.transform_point([0.0; 3]),
+                    direction: world.transform_direction([0.0, 0.0, -1.0]),
+                    color: [color[0], color[1], color[2]],
+                    intensity: *intensity,
+                    range: *range,
+                    angle_deg: *angle_deg,
+                    cast_shadow: cast_shadow.unwrap_or(false),
+                });
+            }
+        }
     }
 
     // Importa cada mesh distinto uma vez, contido no pacote.
@@ -440,7 +462,7 @@ fn render_scene_frame(
         })
         .collect();
     let rendered = match perspective {
-        Some((fov_deg, near, far)) => render_meshes_perspective(
+        Some((fov_deg, near, far)) => render_meshes_perspective_with_lights(
             &mesh_draws,
             MeshPerspectiveView {
                 width: FRAME_WIDTH,
@@ -451,8 +473,9 @@ fn render_scene_frame(
                 camera_position,
                 camera_rotation,
             },
+            &lights,
         ),
-        None => render_meshes_ortho(
+        None => render_meshes_ortho_with_lights(
             &mesh_draws,
             MeshView {
                 view: OrthoView {
@@ -464,6 +487,7 @@ fn render_scene_frame(
                 camera_position,
                 camera_rotation,
             },
+            &lights,
         ),
     }
     .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))?;

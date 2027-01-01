@@ -95,10 +95,11 @@ use engine_ir::pak::is_valid_pak_path;
 use engine_physics::sha256_prefixed;
 use engine_render::{
     encode_png_cancellable, rasterize_debug_ortho_cancellable, rasterize_ortho_cancellable,
-    render_meshes_ortho, render_meshes_perspective, CpuDebugView, MeshDraw, MeshPerspectiveView,
-    MeshView, OrthoView, PngError, RasterError, SnapshotBody, SnapshotBodyKind,
+    render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, CpuDebugView, MeshDraw,
+    MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError,
+    SnapshotBody, SnapshotBodyKind,
 };
-use engine_scene::{AffineTransform, Entity, Scene};
+use engine_scene::{AffineTransform, Component as SceneComponent, Entity, LightKind, Scene};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -1423,7 +1424,46 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         // Corpos: rigid_body+shape, mesma conversão AABB do C1.
         let mut collected: Vec<CollectedBody> = Vec::new();
         let mut mesh_specs: Vec<MeshSpec> = Vec::new();
-        let mut has_light = false;
+        let mut lights: Vec<MeshLight> = Vec::new();
+        for entity in &scene_model.entities {
+            for component in &entity.components {
+                if let SceneComponent::Light {
+                    kind,
+                    color,
+                    intensity,
+                    range,
+                    angle_deg,
+                    cast_shadow,
+                } = component
+                {
+                    let world =
+                        scene_model
+                            .world_transform(entity.id.as_str())
+                            .ok_or_else(|| {
+                                ToolError::new(
+                                    "RENDER_HIERARCHY_INVALID",
+                                    format!("Hierarquia da luz '{}' inválida.", entity.id.as_str()),
+                                    Some("Corrija parent/transform."),
+                                )
+                                .file(scene_path.clone())
+                            })?;
+                    lights.push(MeshLight {
+                        kind: match kind {
+                            LightKind::Directional => MeshLightKind::Directional,
+                            LightKind::Point => MeshLightKind::Point,
+                            LightKind::Spot => MeshLightKind::Spot,
+                        },
+                        position: world.transform_point([0.0; 3]),
+                        direction: world.transform_direction([0.0, 0.0, -1.0]),
+                        color: [color[0], color[1], color[2]],
+                        intensity: *intensity,
+                        range: *range,
+                        angle_deg: *angle_deg,
+                        cast_shadow: cast_shadow.unwrap_or(false),
+                    });
+                }
+            }
+        }
         for (entity_index, entity) in entities.iter().enumerate() {
             deadline.check()?;
             let id = entity.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1431,12 +1471,6 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 .get("components")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
-            if components
-                .iter()
-                .any(|c| c.get("type").and_then(Value::as_str) == Some("light"))
-            {
-                has_light = true;
-            }
             for (component_index, component) in components.iter().enumerate() {
                 if component.get("type").and_then(Value::as_str) != Some("mesh_renderer") {
                     continue;
@@ -1588,17 +1622,6 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         None,
                     ));
                 }
-                if has_light {
-                    diagnostics.push(diagnostic(
-                        "RENDER_MESH_LIGHTS_IGNORED",
-                        "warning",
-                        Some(&scene_path),
-                        None,
-                        "Luzes da cena ignoradas nesta fatia; sombreamento usa a luz fixa declarada do render CPU.".to_owned(),
-                        "Aguarde a fatia de luzes da cena.",
-                        None,
-                    ));
-                }
                 let imported = import_meshes(&loaded.root, &mesh_specs, deadline)?;
                 deadline.check()?;
                 let draws: Vec<MeshDraw<'_>> = mesh_specs
@@ -1660,7 +1683,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                             .file(scene_path.clone())
                             .pointer(format!("/entities/{camera_index}/components")));
                         };
-                        render_meshes_perspective(
+                        render_meshes_perspective_with_lights(
                             &draws,
                             MeshPerspectiveView {
                                 width,
@@ -1674,6 +1697,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                                 camera_position,
                                 camera_rotation,
                             },
+                            &lights,
                         )
                     }
                     _ => {
@@ -1682,7 +1706,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                             .and_then(|c| c.get("ortho_size"))
                             .and_then(Value::as_f64)
                             .filter(|v| v.is_finite() && *v > 0.0);
-                        render_meshes_ortho(
+                        render_meshes_ortho_with_lights(
                             &draws,
                             MeshView {
                                 view: OrthoView {
@@ -1695,6 +1719,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                                 camera_position,
                                 camera_rotation,
                             },
+                            &lights,
                         )
                     }
                 }
@@ -2428,6 +2453,29 @@ mod tests {
     }
 
     #[test]
+    fn scene_light_cast_shadow_warns_and_invalid_light_fails_closed() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","components":[{"type":"light","kind":"spot","color":[1.0,0.0,0.0,1.0],"intensity":2.0,"range":10.0,"angle_deg":60.0,"cast_shadow":true}]},{"id":"hero","components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+        for bad in [
+            scene.replace(r#""intensity":2.0"#, r#""intensity":-1.0"#),
+            scene
+                .replace(r#""kind":"spot""#, r#""kind":"point""#)
+                .replace(r#""range":10.0"#, r#""range":null"#),
+            scene.replace(r#""angle_deg":60.0"#, r#""angle_deg":null"#),
+        ] {
+            assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
+            let _ = fixture.capture(json!({}));
+        }
+        let bad = scene.replace(r#""intensity":2.0"#, r#""intensity":-1.0"#);
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
+        assert!(fixture.capture(json!({})).is_err());
+    }
+
+    #[test]
     fn mesh_parent_light_and_containment_helpers() {
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
@@ -2439,7 +2487,7 @@ mod tests {
             "{value}"
         );
         assert!(
-            codes(&value).contains(&"RENDER_MESH_LIGHTS_IGNORED"),
+            !codes(&value).contains(&"RENDER_MESH_LIGHTS_IGNORED"),
             "{value}"
         );
 
