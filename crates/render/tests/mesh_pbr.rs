@@ -579,3 +579,26 @@ fn camera_orientacao_gira_vista_e_culling() {
         Err(MeshRenderError::InvalidView)
     );
 }
+
+#[test]
+fn frame_acima_do_teto_de_pixels_reprova_sem_alocar() {
+    // 8192x1025 = 8_396_800 pixels, acima do teto CPU de 8_388_608
+    // (mesmo do render_capture): reprova antes de alocar frame+depth.
+    let mut v = view();
+    v.view.width = 8192;
+    v.view.height = 1025;
+    assert!(matches!(
+        render_meshes_ortho(&[], v),
+        Err(MeshRenderError::InvalidDimensions {
+            width: 8192,
+            height: 1025
+        })
+    ));
+    // Dimensões extremas: checked_mul, sem overflow/panic.
+    v.view.width = u32::MAX;
+    v.view.height = u32::MAX;
+    assert!(matches!(
+        render_meshes_ortho(&[], v),
+        Err(MeshRenderError::InvalidDimensions { .. })
+    ));
+}

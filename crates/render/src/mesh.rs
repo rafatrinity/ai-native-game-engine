@@ -35,6 +35,10 @@ pub const MESH_LIGHT_DIR: [f64; 3] = [-0.45, 0.75, 0.65];
 /// trabalho ilimitado no tier CPU).
 pub const MAX_MESH_TRIANGLES: usize = 2_000_000;
 
+/// Teto de pixels do frame CPU (mesmo do `render_capture`): frame
+/// RGBA8 + depth `f64` acima disso reprova antes de alocar.
+pub const MAX_MESH_PIXELS: usize = 8_388_608;
+
 /// Vista de malha: ortográfica + pose da câmera. A orientação gira o
 /// mundo para o espaço da câmera (`R⁻¹·(p − posição)`); identidade =
 /// câmera em `+z` olhando `-z`, `x` direita, `y` cima. `view.center`
@@ -319,16 +323,21 @@ pub fn render_meshes_ortho(
     mesh_view: MeshView,
 ) -> Result<MeshRender, MeshRenderError> {
     let view = mesh_view.view;
+    // Teto de pixels com checked_mul antes de qualquer alocação:
+    // eixo dentro do PNG não basta (frame+depth hostis = OOM/overflow).
+    let pixel_count = (view.width as usize).checked_mul(view.height as usize);
     if view.width == 0
         || view.height == 0
         || view.width > MAX_PNG_DIMENSION
         || view.height > MAX_PNG_DIMENSION
+        || pixel_count.is_none_or(|pixels| pixels > MAX_MESH_PIXELS)
     {
         return Err(MeshRenderError::InvalidDimensions {
             width: view.width,
             height: view.height,
         });
     }
+    let pixel_count = pixel_count.unwrap_or(0);
     let cam_qlen = mesh_view
         .camera_rotation
         .iter()
@@ -430,11 +439,11 @@ pub fn render_meshes_ortho(
     blended.sort_by(|a, b| a.centroid_z.total_cmp(&b.centroid_z));
 
     let (width, height) = (view.width as usize, view.height as usize);
-    let mut pixels = vec![0u8; width * height * 4];
+    let mut pixels = vec![0u8; pixel_count * 4];
     for chunk in pixels.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&BACKGROUND_RGBA);
     }
-    let mut depth = vec![f64::NEG_INFINITY; width * height];
+    let mut depth = vec![f64::NEG_INFINITY; pixel_count];
     // Luz fixa é direção de mundo; sombreamento em espaço de câmera.
     let light = normalize(rotate(
         inv_rotation,

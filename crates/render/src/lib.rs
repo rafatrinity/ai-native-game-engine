@@ -55,8 +55,8 @@ pub mod raster;
 pub mod vulkan;
 
 pub use mesh::{
-    render_meshes_ortho, MeshDraw, MeshRender, MeshRenderError, MeshView, MAX_MESH_TRIANGLES,
-    MESH_LIGHT_DIR,
+    render_meshes_ortho, MeshDraw, MeshRender, MeshRenderError, MeshView, MAX_MESH_PIXELS,
+    MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
 };
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{

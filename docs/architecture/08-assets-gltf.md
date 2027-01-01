@@ -164,6 +164,8 @@ consumidor executa com o decodificador da plataforma.
   (`MeshView`). Amostragem de textura/KTX2,
   perspectiva, sombras, nós do documento e render no MCP são fatias
   seguintes; textura declarada gera warning explícito no frame.
+  Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
+  `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;
   o formato de identidade já é o do contrato #49, então persistir é
   armazenar `ImportedAsset` + proveniência sob o `artifact_hash`.
