@@ -236,9 +236,12 @@ fail-closed, cancelamento e determinismo). Nível de evidência: CPU.
 
 Limite honesto: é o AABB ortográfico do gate, não geometria real —
 normal é sempre a da face frontal e roughness/metallic/motion não
-têm produtor (sem dado no snapshot). Ligar estes passes ao
-`render_capture` do MCP (hoje diagnóstico `RENDER_PASS_NOT_SUPPORTED`
-para passes de debug) é fatia própria, porque muda comportamento
-coberto por testes existentes. **LPIPS continua fora**: a issue o
+têm produtor (sem dado no snapshot). Estes passes estão ligados ao
+`render_capture` do MCP (fatia da #48): `color` continua no raster
+legado por ordem de pintura, albedo/normal/depth vêm deste produtor,
+cada pass publica alias estável + artefato por conteúdo em
+`artifacts/render/<scene>-<pass>[-<hash16>].png`, o intervalo de
+depth deriva de `near`/`far` da câmera e o teto com debug é
+2.097.152 pixels. **LPIPS continua fora**: a issue o
 condiciona a modelo pinado e nenhum peso/rede está pinado neste
 repo; nenhuma métrica é fingida no lugar.
