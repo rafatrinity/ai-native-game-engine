@@ -175,7 +175,12 @@ consumidor executa com o decodificador da plataforma.
   (`engine-scene::AffineTransform`, shear exato sem decomposição TRS;
   normal pela inversa-transposta, tangente como direção, câmera pela
   pose de mundo); ciclo/pai ausente/transform inválido falha
-  estruturado sem frame parcial.
+  estruturado sem frame parcial. Luzes: fatia 7 da #145 — cena com
+  luzes directional/point/spot usa cor/intensidade/pose de mundo
+  (emissão no `-z` local; point/spot atenuam `1/(1+d²)` e por
+  `range`, spot pelo cone `angle_deg` default 45°); sem luz, a luz
+  fixa declarada preserva o frame anterior; `cast_shadow` gera
+  warning (sombras fora da fatia).
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

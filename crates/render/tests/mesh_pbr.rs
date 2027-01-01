@@ -7,8 +7,8 @@ use engine_assets::{
     Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
-    render_meshes_ortho, render_meshes_perspective, MeshDraw, MeshPerspectiveView, MeshRenderError,
-    MeshView, OrthoView,
+    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective, MeshDraw,
+    MeshLight, MeshLightKind, MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
 };
 use engine_scene::Transform;
 
@@ -1125,4 +1125,107 @@ fn perspectiva_interpola_uv_perspective_correct() {
     let i = ((16 * 32) + 14) * 4;
     let px = &out.frame.pixels[i..i + 4];
     assert!(px[0] < 40, "metade preta perspective-correct: {px:?}");
+}
+
+#[test]
+fn luzes_cena_directional_point_spot_e_invalidas() {
+    let asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+    };
+    let light = |kind, position, direction, color, range, angle_deg| MeshLight {
+        kind,
+        position,
+        direction,
+        color,
+        intensity: 2.0,
+        range,
+        angle_deg,
+        cast_shadow: false,
+    };
+    let red = render_meshes_ortho_with_lights(
+        &[draw],
+        view(),
+        &[light(
+            MeshLightKind::Directional,
+            [0.0; 3],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            None,
+            None,
+        )],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let px = center_pixel(&red.frame);
+    assert!(px[0] > px[1] + 40, "direcional vermelha: {px:?}");
+    let near = render_meshes_ortho_with_lights(
+        &[draw],
+        view(),
+        &[light(
+            MeshLightKind::Point,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0; 3],
+            Some(4.0),
+            None,
+        )],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let out_of_range = render_meshes_ortho_with_lights(
+        &[draw],
+        view(),
+        &[light(
+            MeshLightKind::Point,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0; 3],
+            Some(0.5),
+            None,
+        )],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(center_pixel(&near.frame)[0] > center_pixel(&out_of_range.frame)[0] + 40);
+    let spot_on = render_meshes_ortho_with_lights(
+        &[draw],
+        view(),
+        &[light(
+            MeshLightKind::Spot,
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [1.0; 3],
+            None,
+            Some(30.0),
+        )],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let spot_off = render_meshes_ortho_with_lights(
+        &[draw],
+        view(),
+        &[light(
+            MeshLightKind::Spot,
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 0.0],
+            [1.0; 3],
+            None,
+            Some(30.0),
+        )],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(center_pixel(&spot_on.frame)[0] > center_pixel(&spot_off.frame)[0] + 40);
+    let mut shadow = light(
+        MeshLightKind::Directional,
+        [0.0; 3],
+        [0.0, 0.0, -1.0],
+        [1.0; 3],
+        None,
+        None,
+    );
+    shadow.cast_shadow = true;
+    let warned = render_meshes_ortho_with_lights(&[draw], view(), &[shadow])
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(warned.warnings.iter().any(|w| w.contains("cast_shadow")));
+    let mut bad = shadow;
+    bad.intensity = f64::NAN;
+    assert!(render_meshes_ortho_with_lights(&[draw], view(), &[bad]).is_err());
 }

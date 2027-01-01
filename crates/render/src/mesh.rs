@@ -38,7 +38,7 @@ use crate::Rgba8Frame;
 
 /// Direção da luz direcional fixa (da superfície para a luz),
 /// normalizada no uso. Declarada para o frame ser reproduzível e o
-/// sombreamento auditável; luzes da cena entram em fatia seguinte.
+/// sombreamento auditável; usada só sem luz declarada na cena (fatia 7 da #145).
 pub const MESH_LIGHT_DIR: [f64; 3] = [-0.45, 0.75, 0.65];
 
 /// Teto de triângulos por frame (protege contra asset hostil forçando
@@ -83,6 +83,40 @@ pub struct MeshPerspectiveView {
     /// Orientação da câmera, quaternion `[x, y, z, w]` não-nulo.
     pub camera_rotation: [f64; 4],
 }
+
+/// Tipo de luz de cena (espelha IR v1, sem depender do schema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshLightKind {
+    /// Direcional: direção de emissão.
+    Directional,
+    /// Pontual: posição + atenuação.
+    Point,
+    /// Spot: posição, direção e cone.
+    Spot,
+}
+/// Luz de cena em pose de mundo. Direção é a de emissão (local `-z`
+/// da entidade); cor linear RGB; `range`/`angle_deg` conforme IR.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshLight {
+    /// Tipo.
+    pub kind: MeshLightKind,
+    /// Posição de mundo (point/spot).
+    pub position: [f64; 3],
+    /// Direção de emissão de mundo (directional/spot).
+    pub direction: [f64; 3],
+    /// Cor linear RGB não-negativa.
+    pub color: [f64; 3],
+    /// Intensidade não-negativa.
+    pub intensity: f64,
+    /// Alcance em metros (point/spot).
+    pub range: Option<f64>,
+    /// Ângulo total do cone em graus (spot; default 45).
+    pub angle_deg: Option<f64>,
+    /// Sombras fora desta fatia: gera warning.
+    pub cast_shadow: bool,
+}
+/// Teto de luzes por frame CPU.
+pub const MAX_MESH_LIGHTS: usize = 64;
 
 /// Uma malha importada posicionada pelo transform da entidade.
 #[derive(Debug, Clone, Copy)]
@@ -516,11 +550,22 @@ fn srgb_to_linear(channel: f64) -> f64 {
 
 /// Sombreamento PBR: fatores × texturas amostradas. Devolve RGB
 /// linear + alpha.
+struct ResolvedLight {
+    kind: MeshLightKind,
+    position: V3,
+    direction: V3,
+    radiance: [f64; 3],
+    range: Option<f64>,
+    cos_outer: f64,
+    cos_inner: f64,
+}
 fn shade(
     resolved: &ResolvedMaterial,
     normal: V3,
     tangent: Option<[f64; 4]>,
-    light: V3,
+    fragment: V3,
+    view: V3,
+    lights: &[ResolvedLight],
     uv: Option<([f64; 2], [[f64; 2]; 2])>,
 ) -> [f64; 4] {
     let material = &resolved.material;
@@ -586,22 +631,54 @@ fn shade(
             }
         }
     }
-    let view = [0.0, 0.0, 1.0];
-    let n_dot_l = dot(n, light).max(0.0);
     let n_dot_v = dot(n, view).max(0.0);
-    let half = normalize(add(light, view)).unwrap_or(view);
-    let n_dot_h = dot(n, half).max(0.0);
     let a2 = (roughness * roughness).powi(2);
-    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    let distribution = a2 / (std::f64::consts::PI * denom * denom);
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
-        let f0 = 0.04 + (albedo[i] - 0.04) * metallic;
-        let fresnel = f0 + (1.0 - f0) * (1.0 - n_dot_v).powi(5);
-        let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
-        let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l;
-        let ambient = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion;
-        *out = ambient + diffuse + specular + emissive[i];
+        *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
+    }
+    for light in lights {
+        let (to_light, attenuation) = match light.kind {
+            MeshLightKind::Directional => (scale(light.direction, -1.0), 1.0),
+            _ => {
+                let delta = sub(light.position, fragment);
+                let d2 = dot(delta, delta);
+                let Some(dir) = normalize(delta) else {
+                    continue;
+                };
+                let mut att = 1.0 / (1.0 + d2);
+                if let Some(range) = light.range {
+                    let d = d2.sqrt();
+                    if d >= range {
+                        continue;
+                    }
+                    let x = 1.0 - (d / range).powi(2);
+                    att *= x * x;
+                }
+                if light.kind == MeshLightKind::Spot {
+                    let cosang = dot(scale(dir, -1.0), light.direction);
+                    let f = ((cosang - light.cos_outer) / (light.cos_inner - light.cos_outer))
+                        .clamp(0.0, 1.0);
+                    att *= f * f;
+                }
+                (dir, att)
+            }
+        };
+        let n_dot_l = dot(n, to_light).max(0.0);
+        if n_dot_l == 0.0 {
+            continue;
+        }
+        let half = normalize(add(to_light, view)).unwrap_or(view);
+        let n_dot_h = dot(n, half).max(0.0);
+        let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+        let distribution = a2 / (std::f64::consts::PI * denom * denom);
+        for i in 0..3 {
+            let f0 = 0.04 + (albedo[i] - 0.04) * metallic;
+            let fresnel = f0 + (1.0 - f0) * (1.0 - n_dot_v).powi(5);
+            let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
+            let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l;
+            rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
+        }
     }
     [rgb[0], rgb[1], rgb[2], alpha]
 }
@@ -701,6 +778,16 @@ pub fn render_meshes_ortho(
     draws: &[MeshDraw<'_>],
     mesh_view: MeshView,
 ) -> Result<MeshRender, MeshRenderError> {
+    render_meshes_ortho_with_lights(draws, mesh_view, &[])
+}
+/// Como [`render_meshes_ortho`], com luzes de cena; vazio = luz fixa.
+/// # Errors
+/// [`MeshRenderError`] em vista/draw/luz inválidos.
+pub fn render_meshes_ortho_with_lights(
+    draws: &[MeshDraw<'_>],
+    mesh_view: MeshView,
+    lights: &[MeshLight],
+) -> Result<MeshRender, MeshRenderError> {
     let view = mesh_view.view;
     if !view.pixels_per_meter.is_finite()
         || view.pixels_per_meter <= 0.0
@@ -719,6 +806,7 @@ pub fn render_meshes_ortho(
         },
         mesh_view.camera_position,
         mesh_view.camera_rotation,
+        lights,
     )
 }
 
@@ -732,6 +820,16 @@ pub fn render_meshes_ortho(
 pub fn render_meshes_perspective(
     draws: &[MeshDraw<'_>],
     view: MeshPerspectiveView,
+) -> Result<MeshRender, MeshRenderError> {
+    render_meshes_perspective_with_lights(draws, view, &[])
+}
+/// Como [`render_meshes_perspective`], com luzes de cena.
+/// # Errors
+/// [`MeshRenderError`] em vista/draw/luz inválidos.
+pub fn render_meshes_perspective_with_lights(
+    draws: &[MeshDraw<'_>],
+    view: MeshPerspectiveView,
+    lights: &[MeshLight],
 ) -> Result<MeshRender, MeshRenderError> {
     if !view.fov_deg.is_finite()
         || view.fov_deg <= 0.0
@@ -754,6 +852,7 @@ pub fn render_meshes_perspective(
         },
         view.camera_position,
         view.camera_rotation,
+        lights,
     )
 }
 
@@ -764,6 +863,7 @@ fn render_meshes(
     projection: Projection,
     camera_position: [f64; 3],
     camera_rotation: [f64; 4],
+    lights: &[MeshLight],
 ) -> Result<MeshRender, MeshRenderError> {
     // Teto de pixels com checked_mul antes de qualquer alocação:
     // eixo dentro do PNG não basta (frame+depth hostis = OOM/overflow).
@@ -790,6 +890,66 @@ fn render_meshes(
     // Inversa do quaternion unitário = conjugado.
     let q = camera_rotation.map(|v| v / cam_qlen);
     let inv_rotation = [-q[0], -q[1], -q[2], q[3]];
+    if lights.len() > MAX_MESH_LIGHTS {
+        return Err(MeshRenderError::InvalidView);
+    }
+    let mut light_warnings = Vec::new();
+    let resolved_lights: Vec<ResolvedLight> = if lights.is_empty() {
+        vec![ResolvedLight {
+            kind: MeshLightKind::Directional,
+            position: [0.0; 3],
+            direction: scale(
+                normalize(rotate(
+                    inv_rotation,
+                    normalize(MESH_LIGHT_DIR).unwrap_or([0.0, 0.0, 1.0]),
+                ))
+                .unwrap_or([0.0, 0.0, 1.0]),
+                -1.0,
+            ),
+            radiance: [1.0; 3],
+            range: None,
+            cos_outer: -1.0,
+            cos_inner: 1.0,
+        }]
+    } else {
+        let mut out = Vec::new();
+        for light in lights {
+            let angle = light.angle_deg.unwrap_or(45.0);
+            if !light
+                .position
+                .iter()
+                .chain(&light.direction)
+                .chain(&light.color)
+                .all(|v| v.is_finite())
+                || light.color.iter().any(|v| *v < 0.0)
+                || !light.intensity.is_finite()
+                || light.intensity < 0.0
+                || light.range.is_some_and(|r| !r.is_finite() || r <= 0.0)
+                || !(angle.is_finite() && angle > 0.0 && angle <= 180.0)
+                || (light.kind != MeshLightKind::Point && normalize(light.direction).is_none())
+            {
+                return Err(MeshRenderError::InvalidView);
+            }
+            if light.cast_shadow {
+                light_warnings.push(
+                    "luz com cast_shadow: sombras fora desta fatia; luz aplicada sem sombra"
+                        .to_owned(),
+                );
+            }
+            let direction =
+                normalize(rotate(inv_rotation, light.direction)).unwrap_or([0.0, 0.0, -1.0]);
+            out.push(ResolvedLight {
+                kind: light.kind,
+                position: to_camera(camera_position, inv_rotation, light.position),
+                direction,
+                radiance: light.color.map(|c| c * light.intensity),
+                range: light.range,
+                cos_outer: (angle.to_radians() / 2.0).cos(),
+                cos_inner: (angle.to_radians() / 4.0).cos(),
+            });
+        }
+        out
+    };
     let mut total = 0usize;
     for (index, draw) in draws.iter().enumerate() {
         total += validate_draw(index, draw)?;
@@ -798,7 +958,7 @@ fn render_meshes(
         }
     }
 
-    let mut warnings = Vec::new();
+    let mut warnings = light_warnings;
     let mut opaque: Vec<Triangle> = Vec::new();
     let mut blended: Vec<Triangle> = Vec::new();
     for draw in draws {
@@ -930,12 +1090,6 @@ fn render_meshes(
         chunk.copy_from_slice(&BACKGROUND_RGBA);
     }
     let mut depth = vec![f64::NEG_INFINITY; pixel_count];
-    // Luz fixa é direção de mundo; sombreamento em espaço de câmera.
-    let light = normalize(rotate(
-        inv_rotation,
-        normalize(MESH_LIGHT_DIR).unwrap_or([0.0, 0.0, 1.0]),
-    ))
-    .unwrap_or([0.0, 0.0, 1.0]);
     let mut drawn = 0usize;
 
     let rasterize = |tri: &Triangle, write_depth: bool, pixels: &mut [u8], depth: &mut [f64]| {
@@ -1070,7 +1224,24 @@ fn render_meshes(
                     }
                     out
                 });
-                let rgba = shade(&tri.material, normal, tangent, light, uv);
+                let fragment = add(
+                    add(scale(tri.points[0], c0), scale(tri.points[1], c1)),
+                    scale(tri.points[2], c2),
+                );
+                let rgba = shade(
+                    &tri.material,
+                    normal,
+                    tangent,
+                    fragment,
+                    match projection {
+                        Projection::Ortho { .. } => [0.0, 0.0, 1.0],
+                        Projection::Perspective { .. } => {
+                            normalize(scale(fragment, -1.0)).unwrap_or([0.0, 0.0, 1.0])
+                        }
+                    },
+                    &resolved_lights,
+                    uv,
+                );
                 if tri.material.material.alpha_mode == AlphaMode::Mask
                     && rgba[3] < f64::from(tri.material.material.alpha_cutoff)
                 {
