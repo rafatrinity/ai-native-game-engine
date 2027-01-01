@@ -2370,6 +2370,19 @@ mod tests {
     }
 
     #[test]
+    fn mesh_parent_cycle_fails_closed_without_publishing() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"a","parent":"b","components":[]},{"id":"b","parent":"a","components":[]},{"id":"hero","parent":"a","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert!(fixture.capture(json!({})).is_err());
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
+    }
+
+    #[test]
     fn mesh_parent_light_and_containment_helpers() {
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
