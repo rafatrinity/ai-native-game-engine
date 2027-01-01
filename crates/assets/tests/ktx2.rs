@@ -364,4 +364,15 @@ fn gltf_imagem_ktx2_em_bufferview_valida_e_expoe() {
     assert!(errors.iter().any(
         |e| e.code.starts_with("ASSET_KTX2") && e.json_pointer.as_deref() == Some("/images/0")
     ));
+
+    // bufferView fora do buffer resolvido: fail-closed, sem panic.
+    let mut broken = document.clone();
+    broken["bufferViews"][0]["byteLength"] = serde_json::json!(buffer.len() + 1);
+    let resolver = |uri: &str, _limit: usize| (uri == "all.bin").then(|| buffer.clone());
+    let errors = importer
+        .import("scene.gltf", broken.to_string().as_bytes(), &resolver)
+        .must_err();
+    assert!(errors
+        .iter()
+        .any(|e| e.code == "ASSET_KTX2_INVALID_BUFFER_VIEW"));
 }
