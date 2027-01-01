@@ -756,12 +756,11 @@ pub fn render_meshes_ortho(
                                 ],
                             );
                             let cam = rotate(inv_rotation, world);
-                            let w = if flip {
-                                -f64::from(t[3])
-                            } else {
-                                f64::from(t[3])
-                            };
-                            [cam[0], cam[1], cam[2], w]
+                            // Backface: normal invertida já inverte a
+                            // bitangente via cross(N,T); handedness
+                            // original mantido (inverter também
+                            // cancelaria a inversão).
+                            [cam[0], cam[1], cam[2], f64::from(t[3])]
                         })
                     });
                     let centroid_z = (points[0][2] + points[1][2] + points[2][2]) / 3.0;

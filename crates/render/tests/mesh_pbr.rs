@@ -922,6 +922,38 @@ fn normal_map_perturba_com_tbn_e_handedness() {
         "{:?}",
         plain.warnings
     );
+    // Backface doubleSided: normal invertida já inverte a bitangente
+    // via cross(N,T); handedness original deve ser mantido (inverter
+    // também cancelaria). Com N=-Z e T=+X: w=+1 -> B=-Y (escuro),
+    // w=-1 -> B=+Y (claro, aproxima da luz).
+    let make_backface = |w: f32, with_tangent: bool| {
+        let mut asset = make(w, with_tangent);
+        asset.materials[0].double_sided = true;
+        asset.meshes[0].primitives[0].indices = vec![0, 2, 1, 0, 3, 2];
+        asset
+    };
+    let back_plus = render(&make_backface(1.0, true));
+    let back_minus = render(&make_backface(-1.0, true));
+    let back_plain = render(&make_backface(1.0, false));
+    assert_eq!(back_plus.triangles_drawn, 2);
+    assert!(
+        center_pixel(&back_minus.frame)[0] > center_pixel(&back_plain.frame)[0],
+        "backface w=-1 clareia: {:?} vs {:?}",
+        center_pixel(&back_minus.frame),
+        center_pixel(&back_plain.frame)
+    );
+    assert!(
+        center_pixel(&back_plus.frame)[0] <= center_pixel(&back_plain.frame)[0],
+        "backface w=+1 não clareia: {:?} vs {:?}",
+        center_pixel(&back_plus.frame),
+        center_pixel(&back_plain.frame)
+    );
+    assert!(
+        center_pixel(&back_minus.frame)[0] > center_pixel(&back_plus.frame)[0],
+        "backface handedness distingue: {:?} vs {:?}",
+        center_pixel(&back_minus.frame),
+        center_pixel(&back_plus.frame)
+    );
     // Determinístico.
     assert_eq!(plus, render(&make(1.0, true)));
     // Asset construído direto: handedness fora de ±1 reprova na
