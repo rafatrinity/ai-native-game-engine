@@ -29,10 +29,13 @@
 //! deadline dentro do trabalho, sem o núcleo ler relógio e sem mudar
 //! resultado algum quando não cancela.
 //!
-//! Fatias 1-2 da #11: backend Vulkan (fatia 2: render graph Color+Depth, perspectiva) headless offscreen atrás da feature
+//! Fatias 1-3 da #11: backend Vulkan headless offscreen atrás da feature
 //! `vulkan` (desligada por padrão) — mesmo snapshot/projeção/cores do
 //! raster CPU, adapter fallback (lavapipe, nível [`CiTier::Lavapipe`]),
-//! SPIR-V do pipeline Slang pinado. Sem a feature, nada muda no gate CPU.
+//! SPIR-V do pipeline Slang pinado. Fatia 2: render graph Color+Depth sob
+//! perspectiva. Fatia 3: passes de debug sobre o graph (MRT
+//! color/albedo/normal + depth, heatmap derivado na CPU do depth lido).
+//! Sem a feature, nada muda no gate CPU.
 
 pub mod png;
 pub mod raster;
@@ -47,10 +50,12 @@ pub use raster::{
 };
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
-    compile_graph_shaders, compile_reference_shaders, default_render_graph,
-    describe_fallback_adapter, render_bodies_vulkan, render_graph_vulkan,
-    render_graph_vulkan_with_passes, validate_render_graph, GraphFrames, GraphOperation, GraphPass,
-    GraphResource, PerspectiveView, VulkanError,
+    build_debug_vertices, compile_debug_shaders, compile_graph_shaders, compile_reference_shaders,
+    debug_render_graph, default_render_graph, depth_heatmap_rgba, describe_fallback_adapter,
+    render_bodies_vulkan, render_debug_graph_vulkan, render_debug_graph_vulkan_with_passes,
+    render_graph_vulkan, render_graph_vulkan_with_passes, validate_render_graph, DebugFrames,
+    DebugVertex, GraphFrames, GraphOperation, GraphPass, GraphResource, PerspectiveView,
+    VulkanError,
 };
 
 /// Nível de CI da evidência visual.
