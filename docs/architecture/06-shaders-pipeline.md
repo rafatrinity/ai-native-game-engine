@@ -3,7 +3,9 @@
 Crate: `crates/shaders` (`engine-shaders`). Origem: fatia 1 da #10;
 hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27);
 proveniência do contrato de artefatos na fatia 3 da #49 (única
-dependência interna: a crate folha `engine-artifact`).
+dependência interna: a crate folha `engine-artifact`); cache em disco
+endereçado pela identidade na fatia 2 parcial da #10 (diagnósticos
+completos e integração ao `shader_check` continuam fatias seguintes).
 A fatia 3 da #71 (isolamento de build de código gerado por IA e
 autenticidade de artefatos como gate do M5) foi entregue no ADR 0011
 com validador em `engine-export`; não é coberta aqui.
@@ -167,6 +169,7 @@ explícita de contrato.
 | `SHADER_REFLECTION_INVALID` | JSON de reflexão inesperado |
 | `SHADER_BINDING_MISMATCH` | bindings ≠ esperados pelo material |
 | `SHADER_IO` | falha de leitura/escrita local |
+| `SHADER_CACHE_IO` | falha ao gravar entrada do cache (reportada em `cache_store_error`, compilação continua correta) ou shader inconsistente recusado na gravação |
 
 ## Proveniência (#49, fatia 3)
 
@@ -184,6 +187,72 @@ estruturado em vez de omiti-lo da identidade.
 construtor para computar a chave de cache antes de compilar. Mudar
 fonte, entry, stage ou os bytes da toolchain muda o `artifact_hash`;
 mesmos inputs reproduzem o mesmo hash.
+
+## Cache de shaders (#10, fatia 2 parcial)
+
+`ShaderCache` (`compile_cached`/`compile_cached_with_timeout`/
+`compile_cached_with_toolchain`, espelhando as APIs de compilação)
+guarda shaders compilados **em disco**, um arquivo por entrada no
+diretório dado pelo chamador. Disco, e não memória: compilar é
+executar um subprocesso e os consumidores (MCP, render) são processos
+distintos entre chamadas — cache em memória morreria com o processo.
+O custo de um hit é ler e hashear o SPIR-V (teto `MAX_SPIRV_BYTES`),
+muito abaixo de spawnar o `slangc`. Esta fatia não escolhe caminho
+padrão, não integra o `shader_check`/render ao cache e não faz
+limpeza/evicção: o diretório é do dono do processo.
+
+- **Chave = `artifact_hash`** da proveniência (ver acima): fonte,
+  entry, stage, target e toolchain (versão pinada + checksum do
+  executável verificado). A identidade da toolchain continua conferida
+  em todo hit — é ela que compõe a chave —, mas o `slangc` não compila.
+  Mudar qualquer componente (inclusive atualizar a toolchain) muda a
+  chave e força recompilação: invalidação por construção, sem TTL.
+  Entradas de identidades antigas ficam órfãs no diretório, nunca
+  servidas para outra chave. Consequência honesta: sem `slangc`
+  presente e verificado não há hit — a chave inclui o checksum do
+  executável, e inventar a identidade sem ele violaria o contrato.
+- **Formato da entrada** (`SHADER_CACHE_FORMAT_VERSION = 1`): arquivo
+  `<artifact_hash hex>.shader-cache` com magic, tamanho do cabeçalho
+  (u64 LE), cabeçalho JSON canônico (proveniência completa,
+  `spirv_hash`, `spirv_len`, bindings, `entry_sha256`) e SPIR-V cru.
+  Cabeçalho tem teto `MAX_REFLECTION_BYTES` e SPIR-V
+  `MAX_SPIRV_BYTES`, conferidos antes de parse/alocação proporcional
+  ao declarado. Mesmos inputs ⇒ mesmos bytes de entrada.
+- **Fail-closed**: hit só após validação integral — magic/versão,
+  tetos, campos exatos (desconhecido/ausente reprova), proveniência
+  idêntica à pedida e validável pelo contrato #49, `spirv_hash`
+  conferindo com os bytes, bindings estritos e ordenados por slot, e
+  `entry_sha256` cobrindo identidade + bindings + SPIR-V. Entrada
+  corrompida, rasgada, de outro shader, ilegível ou symlink no lugar
+  do arquivo **nunca é servida**: conta em
+  `stats().invalid_entries`, recompila e sobrescreve (auto-cura). O
+  digest detecta corrupção; não autentica emissor — quem escreve no
+  diretório pode forjar entrada consistente, como em qualquer cache
+  local (o diretório é do dono do processo, igual ao `work_dir`).
+- **Escrita atômica**: temporário único no mesmo diretório com
+  `create_new` (não segue symlink plantado) + `rename` sobre o
+  destino; leitor concorrente vê a entrada velha ou a nova, inteiras.
+  Sem `fsync`: crash pode perder a entrada recém-gravada, e a
+  validação integral recusa resíduo rasgado.
+- **Falha de gravação não é silenciosa nem fatal**: a compilação
+  correta é retornada com `CachedShader.cache_store_error =
+  SHADER_CACHE_IO`; a próxima chamada é miss de novo. Falha de
+  compilação nunca entra no cache. Estatísticas por processo:
+  `hits`/`misses`/`invalid_entries` (entradas em disco não são
+  contadas — diretório pode ser compartilhado/pré-existente).
+- **Orçamento**: o teto continua global único — identidade, consulta
+  ao cache e compilação em miss dividem o deadline; a leitura da
+  entrada é I/O local com teto de bytes, conferida contra o orçamento
+  antes de começar, não preemptível no meio.
+
+Verificação: `crates/shaders/tests/cache.rs` usa o fake determinístico
+contando execuções de compilação — hit (inclusive com instância nova
+sobre o mesmo diretório) não recompila, mudança de fonte/entry/stage/
+bytes da toolchain é miss, entrada adulterada (SPIR-V, bindings,
+truncamento, bytes sobrando, magic, versão, `header_len` mentiroso,
+troca entre shaders, symlink) nunca é servida e se auto-cura, falha
+de compilação não cacheia e falha de gravação é reportada com o
+shader correto.
 
 ## CI com Slang real
 

@@ -59,10 +59,19 @@
 //!   resolvido (arquivo externo que a identidade não capturaria) falha
 //!   com diagnóstico estruturado em vez de compilar sem proveniência
 //!   completa. Ver [`shader_provenance`].
+//! - Cache em disco (issue #10, fatia 2 parcial): [`ShaderCache`]
+//!   endereça cada entrada pelo `artifact_hash` da proveniência —
+//!   mudar fonte, entry, stage ou os bytes da toolchain muda a chave e
+//!   invalida por construção, sem TTL. Entrada só é servida após
+//!   validação integral (proveniência idêntica à pedida, hash do
+//!   SPIR-V, digest da entrada, tetos); entrada corrompida ou
+//!   divergente nunca vira hit — é descartada, recompilada e
+//!   sobrescrita. Ver a seção "Cache" de
+//!   `docs/architecture/06-shaders-pipeline.md`.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1475,6 +1484,564 @@ pub fn compile_with_toolchain(
     compile_verified(source, entry, stage, work_dir, &identity, &budget)
 }
 
+/// Versão do formato de entrada do [`ShaderCache`] em disco. Entrada
+/// com outra versão nunca é servida: conta como inválida, recompila e
+/// é sobrescrita no formato atual.
+pub const SHADER_CACHE_FORMAT_VERSION: u32 = 1;
+
+/// Magic no início de cada entrada do cache (identifica o formato
+/// antes de qualquer parse; divergência é entrada inválida).
+const CACHE_MAGIC: &[u8] = b"engine-shader-cache-v1\n";
+/// Teto do cabeçalho JSON da entrada. Os bindings vêm da reflexão, já
+/// limitada a [`MAX_REFLECTION_BYTES`]; o cabeçalho (proveniência +
+/// bindings + hashes) cabe no mesmo teto com folga, e entrada acima
+/// dele é inválida sem parse nem alocação proporcional ao declarado.
+const MAX_CACHE_HEADER_BYTES: u64 = MAX_REFLECTION_BYTES;
+/// Sufixo do arquivo de entrada: `<artifact_hash hex>.shader-cache`.
+const CACHE_ENTRY_SUFFIX: &str = ".shader-cache";
+
+/// Resultado de uma compilação via [`ShaderCache`].
+#[derive(Debug, Clone)]
+pub struct CachedShader {
+    /// Shader compilado (lido da entrada validada em caso de hit).
+    pub shader: CompiledShader,
+    /// `true` se a identidade já estava no cache e o `slangc` não foi
+    /// executado para compilar (a identidade da toolchain continua
+    /// conferida: é ela que compõe a chave).
+    pub cache_hit: bool,
+    /// Falha ao gravar a entrada após um miss, quando houve. O shader
+    /// retornado é o recém-compilado e está correto; o que falhou foi
+    /// só persistir para o próximo hit. Nunca é silencioso: quem chama
+    /// decide se cache que não grava é erro do seu fluxo.
+    pub cache_store_error: Option<ShaderDiagnostic>,
+}
+
+/// Estatísticas do [`ShaderCache`] neste processo. Entradas em disco
+/// não são contadas: o diretório pode ser compartilhado ou pré-existir,
+/// e contar exigiria varredura sujeita a corrida — hits/misses/
+/// inválidas são o observável honesto desta instância.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderCacheStats {
+    /// Compilações servidas do cache, sem executar o `slangc`.
+    pub hits: u64,
+    /// Compilações que executaram o `slangc` (inclui as que falharam:
+    /// falha nunca é cacheada, mas o miss aconteceu).
+    pub misses: u64,
+    /// Entradas encontradas mas recusadas na validação integral
+    /// (corrompidas, divergentes, ilegíveis ou symlink): nunca
+    /// servidas, sempre recompiladas e sobrescritas.
+    pub invalid_entries: u64,
+}
+
+/// Cache de shaders compilados em disco, endereçado pelo
+/// `artifact_hash` do contrato de artefatos (#49) — fatia 2 parcial
+/// da #10.
+///
+/// Por que disco, e não memória: compilar é executar um subprocesso e
+/// os consumidores (MCP, render) são processos distintos entre
+/// chamadas; um cache em memória morreria com o processo e não
+/// evitaria a recompilação que importa. O custo de um hit é ler e
+/// hashear o SPIR-V (KBs típicos, teto [`MAX_SPIRV_BYTES`]), ordens de
+/// grandeza abaixo de spawnar o `slangc`.
+///
+/// Semântica:
+/// - A chave é a identidade completa: fonte, entry, stage, target e
+///   toolchain (versão pinada + checksum do executável verificado).
+///   Mudar qualquer componente muda o `artifact_hash` e força
+///   recompilação — invalidação por construção, sem TTL; e sem
+///   `slangc` presente e verificado não há hit, porque a chave inclui
+///   o checksum do executável. Entradas de
+///   identidades antigas ficam órfãs no diretório (nunca servidas para
+///   outra chave); limpeza/evicção é do dono do diretório, fora desta
+///   fatia.
+/// - Fail-closed: uma entrada só vira hit após validação integral —
+///   magic/versão do formato, tetos de cabeçalho e SPIR-V, proveniência
+///   idêntica à pedida e validável pelo contrato, `spirv_hash`
+///   conferindo com os bytes, bindings ordenados por slot e digest da
+///   entrada cobrindo proveniência/SPIR-V/bindings. Qualquer
+///   divergência (corrupção, escrita rasgada, entrada de outro shader,
+///   symlink no lugar do arquivo) recusa a entrada, recompila e
+///   sobrescreve — artefato sem proveniência conferida nunca é
+///   servido. O digest detecta corrupção; ele não autentica emissor
+///   (quem escreve no diretório pode forjar entrada consistente — o
+///   diretório é do dono do processo, como o `work_dir`).
+/// - Escrita atômica por entrada: temporário único no mesmo diretório
+///   (`create_new`, nunca segue symlink plantado) + `rename` sobre o
+///   destino; leitor concorrente vê a entrada velha ou a nova,
+///   inteiras. Sem `fsync`: crash pode perder a entrada recém-gravada,
+///   e a validação integral recusa qualquer resíduo rasgado.
+/// - Falha ao gravar não invalida a compilação: o shader correto é
+///   retornado com [`CachedShader::cache_store_error`] preenchido.
+/// - Determinístico: mesmos inputs ⇒ mesma chave, mesmos bytes de
+///   entrada (cabeçalho JSON canônico + SPIR-V), mesmo resultado.
+#[derive(Debug)]
+pub struct ShaderCache {
+    dir: PathBuf,
+    hits: u64,
+    misses: u64,
+    invalid_entries: u64,
+}
+
+impl ShaderCache {
+    /// Cache sobre `dir` (criado preguiçosamente na primeira gravação;
+    /// consultar diretório inexistente é miss). O diretório é do dono
+    /// do processo: esta fatia não escolhe caminho padrão nem limpa
+    /// entradas antigas.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            hits: 0,
+            misses: 0,
+            invalid_entries: 0,
+        }
+    }
+
+    /// Diretório das entradas.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Hits, misses e entradas inválidas recusadas neste processo.
+    pub fn stats(&self) -> ShaderCacheStats {
+        ShaderCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            invalid_entries: self.invalid_entries,
+        }
+    }
+
+    /// Como [`compile`], reutilizando o cache quando a identidade já
+    /// foi compilada.
+    ///
+    /// # Errors
+    /// Mesmos códigos de [`compile`]. Falha de gravação do cache não é
+    /// erro desta chamada: vem em [`CachedShader::cache_store_error`].
+    pub fn compile_cached(
+        &mut self,
+        source: &str,
+        entry: &str,
+        stage: &str,
+        work_dir: &Path,
+    ) -> Result<CachedShader, ShaderDiagnostic> {
+        self.compile_cached_with_timeout(source, entry, stage, work_dir, COMPILE_TIMEOUT)
+    }
+
+    /// Como [`compile_with_timeout`], reutilizando o cache. O teto é o
+    /// mesmo orçamento global único: conferência de identidade,
+    /// consulta ao cache e (em miss) compilação dividem o deadline; a
+    /// leitura da entrada é I/O local com teto de bytes, conferida
+    /// contra o orçamento antes de começar, mas não preemptível no
+    /// meio — como as demais leituras de arquivo do pipeline.
+    ///
+    /// # Errors
+    /// Mesmos códigos de [`compile_with_timeout`].
+    pub fn compile_cached_with_timeout(
+        &mut self,
+        source: &str,
+        entry: &str,
+        stage: &str,
+        work_dir: &Path,
+        timeout: Duration,
+    ) -> Result<CachedShader, ShaderDiagnostic> {
+        let budget = Budget::new(timeout);
+        let identity =
+            verify_toolchain_with_timeout(budget.remaining_or_timeout("conferir a toolchain")?)?;
+        self.compile_cached_verified(source, entry, stage, work_dir, &identity, &budget)
+    }
+
+    /// Como [`compile_with_toolchain`], reutilizando o cache.
+    ///
+    /// # Errors
+    /// Mesmos códigos de [`compile_with_toolchain`].
+    pub fn compile_cached_with_toolchain(
+        &mut self,
+        source: &str,
+        entry: &str,
+        stage: &str,
+        work_dir: &Path,
+        slangc_path: &Path,
+        timeout: Duration,
+    ) -> Result<CachedShader, ShaderDiagnostic> {
+        let budget = Budget::new(timeout);
+        let identity = verify_cached(
+            slangc_path,
+            None,
+            budget.remaining_or_timeout("conferir a toolchain")?,
+        )?;
+        self.compile_cached_verified(source, entry, stage, work_dir, &identity, &budget)
+    }
+
+    /// Núcleo com toolchain já verificada: proveniência primeiro
+    /// (include/import/entry inválidos recusam antes de consultar o
+    /// cache ou compilar), hit só com entrada integralmente validada,
+    /// miss compila pelo caminho normal e grava a entrada.
+    fn compile_cached_verified(
+        &mut self,
+        source: &str,
+        entry: &str,
+        stage: &str,
+        work_dir: &Path,
+        toolchain: &ToolchainIdentity,
+        budget: &Budget,
+    ) -> Result<CachedShader, ShaderDiagnostic> {
+        let provenance = shader_provenance(source, entry, stage, toolchain)?;
+        budget.remaining_or_timeout("consultar o cache de shaders")?;
+        let lookup = self.lookup(&provenance);
+        if matches!(lookup, CacheLookup::Invalid) {
+            self.invalid_entries += 1;
+        }
+        match lookup {
+            CacheLookup::Hit(shader) => {
+                self.hits += 1;
+                Ok(CachedShader {
+                    shader: *shader,
+                    cache_hit: true,
+                    cache_store_error: None,
+                })
+            }
+            CacheLookup::Miss | CacheLookup::Invalid => {
+                self.misses += 1;
+                let shader = compile_verified(source, entry, stage, work_dir, toolchain, budget)?;
+                let cache_store_error = self.store(&shader).err();
+                Ok(CachedShader {
+                    shader,
+                    cache_hit: false,
+                    cache_store_error,
+                })
+            }
+        }
+    }
+
+    /// Caminho da entrada para `artifact_hash`, ou `None` se o hash não
+    /// está no formato canônico `sha256:<64 hex minúsculo>` — o nome do
+    /// arquivo deriva só de hex validado, nunca de texto livre (sem
+    /// travessia de caminho pela chave).
+    fn entry_path(&self, artifact_hash: &str) -> Option<PathBuf> {
+        let hex = artifact_hash.strip_prefix("sha256:")?;
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        Some(self.dir.join(format!("{hex}{CACHE_ENTRY_SUFFIX}")))
+    }
+
+    /// Consulta a entrada da identidade pedida. Ausência é miss;
+    /// qualquer outra falha (ilegível, symlink, diretório no lugar,
+    /// acima dos tetos, validação integral reprovada) é entrada
+    /// inválida — nunca hit, nunca erro fatal: recompila e sobrescreve.
+    fn lookup(&self, provenance: &ArtifactProvenance) -> CacheLookup {
+        let Some(path) = self.entry_path(&provenance.artifact_hash) else {
+            return CacheLookup::Invalid;
+        };
+        // symlink_metadata não segue o link: entrada que é symlink (ou
+        // diretório/FIFO/etc.) não é arquivo regular e nunca é servida,
+        // mesmo apontando para bytes válidos.
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CacheLookup::Miss,
+            Err(_) => return CacheLookup::Invalid,
+        };
+        let cap = CACHE_MAGIC.len() as u64 + 8 + MAX_CACHE_HEADER_BYTES + MAX_SPIRV_BYTES;
+        if !metadata.is_file() || metadata.len() > cap {
+            return CacheLookup::Invalid;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return CacheLookup::Invalid;
+        };
+        let mut bytes = Vec::new();
+        if file.take(cap + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > cap {
+            return CacheLookup::Invalid;
+        }
+        match decode_cache_entry(&bytes, provenance) {
+            Some(shader) => CacheLookup::Hit(Box::new(shader)),
+            None => CacheLookup::Invalid,
+        }
+    }
+
+    /// Grava a entrada do shader compilado: temporário único no mesmo
+    /// diretório com `create_new` (symlink plantado no nome temporário
+    /// não é seguido; colisão tenta o próximo nonce) e `rename` atômico
+    /// sobre o destino, substituindo inclusive entrada inválida ou
+    /// symlink. Erro é `SHADER_CACHE_IO` para o chamador decidir; o
+    /// temporário é removido em qualquer falha.
+    fn store(&self, shader: &CompiledShader) -> Result<(), ShaderDiagnostic> {
+        let bytes = encode_cache_entry(shader)?;
+        let path = self
+            .entry_path(&shader.provenance.artifact_hash)
+            .ok_or_else(|| {
+                cache_io_diag("artifact_hash fora do formato canônico; entrada não gravada")
+            })?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| {
+            cache_io_diag(format!(
+                "criar diretório do cache {}: {e}",
+                self.dir.display()
+            ))
+        })?;
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let (temp_path, mut temp_file) = loop {
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            let candidate = self.dir.join(format!(
+                ".tmp-{}-{nonce}{CACHE_ENTRY_SUFFIX}",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(cache_io_diag(format!(
+                        "criar temporário do cache {}: {e}",
+                        candidate.display()
+                    )));
+                }
+            }
+        };
+        let written = temp_file.write_all(&bytes);
+        drop(temp_file);
+        let result = written
+            .and_then(|()| std::fs::rename(&temp_path, &path))
+            .map_err(|e| cache_io_diag(format!("gravar entrada do cache {}: {e}", path.display())));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result
+    }
+}
+
+/// Desfecho de uma consulta ao cache: hit validado, ausência, ou
+/// entrada presente mas recusada na validação integral.
+enum CacheLookup {
+    Hit(Box<CompiledShader>),
+    Miss,
+    Invalid,
+}
+
+fn cache_io_diag(message: impl Into<String>) -> ShaderDiagnostic {
+    diag("SHADER_CACHE_IO", message)
+}
+
+/// Bindings como JSON canônico do cabeçalho/digest: chaves em ordem
+/// alfabética, `base_shape` explícito (`null` quando ausente) — mesma
+/// serialização na gravação e na conferência do digest.
+fn bindings_to_json(bindings: &[Binding]) -> serde_json::Value {
+    serde_json::Value::Array(
+        bindings
+            .iter()
+            .map(|binding| {
+                serde_json::json!({
+                    "base_shape": binding.base_shape,
+                    "kind": binding.kind,
+                    "name": binding.name,
+                    "slot": binding.slot,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Digest de integridade da entrada: cobre a identidade
+/// (`artifact_hash`, que por sua vez cobre fonte/entry/stage/
+/// toolchain), os bytes do SPIR-V e os bindings canônicos. Detecta
+/// corrupção em qualquer parte servida; não autentica emissor.
+fn cache_entry_digest(artifact_hash: &str, bindings_json: &[u8], spirv: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"engine-shader-cache-entry-v1\0");
+    hasher.update(artifact_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(bindings_json);
+    hasher.update(b"\0");
+    hasher.update((spirv.len() as u64).to_le_bytes());
+    hasher.update(spirv);
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// JSON canônico para os bytes da entrada: objetos com chaves
+/// ordenadas recursivamente, independente da feature
+/// `serde_json/preserve_order` que a unificação de features do
+/// workspace ligar — mesmos inputs ⇒ mesmos bytes em qualquer build.
+fn canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let sorted: BTreeMap<String, serde_json::Value> = object
+                .into_iter()
+                .map(|(key, value)| (key, canonical_json(value)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
+        }
+        other => other,
+    }
+}
+
+/// Serializa a entrada: magic + tamanho do cabeçalho (u64 LE) +
+/// cabeçalho JSON canônico (chaves alfabéticas) + SPIR-V cru. Recusa
+/// gravar shader inconsistente consigo mesmo (proveniência inválida,
+/// `spirv_hash` divergente dos bytes, bindings fora de ordem, SPIR-V
+/// ou cabeçalho acima dos tetos): entrada que a leitura recusaria
+/// nunca é escrita.
+fn encode_cache_entry(shader: &CompiledShader) -> Result<Vec<u8>, ShaderDiagnostic> {
+    shader.provenance.validate().map_err(|error| {
+        cache_io_diag(format!("proveniência inválida não entra no cache: {error}"))
+    })?;
+    if shader.spirv.len() as u64 > MAX_SPIRV_BYTES {
+        return Err(cache_io_diag(format!(
+            "SPIR-V de {} bytes excede o teto de {MAX_SPIRV_BYTES}; entrada não gravada",
+            shader.spirv.len()
+        )));
+    }
+    if shader.spirv_hash != format!("sha256:{}", sha256_hex(&shader.spirv)) {
+        return Err(cache_io_diag(
+            "spirv_hash divergente dos bytes; entrada não gravada",
+        ));
+    }
+    if shader
+        .bindings
+        .windows(2)
+        .any(|pair| pair[0].slot > pair[1].slot)
+    {
+        return Err(cache_io_diag(
+            "bindings fora de ordem por slot; entrada não gravada",
+        ));
+    }
+    let bindings_json = serde_json::to_vec(&bindings_to_json(&shader.bindings))
+        .map_err(|e| cache_io_diag(format!("serializar bindings do cache: {e}")))?;
+    let provenance_json = serde_json::to_value(&shader.provenance)
+        .map_err(|e| cache_io_diag(format!("serializar proveniência do cache: {e}")))?;
+    let header = serde_json::json!({
+        "bindings": bindings_to_json(&shader.bindings),
+        "entry_sha256": cache_entry_digest(
+            &shader.provenance.artifact_hash,
+            &bindings_json,
+            &shader.spirv,
+        ),
+        "format_version": SHADER_CACHE_FORMAT_VERSION,
+        "provenance": provenance_json,
+        "spirv_hash": shader.spirv_hash,
+        "spirv_len": shader.spirv.len(),
+    });
+    let header_bytes = serde_json::to_vec(&canonical_json(header))
+        .map_err(|e| cache_io_diag(format!("serializar cabeçalho do cache: {e}")))?;
+    if header_bytes.len() as u64 > MAX_CACHE_HEADER_BYTES {
+        return Err(cache_io_diag(format!(
+            "cabeçalho do cache de {} bytes excede o teto de {MAX_CACHE_HEADER_BYTES}; entrada não gravada",
+            header_bytes.len()
+        )));
+    }
+    let mut out =
+        Vec::with_capacity(CACHE_MAGIC.len() + 8 + header_bytes.len() + shader.spirv.len());
+    out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&shader.spirv);
+    Ok(out)
+}
+
+/// Valida integralmente uma entrada lida contra a identidade pedida.
+/// `None` para qualquer divergência — formato, tetos, campos
+/// desconhecidos/ausentes, proveniência diferente da pedida ou
+/// inválida, `spirv_hash`/digest divergentes, bindings malformados ou
+/// fora de ordem, bytes sobrando/faltando. Nunca serve parcial.
+fn decode_cache_entry(bytes: &[u8], expected: &ArtifactProvenance) -> Option<CompiledShader> {
+    let rest = bytes.strip_prefix(CACHE_MAGIC)?;
+    let (header_len_bytes, rest) = rest.split_first_chunk::<8>()?;
+    let header_len = u64::from_le_bytes(*header_len_bytes);
+    if header_len > MAX_CACHE_HEADER_BYTES {
+        return None;
+    }
+    let header_len = usize::try_from(header_len).ok()?;
+    if rest.len() < header_len {
+        return None;
+    }
+    let (header_bytes, spirv) = rest.split_at(header_len);
+    if spirv.len() as u64 > MAX_SPIRV_BYTES {
+        return None;
+    }
+    let header: serde_json::Value = serde_json::from_slice(header_bytes).ok()?;
+    let object = header.as_object()?;
+    let expected_keys: BTreeSet<&str> = [
+        "bindings",
+        "entry_sha256",
+        "format_version",
+        "provenance",
+        "spirv_hash",
+        "spirv_len",
+    ]
+    .into_iter()
+    .collect();
+    if object.keys().map(String::as_str).collect::<BTreeSet<_>>() != expected_keys {
+        return None;
+    }
+    if object.get("format_version")?.as_u64() != Some(u64::from(SHADER_CACHE_FORMAT_VERSION)) {
+        return None;
+    }
+    if object.get("spirv_len")?.as_u64() != Some(spirv.len() as u64) {
+        return None;
+    }
+    let provenance_bytes = serde_json::to_vec(object.get("provenance")?).ok()?;
+    let provenance = ArtifactProvenance::from_json(&provenance_bytes).ok()?;
+    // Divergente da identidade pedida nunca é servida, mesmo íntegra
+    // (ex.: entrada de outro shader copiada sobre este nome).
+    if &provenance != expected {
+        return None;
+    }
+    let spirv_hash = object.get("spirv_hash")?.as_str()?;
+    if spirv_hash != format!("sha256:{}", sha256_hex(spirv)) {
+        return None;
+    }
+    let bindings = parse_cached_bindings(object.get("bindings")?)?;
+    let bindings_json = serde_json::to_vec(&bindings_to_json(&bindings)).ok()?;
+    let entry_sha256 = object.get("entry_sha256")?.as_str()?;
+    if entry_sha256 != cache_entry_digest(&provenance.artifact_hash, &bindings_json, spirv) {
+        return None;
+    }
+    Some(CompiledShader {
+        spirv: spirv.to_vec(),
+        spirv_hash: spirv_hash.to_owned(),
+        bindings,
+        provenance,
+    })
+}
+
+/// Bindings do cabeçalho, estritos: array de objetos com exatamente
+/// `base_shape`/`kind`/`name`/`slot`, tipos exatos e slots em ordem
+/// não-decrescente (a ordem que [`parse_reflection`] produz).
+fn parse_cached_bindings(value: &serde_json::Value) -> Option<Vec<Binding>> {
+    let items = value.as_array()?;
+    let mut bindings = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item.as_object()?;
+        let expected_keys: BTreeSet<&str> =
+            ["base_shape", "kind", "name", "slot"].into_iter().collect();
+        if object.keys().map(String::as_str).collect::<BTreeSet<_>>() != expected_keys {
+            return None;
+        }
+        let base_shape = match object.get("base_shape")? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(shape) => Some(shape.clone()),
+            _ => return None,
+        };
+        bindings.push(Binding {
+            name: object.get("name")?.as_str()?.to_owned(),
+            slot: object.get("slot")?.as_u64()?,
+            kind: object.get("kind")?.as_str()?.to_owned(),
+            base_shape,
+        });
+    }
+    if bindings.windows(2).any(|pair| pair[0].slot > pair[1].slot) {
+        return None;
+    }
+    Some(bindings)
+}
+
 /// Extrai bindings do JSON de reflexão do Slang.
 ///
 /// Um único descriptor set é suportado: `binding.space` ausente ou `0`
@@ -2651,6 +3218,205 @@ mod tests {
             assert!(
                 shader_provenance(source, "main", "fragment", &toolchain).is_err(),
                 "não tokenizável aceito: {source:?}"
+            );
+        }
+    }
+    fn cached_shader_fixture() -> Option<super::CompiledShader> {
+        let toolchain = fake_toolchain(&"a".repeat(64));
+        let provenance = shader_provenance(
+            "float4 main() : SV_Target { return 0; }\n",
+            "main",
+            "fragment",
+            &toolchain,
+        )
+        .ok()?;
+        let spirv = b"SPIRV-FAKE".to_vec();
+        Some(super::CompiledShader {
+            spirv_hash: format!("sha256:{}", sha256_hex(&spirv)),
+            spirv,
+            bindings: vec![
+                Binding {
+                    name: "params".into(),
+                    slot: 0,
+                    kind: "constantBuffer".into(),
+                    base_shape: None,
+                },
+                Binding {
+                    name: "tex".into(),
+                    slot: 1,
+                    kind: "resource".into(),
+                    base_shape: Some("texture2D".into()),
+                },
+            ],
+            provenance,
+        })
+    }
+
+    #[test]
+    fn cache_entry_roundtrip_and_deterministic_bytes() {
+        let Some(shader) = cached_shader_fixture() else {
+            return;
+        };
+        let encoded = super::encode_cache_entry(&shader);
+        assert!(encoded.is_ok());
+        if let Ok(encoded) = encoded {
+            // Mesma entrada ⇒ mesmos bytes (determinismo do formato).
+            assert_eq!(
+                super::encode_cache_entry(&shader).ok(),
+                Some(encoded.clone())
+            );
+            let decoded = super::decode_cache_entry(&encoded, &shader.provenance);
+            assert!(decoded.is_some());
+            if let Some(decoded) = decoded {
+                assert_eq!(decoded.spirv, shader.spirv);
+                assert_eq!(decoded.spirv_hash, shader.spirv_hash);
+                assert_eq!(decoded.bindings, shader.bindings);
+                assert_eq!(decoded.provenance, shader.provenance);
+            }
+            // Proveniência pedida divergente nunca serve a entrada,
+            // mesmo íntegra.
+            let other = shader_provenance(
+                "float4 other() : SV_Target { return 1; }\n",
+                "main",
+                "fragment",
+                &fake_toolchain(&"a".repeat(64)),
+            );
+            assert!(other.is_ok());
+            if let Ok(other) = other {
+                assert!(super::decode_cache_entry(&encoded, &other).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn cache_entry_decode_rejects_malformed_headers() {
+        let Some(shader) = cached_shader_fixture() else {
+            return;
+        };
+        let encoded = super::encode_cache_entry(&shader);
+        assert!(encoded.is_ok());
+        let Ok(encoded) = encoded else {
+            return;
+        };
+        // Reescreve o cabeçalho com uma mutação JSON e mesmo SPIR-V.
+        let mutate_header = |mutate: &dyn Fn(&mut serde_json::Value)| -> Vec<u8> {
+            let magic_len = super::CACHE_MAGIC.len();
+            let header_len = u64::from_le_bytes(
+                encoded[magic_len..magic_len + 8]
+                    .try_into()
+                    .unwrap_or([0; 8]),
+            ) as usize;
+            let header_start = magic_len + 8;
+            let mut header: serde_json::Value =
+                serde_json::from_slice(&encoded[header_start..header_start + header_len])
+                    .unwrap_or(serde_json::Value::Null);
+            mutate(&mut header);
+            let header_bytes = serde_json::to_vec(&header).unwrap_or_default();
+            let mut out = Vec::new();
+            out.extend_from_slice(super::CACHE_MAGIC);
+            out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header_bytes);
+            out.extend_from_slice(&encoded[header_start + header_len..]);
+            out
+        };
+        let mutations: Vec<&dyn Fn(&mut serde_json::Value)> = vec![
+            // Campo desconhecido / ausente: formato estrito.
+            &|h| {
+                h["extra"] = serde_json::json!(1);
+            },
+            &|h| {
+                if let Some(object) = h.as_object_mut() {
+                    object.remove("spirv_hash");
+                }
+            },
+            // Tipos errados e valores divergentes.
+            &|h| h["format_version"] = serde_json::json!("1"),
+            &|h| h["spirv_len"] = serde_json::json!(999),
+            &|h| h["spirv_hash"] = serde_json::json!(format!("sha256:{}", "0".repeat(64))),
+            &|h| h["entry_sha256"] = serde_json::json!(format!("sha256:{}", "0".repeat(64))),
+            // Bindings malformados: campo extra, slot textual,
+            // base_shape numérico, fora de ordem por slot.
+            &|h| h["bindings"][0]["extra"] = serde_json::json!(1),
+            &|h| h["bindings"][0]["slot"] = serde_json::json!("0"),
+            &|h| h["bindings"][0]["base_shape"] = serde_json::json!(2),
+            &|h| {
+                if let Some(bindings) = h["bindings"].as_array_mut() {
+                    bindings.reverse();
+                }
+            },
+            &|h| h["bindings"] = serde_json::json!({}),
+        ];
+        for mutate in mutations {
+            let bytes = mutate_header(mutate);
+            assert!(
+                super::decode_cache_entry(&bytes, &shader.provenance).is_none(),
+                "cabeçalho adulterado aceito"
+            );
+        }
+        // Sem magic / truncado no tamanho do cabeçalho.
+        assert!(super::decode_cache_entry(b"", &shader.provenance).is_none());
+        assert!(super::decode_cache_entry(super::CACHE_MAGIC, &shader.provenance).is_none());
+    }
+
+    #[test]
+    fn cache_encode_refuses_inconsistent_shader() {
+        let Some(shader) = cached_shader_fixture() else {
+            return;
+        };
+
+        let mut wrong_hash = shader.clone();
+        wrong_hash.spirv_hash = format!("sha256:{}", "0".repeat(64));
+        assert!(matches!(
+            super::encode_cache_entry(&wrong_hash),
+            Err(e) if e.code == "SHADER_CACHE_IO"
+        ));
+
+        let mut unsorted = shader.clone();
+        unsorted.bindings.reverse();
+        assert!(matches!(
+            super::encode_cache_entry(&unsorted),
+            Err(e) if e.code == "SHADER_CACHE_IO"
+        ));
+
+        let mut tampered_provenance = shader.clone();
+        tampered_provenance.provenance.artifact_hash = format!("sha256:{}", "0".repeat(64));
+        assert!(matches!(
+            super::encode_cache_entry(&tampered_provenance),
+            Err(e) if e.code == "SHADER_CACHE_IO"
+        ));
+
+        let mut oversized = shader.clone();
+        oversized.spirv = vec![0; (MAX_SPIRV_BYTES + 1) as usize];
+        oversized.spirv_hash = format!("sha256:{}", sha256_hex(&oversized.spirv));
+        assert!(matches!(
+            super::encode_cache_entry(&oversized),
+            Err(e) if e.code == "SHADER_CACHE_IO"
+        ));
+    }
+
+    #[test]
+    fn cache_entry_path_only_accepts_canonical_hash() {
+        let cache = super::ShaderCache::new("cache-dir");
+        let valid = format!("sha256:{}", "a".repeat(64));
+        let path = cache.entry_path(&valid);
+        assert!(path.is_some());
+        if let Some(path) = path {
+            assert_eq!(
+                path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                Some(format!("{}.shader-cache", "a".repeat(64)))
+            );
+        }
+        for invalid in [
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "g".repeat(64)),
+            "sha256:../../etc/passwd".to_owned(),
+            "a".repeat(64),
+            String::new(),
+        ] {
+            assert!(
+                cache.entry_path(&invalid).is_none(),
+                "chave aceita: {invalid}"
             );
         }
     }
