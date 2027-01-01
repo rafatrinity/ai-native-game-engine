@@ -1546,7 +1546,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         pointer: String,
     ) {
         match value.and_then(Value::as_u64) {
-            Some(index) if usize::try_from(index).map_or(false, |index| index < target_len) => {}
+            Some(index) if usize::try_from(index).is_ok_and(|index| index < target_len) => {}
             Some(index) => out.push(diag(
                 "ASSET_INVALID_REFERENCE",
                 source_path,
@@ -2030,7 +2030,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
 
     // scenes/nodes: referências e ciclo na hierarquia.
-    if document.get("scenes").is_some_and(|value| !value.is_array()) {
+    if document
+        .get("scenes")
+        .is_some_and(|value| !value.is_array())
+    {
         push_diag(
             &mut out,
             source_path,
