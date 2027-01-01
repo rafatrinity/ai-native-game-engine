@@ -119,7 +119,12 @@ confundem:
    `ASSET_KTX2_DEVICE_UNSUPPORTED` quando nenhum alvo serve. `VkFormat`
    armazenado sem suporte no dispositivo também reprova, e `VkFormat`
    fora da tabela de suporte conhecida reprova fail-closed — nunca
-   finge suporte nem cai em fallback silencioso.
+   finge suporte nem cai em fallback silencioso. A transferência do
+   DFD só aceita linear (1) e sRGB (2): HDR (PQ/HLG) e demais curvas
+   reprovam com `ASSET_KTX2_UNSUPPORTED_TRANSFER` em vez de virar
+   linear/UNORM em silêncio, e `VkFormat` conhecido incoerente com o
+   DFD (`_SRGB` × linear ou UNORM/SNORM/float × sRGB) reprova com
+   `ASSET_KTX2_TRANSFER_MISMATCH`.
 
 Imagens glTF declaradas KTX2 (`mimeType: image/ktx2` ou URI `.ktx2`)
 são validadas na resolução — via URI, data URI ou `bufferView`

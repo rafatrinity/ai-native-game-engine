@@ -464,10 +464,10 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
         let bytes = build_ktx2(format, 0, 0, false, &vec![1u8; level]);
         Ktx2Texture::parse("t.ktx2", &bytes).must();
     }
-    let mut b = build_ktx2(146, 0, 0, false, &[5u8; 32]);
+    let mut b = build_ktx2(146, 0, 0, true, &[5u8; 32]);
     put32(&mut b, 24, 0); // 1D
     Ktx2Texture::parse("t.ktx2", &b).must();
-    let mut b = build_ktx2(146, 0, 0, false, &[5u8; 128]);
+    let mut b = build_ktx2(146, 0, 0, true, &[5u8; 128]);
     put32(&mut b, 28, 2); // depth 2
     Ktx2Texture::parse("t.ktx2", &b).must();
     // ZLIB sobre VkFormat concreto é válido.
@@ -550,4 +550,60 @@ fn ramos_de_erro_do_parser_e_alvos_do_plano() {
     let plan = texture.plan("t", support(false, true, false, true)).must();
     assert_eq!(plan.target, TranscodeTarget::Rgba8);
     assert!(plan.requires_transcode);
+}
+
+#[test]
+fn transferencia_hdr_e_inconsistencia_vkformat_dfd_reprovam() {
+    // DFD fica em 104 (header 80 + índice 24); transferFunction em +14.
+    let with_transfer = |mut bytes: Vec<u8>, transfer: u8| {
+        bytes[104 + 14] = transfer;
+        bytes
+    };
+    // HDR nunca vira linear: PQ EOTF/OETF (10/11), HLG OETF/EOTF
+    // (8/9), ITU (3) e unspecified (0) reprovam em Basis e em
+    // VkFormat concreto — sem plano UNORM silencioso.
+    for transfer in [0u8, 3, 8, 9, 10, 11, 18, 255] {
+        let basis = with_transfer(build_ktx2(0, 1, 163, false, &[3u8; 64]), transfer);
+        assert!(
+            codes(&basis).contains(&"ASSET_KTX2_UNSUPPORTED_TRANSFER".to_string()),
+            "Basis transfer={transfer}: {:?}",
+            codes(&basis)
+        );
+        let bc7 = with_transfer(build_ktx2(145, 0, 0, false, &[5u8; 64]), transfer);
+        assert!(
+            codes(&bc7).contains(&"ASSET_KTX2_UNSUPPORTED_TRANSFER".to_string()),
+            "BC7 UNORM transfer={transfer}: {:?}",
+            codes(&bc7)
+        );
+    }
+    // VkFormat _SRGB com DFD linear, e UNORM com DFD sRGB: mismatch.
+    for (format, srgb, level) in [
+        (146u32, false, 64usize), // BC7_SRGB × linear
+        (145, true, 64),          // BC7_UNORM × sRGB
+        (158, false, 64),         // ASTC_SRGB × linear
+        (157, true, 64),          // ASTC_UNORM × sRGB
+        (152, false, 64),         // ETC2_SRGB × linear
+        (151, true, 64),          // ETC2_UNORM × sRGB
+        (50, false, 256),         // RGBA8_SRGB × linear
+        (44, true, 256),          // RGBA8_UNORM × sRGB
+        (143, true, 64),          // BC6H float × sRGB
+        (160, false, 64),         // ASTC 5×4 _SRGB × linear
+    ] {
+        let bytes = build_ktx2(format, 0, 0, srgb, &vec![1u8; level]);
+        assert!(
+            codes(&bytes).contains(&"ASSET_KTX2_TRANSFER_MISMATCH".to_string()),
+            "format={format} srgb={srgb}: {:?}",
+            codes(&bytes)
+        );
+    }
+    // Pares coerentes continuam válidos (linear e sRGB).
+    for (format, srgb, level) in [
+        (145u32, false, 64usize),
+        (146, true, 64),
+        (44, false, 256),
+        (50, true, 256),
+        (143, false, 64),
+    ] {
+        Ktx2Texture::parse("t.ktx2", &build_ktx2(format, 0, 0, srgb, &vec![1u8; level])).must();
+    }
 }

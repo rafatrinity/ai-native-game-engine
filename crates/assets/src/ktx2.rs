@@ -50,6 +50,7 @@ const HEADER_LEN: usize = 80;
 const LEVEL_INDEX_ENTRY: usize = 24;
 const DFD_MODEL_ETC1S: u8 = 163;
 const DFD_MODEL_UASTC: u8 = 166;
+const DFD_TRANSFER_LINEAR: u8 = 1;
 const DFD_TRANSFER_SRGB: u8 = 2;
 
 /// Formato de armazenamento declarado no arquivo.
@@ -235,6 +236,48 @@ fn is_block_compressed(format: u32) -> bool {
     (131..=186).contains(&format)
 }
 
+/// Transferência que o `VkFormat` conhecido impõe: `Some(true)` =
+/// variante `_SRGB`, `Some(false)` = UNORM/SNORM/float (linear),
+/// `None` = formato fora da tabela (consistência não verificável aqui;
+/// o plano já reprova formato desconhecido fail-closed).
+fn format_expects_srgb(format: u32) -> Option<bool> {
+    match format {
+        // BC1/BC3/BC7/ETC2/ASTC/RGBA8 nas variantes _SRGB.
+        132
+        | 134
+        | 138
+        | VK_FORMAT_BC7_SRGB
+        | 148
+        | 150
+        | VK_FORMAT_ETC2_RGBA_SRGB
+        | VK_FORMAT_ASTC_4X4_SRGB
+        | VK_FORMAT_RGBA8_SRGB => Some(true),
+        // ASTC demais tamanhos: UNORM ímpar, _SRGB par (157..=186).
+        159..=186 => Some(format % 2 == 0),
+        // UNORM/SNORM/float conhecidos (incl. BC6H HDR): linear.
+        131
+        | 133
+        | 137
+        | 139
+        | 140
+        | 141
+        | 142
+        | 143
+        | 144
+        | VK_FORMAT_BC7_UNORM
+        | 147
+        | 149
+        | VK_FORMAT_ETC2_RGBA_UNORM
+        | 153
+        | 154
+        | 155
+        | 156
+        | VK_FORMAT_ASTC_4X4_UNORM
+        | VK_FORMAT_RGBA8_UNORM => Some(false),
+        _ => None,
+    }
+}
+
 impl Ktx2Texture {
     /// Valida um contêiner KTX2 em memória. `source_path` só rotula os
     /// diagnósticos. Qualquer inconsistência reprova com a lista
@@ -333,6 +376,7 @@ impl Ktx2Texture {
         // DFD: obrigatório, dentro do arquivo, total coerente.
         let file_len = bytes.len() as u64;
         let mut dfd_model: Option<u8> = None;
+        let mut dfd_transfer: Option<u8> = None;
         let mut srgb = false;
         let dfd_end = dfd_offset.saturating_add(dfd_length);
         if dfd_length < 28 || dfd_end > file_len || dfd_offset < HEADER_LEN as u64 {
@@ -361,7 +405,39 @@ impl Ktx2Texture {
                 );
             } else {
                 dfd_model = Some(dfd[12]);
+                dfd_transfer = Some(dfd[14]);
                 srgb = dfd[14] == DFD_TRANSFER_SRGB;
+            }
+        }
+
+        // Transferência do DFD: só linear (1) e sRGB (2) têm alvo no
+        // plano. HDR (PQ/HLG) e demais curvas NÃO viram linear em
+        // silêncio — reprovam até existir alvo que as preserve.
+        if let Some(transfer) = dfd_transfer {
+            if transfer != DFD_TRANSFER_LINEAR && transfer != DFD_TRANSFER_SRGB {
+                push(
+                    "ASSET_KTX2_UNSUPPORTED_TRANSFER",
+                    format!(
+                        "transferFunction do DFD = {transfer} sem alvo que a preserve                          (só linear=1 e sRGB=2)"
+                    ),
+                    "Converta para linear/sRGB no build ou aguarde suporte HDR no plano.",
+                );
+            } else if vk_format != 0 {
+                // VkFormat × DFD: variante _SRGB exige transferência
+                // sRGB; UNORM/SNORM/float exige linear.
+                if let Some(expects_srgb) = format_expects_srgb(vk_format) {
+                    if expects_srgb != srgb {
+                        push(
+                            "ASSET_KTX2_TRANSFER_MISMATCH",
+                            format!(
+                                "VkFormat {vk_format} {} mas o DFD declara transferência {}",
+                                if expects_srgb { "_SRGB" } else { "linear" },
+                                if srgb { "sRGB" } else { "linear" }
+                            ),
+                            "Regere o KTX2 com DFD coerente com o VkFormat.",
+                        );
+                    }
+                }
             }
         }
 
