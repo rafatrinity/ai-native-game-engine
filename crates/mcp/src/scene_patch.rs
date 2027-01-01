@@ -1293,12 +1293,14 @@ mod tests {
         // Segundo detentor (outro descritor, como outro processo)
         // espera só até o deadline curto e falha retryable.
         let short = Deadline::from_request(&json!({"timeout_ms": 30}));
-        match acquire_project_lock(&root, &short) {
-            Ok(_) => assert!(false, "segundo lock não pode travar sob o primeiro"),
-            Err(error) => {
-                assert_eq!(&*error.code, "SCENE_PROJECT_LOCKED");
-                assert!(error.retryable);
-            }
+        let second = acquire_project_lock(&root, &short);
+        assert!(
+            second.is_err(),
+            "segundo lock não pode travar sob o primeiro"
+        );
+        if let Err(error) = second {
+            assert_eq!(&*error.code, "SCENE_PROJECT_LOCKED");
+            assert!(error.retryable);
         }
         drop(first);
         assert!(
