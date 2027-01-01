@@ -9,9 +9,35 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use engine_export::{export_project, run_pak};
+use engine_export::{
+    export_project, run_pak, ArtifactIdentity, ArtifactInputFile, ArtifactProvenance,
+    ArtifactToolchain,
+};
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Proveniência mínima só para o fallback inalcançável do
+/// `unwrap_or_else` (o `assert!(is_ok)` anterior já reprova).
+fn fallback_provenance() -> ArtifactProvenance {
+    let digest = format!("sha256:{}", "0".repeat(64));
+    ArtifactProvenance::new(ArtifactIdentity {
+        source: ArtifactInputFile {
+            path: "project.toml".to_owned(),
+            sha256: digest.clone(),
+        },
+        includes: Vec::new(),
+        defines: std::collections::BTreeMap::new(),
+        toolchain: ArtifactToolchain {
+            name: "engine-export".to_owned(),
+            version: "0.0.0".to_owned(),
+            checksum: digest,
+        },
+        target: "standalone-player".to_owned(),
+        options: std::collections::BTreeMap::new(),
+        dependencies: Vec::new(),
+    })
+    .unwrap_or_else(|_| std::process::abort())
+}
 
 const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\ndefault_seed = 42\n";
 const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"ground","transform":{"position":[0.0,-0.5,0.0]},"components":[{"type":"rigid_body","body_type":"static","shape":{"kind":"box","size":[10.0,1.0,1.0]}}]},{"id":"hero","transform":{"position":[0.0,2.0,0.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}},{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}]}]}"#;
@@ -138,9 +164,30 @@ fn exported_game_runs_isolated_and_hash_matches() {
         pak_sha256: String::new(),
         pak_size_bytes: 0,
         packed_files: Vec::new(),
+        provenance_path: PathBuf::new(),
+        provenance: fallback_provenance(),
         diagnostics: Vec::new(),
     });
     assert!(report.packed_files.contains(&"logic/hero.wasm".to_owned()));
+    // Proveniência do build (#49) validável, persistida ao lado do
+    // artefato e relida pelo consumidor; o player real, sem
+    // manifesto próprio, entra pelo digest de conteúdo em options
+    // — dependencies é reservado a hash de identidade de
+    // dependência com proveniência própria.
+    assert!(report.provenance.validate().is_ok());
+    assert!(report.provenance.identity.dependencies.is_empty());
+    assert_eq!(
+        report
+            .provenance
+            .identity
+            .options
+            .get("player_content_sha256"),
+        Some(&report.artifact_sha256)
+    );
+    let persisted = fs::read(&report.provenance_path).unwrap_or_default();
+    let reread = ArtifactProvenance::from_json(&persisted);
+    assert!(reread.is_ok(), "{reread:?}");
+    assert_eq!(reread.ok().as_ref(), Some(&report.provenance));
 
     // Diretório isolado fora do workspace: só o executável e o .pak,
     // sem fontes do projeto e sem variáveis do ambiente de build.
@@ -152,6 +199,11 @@ fn exported_game_runs_isolated_and_hash_matches() {
         isolated.root
     );
     assert!(fs::copy(&report.pak_path, isolated.root.join("game.pak")).is_ok());
+    assert!(fs::copy(
+        &report.provenance_path,
+        isolated.root.join(engine_export::PROVENANCE_NAME)
+    )
+    .is_ok());
     let run = Command::new(isolated.root.join("demo"))
         .current_dir(&isolated.root)
         .env_clear()
