@@ -6,7 +6,10 @@ use engine_assets::{
     AlphaMode, DecodedImage, FilterMode, ImportedAsset, Mesh, PbrMaterial, Primitive, Sampler,
     Texture, TextureImage, TextureRef, WrapMode,
 };
-use engine_render::{render_meshes_ortho, MeshDraw, MeshRenderError, MeshView, OrthoView};
+use engine_render::{
+    render_meshes_ortho, render_meshes_perspective, MeshDraw, MeshPerspectiveView, MeshRenderError,
+    MeshView, OrthoView,
+};
 use engine_scene::Transform;
 
 fn material(color: [f32; 4]) -> PbrMaterial {
@@ -974,4 +977,148 @@ fn normal_map_perturba_com_tbn_e_handedness() {
             "w={w}: {err:?}"
         );
     }
+}
+
+fn perspective_view() -> MeshPerspectiveView {
+    MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 90.0,
+        near: 0.5,
+        far: 20.0,
+        camera_position: [0.0, 0.0, 0.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
+#[test]
+fn perspectiva_escala_com_distancia_e_clipa_near_far() {
+    let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let render_at = |z: f64| {
+        render_meshes_perspective(
+            &[MeshDraw {
+                asset: &asset,
+                transform: Transform {
+                    position: [0.0, 0.0, z],
+                    scale: [2.0, 2.0, 1.0],
+                    ..Transform::default()
+                },
+            }],
+            perspective_view(),
+        )
+        .unwrap_or_else(|_| std::process::abort())
+    };
+    let near = render_at(-2.0);
+    let far = render_at(-4.0);
+    let count = |out: &engine_render::MeshRender| {
+        out.frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != [16, 24, 40, 255])
+            .count()
+    };
+    assert!(center_pixel(&near.frame)[0] > 100);
+    assert!(
+        count(&near) > count(&far) * 3,
+        "{} vs {}",
+        count(&near),
+        count(&far)
+    );
+    assert_eq!(near, render_at(-2.0), "determinístico");
+    // Atrás da câmera e além do far: nada desenhado.
+    assert_eq!(render_at(2.0).triangles_drawn, 0);
+    assert_eq!(render_at(-30.0).triangles_drawn, 0);
+    // Cruzando o near: parte visível clipada, sem panic.
+    let mut crossing = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    crossing.meshes[0].primitives[0].positions = vec![
+        [-0.5, -0.5, 0.0],
+        [0.5, -0.5, -4.0],
+        [0.5, 0.5, -4.0],
+        [-0.5, 0.5, 0.0],
+    ];
+    let out = render_meshes_perspective(
+        &[MeshDraw {
+            asset: &crossing,
+            transform: Transform::default(),
+        }],
+        perspective_view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(out.triangles_drawn > 0);
+    assert!(count(&out) > 0);
+    // Vista inválida reprova sem frame.
+    for bad in [
+        MeshPerspectiveView {
+            fov_deg: 0.0,
+            ..perspective_view()
+        },
+        MeshPerspectiveView {
+            fov_deg: 180.0,
+            ..perspective_view()
+        },
+        MeshPerspectiveView {
+            near: 0.0,
+            ..perspective_view()
+        },
+        MeshPerspectiveView {
+            near: 20.0,
+            far: 20.0,
+            ..perspective_view()
+        },
+    ] {
+        assert!(matches!(
+            render_meshes_perspective(&[], bad),
+            Err(MeshRenderError::InvalidView)
+        ));
+    }
+}
+
+#[test]
+fn perspectiva_interpola_uv_perspective_correct() {
+    // Quad inclinado: esquerda a 2m, direita a 6m. Textura 2x1
+    // preto|vermelho nearest. Num pixel à esquerda do centro, UV
+    // perspective-correct ainda está na metade preta (u<0.5);
+    // interpolação afim de tela já estaria na vermelha (u>0.6).
+    let mut m = material([1.0, 1.0, 1.0, 1.0]);
+    m.base_color_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let mut asset = quad_asset(m);
+    asset.meshes[0].primitives[0].positions = vec![
+        [-1.0, -1.0, -2.0],
+        [1.0, -1.0, -6.0],
+        [1.0, 1.0, -6.0],
+        [-1.0, 1.0, -2.0],
+    ];
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.textures = vec![Texture {
+        sampler: Sampler {
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+        },
+        image: TextureImage::Decoded(DecodedImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0, 0, 0, 255, 255, 0, 0, 255],
+        }),
+    }];
+    let out = render_meshes_perspective(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        perspective_view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let i = ((16 * 32) + 14) * 4;
+    let px = &out.frame.pixels[i..i + 4];
+    assert!(px[0] < 40, "metade preta perspective-correct: {px:?}");
 }
