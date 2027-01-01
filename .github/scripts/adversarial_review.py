@@ -224,7 +224,7 @@ def main():
     {agents_md}
 
     ### Regras obrigatórias de revisão
-    1. Um PR = Uma Issue = Uma Camada (`layer:*`). Edição fora do `in_scope` é violação.
+    1. Um PR = Uma Issue = Uma Camada (campo `Layer` do Project 11, declarada como `layer: <camada>` no bloco yaml do PR; sem label de camada). Edição fora do `in_scope` é violação.
     2. Hierarquia de verdade: ADRs em `docs/adr/` → Contratos/schemas → Testes e `golden/` → Código na `main`.
     3. Testes existentes e `golden/` são imutáveis (salvo label `allow-test-change`).
     4. Issue `Bug` exige teste que falha antes da correção e passa depois.
