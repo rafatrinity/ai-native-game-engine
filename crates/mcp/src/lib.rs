@@ -1446,19 +1446,34 @@ fn scene_script(
 /// `physics_step` com script: mesmo motor de passo do runtime
 /// (ADR 0010 — nenhum caminho paralelo no MCP). Trap/limite do guest
 /// é erro estruturado sem sucesso parcial; nada é persistido.
-#[allow(clippy::too_many_arguments)]
-fn physics_step_with_script(
-    loaded: &Loaded,
-    scene: &Value,
-    scene_path: &str,
-    scene_id: &str,
+/// Entradas da simulação com script (agrupadas para a assinatura
+/// ficar legível sem suprimir lint).
+struct ScriptStep<'a> {
+    loaded: &'a Loaded,
+    scene: &'a Value,
+    scene_path: &'a str,
+    scene_id: &'a str,
     config: WorldConfig,
-    rotations: &BTreeMap<String, Value>,
+    rotations: &'a BTreeMap<String, Value>,
     warnings: Vec<Value>,
     script: SceneScript,
     parameters: SimulationParameters,
-    deadline: &Deadline,
-) -> Result<Value, ToolError> {
+    deadline: &'a Deadline,
+}
+
+fn physics_step_with_script(step: ScriptStep<'_>) -> Result<Value, ToolError> {
+    let ScriptStep {
+        loaded,
+        scene,
+        scene_path,
+        scene_id,
+        config,
+        rotations,
+        warnings,
+        script,
+        parameters,
+        deadline,
+    } = step;
     let raw_entities = scene
         .get("entities")
         .and_then(Value::as_array)
@@ -1535,19 +1550,19 @@ fn physics_step_with_script(
     append_canonical_rotations(&mut hash_input, rotations)?;
     let state_hash = sha256_prefixed(&hash_input);
     let world_state_hash = runtime.state_hash();
-    let simulation_result_hash = simulation_result_hash_v2(
-        &canonical,
-        &ir_hash,
+    let simulation_result_hash = simulation_result_hash_v2(&SimulationResultV2 {
+        canonical_world: &canonical,
+        ir_hash: &ir_hash,
         scene_id,
         rotations,
-        SimulationParameters {
+        parameters: SimulationParameters {
             ticks_simulated,
             ..parameters
         },
-        config.substeps,
-        config.gravity,
-        &script,
-    )?;
+        substeps: config.substeps,
+        gravity: config.gravity,
+        script: &script,
+    })?;
     let mut diagnostics: Vec<Value> = Vec::new();
     if nan_detected {
         diagnostics.push(json!({
@@ -1690,23 +1705,23 @@ fn physics_step(request: &Value, deadline: &Deadline) -> Result<Value, ToolError
     // Cena com script roda pelo motor de passo do runtime (ADR 0010);
     // sem script, o caminho e os hashes v1 abaixo ficam intactos.
     if let Some(script) = scene_script(&loaded.root, scene, scene_path)? {
-        return physics_step_with_script(
-            &loaded,
+        return physics_step_with_script(ScriptStep {
+            loaded: &loaded,
             scene,
             scene_path,
             scene_id,
             config,
-            &rotations,
+            rotations: &rotations,
             warnings,
             script,
-            SimulationParameters {
+            parameters: SimulationParameters {
                 seed,
                 dt,
                 ticks_requested: ticks,
                 ticks_simulated: 0,
             },
             deadline,
-        );
+        });
     }
     // Um tick por vez para o deadline cancelar o trabalho de fato, não só a
     // resposta. O resultado é idêntico a `step(ticks)`: mesma integração,
@@ -1874,17 +1889,30 @@ const SIMULATION_RESULT_HASH_VERSION_V2: &str = "simulation-result-v2";
 /// `inputs` não-vazio segue recusado antes da simulação). Sem a
 /// identidade do artefato, duas execuções com scripts diferentes e
 /// mesmo mundo final colidiriam no hash de execução.
-#[allow(clippy::too_many_arguments)]
-fn simulation_result_hash_v2(
-    canonical_world: &[u8],
-    ir_hash: &str,
-    scene_id: &str,
-    rotations: &BTreeMap<String, Value>,
+/// Entradas do composto v2 (agrupadas; ver
+/// [`simulation_result_hash_v2`]).
+struct SimulationResultV2<'a> {
+    canonical_world: &'a [u8],
+    ir_hash: &'a str,
+    scene_id: &'a str,
+    rotations: &'a BTreeMap<String, Value>,
     parameters: SimulationParameters,
     substeps: u32,
     gravity: Vec3,
-    script: &SceneScript,
-) -> Result<String, ToolError> {
+    script: &'a SceneScript,
+}
+
+fn simulation_result_hash_v2(result: &SimulationResultV2<'_>) -> Result<String, ToolError> {
+    let SimulationResultV2 {
+        canonical_world,
+        ir_hash,
+        scene_id,
+        rotations,
+        parameters,
+        substeps,
+        gravity,
+        script,
+    } = *result;
     let mut rotation_bytes = Vec::new();
     append_canonical_rotations(&mut rotation_bytes, rotations)?;
     let mut script_bytes = Vec::new();
