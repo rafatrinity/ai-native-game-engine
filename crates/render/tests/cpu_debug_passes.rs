@@ -99,6 +99,37 @@ fn depth_encoding_clamps_outside_the_interval() -> Result<(), RasterError> {
 }
 
 #[test]
+fn depth_encoding_survives_extreme_finite_interval() -> Result<(), RasterError> {
+    // Intervalo finito máximo: `near - far` transborda para `inf` na
+    // fórmula direta e `inf / inf` viraria NaN (cinza 0). A
+    // normalização tem de escalar antes de subtrair.
+    let mut extreme = view();
+    extreme.depth_near_z = f64::MAX;
+    extreme.depth_far_z = -f64::MAX;
+    // Meio do intervalo: t = 0.5, cinza 128 (não 0 do NaN).
+    let middle = rasterize_debug_ortho(
+        &[body([0.0, 0.0, 0.0], SnapshotBodyKind::Dynamic)],
+        extreme,
+    )?;
+    assert_eq!(pixel(&middle.depth, 8, 8), [128, 128, 128, 255]);
+    // Face frontal além do near (z + meia-extensão transborda para
+    // +inf): grampeia em 255, nunca NaN.
+    let beyond = rasterize_debug_ortho(
+        &[body([0.0, 0.0, f64::MAX], SnapshotBodyKind::Dynamic)],
+        extreme,
+    )?;
+    assert_eq!(pixel(&beyond.depth, 8, 8), [255, 255, 255, 255]);
+    // Extremo distante: 0, com o corpo ainda desenhado.
+    let far = rasterize_debug_ortho(
+        &[body([0.0, 0.0, -f64::MAX], SnapshotBodyKind::Dynamic)],
+        extreme,
+    )?;
+    assert_eq!(pixel(&far.depth, 8, 8), [0, 0, 0, 255]);
+    assert_eq!(pixel(&far.color, 8, 8), DYNAMIC_RGBA);
+    Ok(())
+}
+
+#[test]
 fn empty_scene_is_all_background() -> Result<(), RasterError> {
     let frames = rasterize_debug_ortho(&[], view())?;
     assert!(frames

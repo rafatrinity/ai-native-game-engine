@@ -291,8 +291,26 @@ pub fn rasterize_ortho_cancellable(
 /// (`depth_near_z`) = 255, longe (`depth_far_z`) = 0, fora do
 /// intervalo grampeado. Só aritmética `f64` básica e arredondamento
 /// para o inteiro mais próximo — determinístico entre máquinas.
+///
+/// Sem overflow: grampeia antes de subtrair (face frontal pode ser
+/// `+inf` por `z + meia-extensão` com ambos finitos) e, se alguma
+/// diferença ainda transbordar (intervalo finito extremo, ex.
+/// `near = f64::MAX`, `far = -f64::MAX`, em que `near - far` é
+/// `inf` e `inf / inf` seria NaN), normaliza com os termos
+/// divididos por 2 — escala exata em binário, diferenças finitas e
+/// denominador positivo nesse ramo. Fora dele, a fórmula direta é
+/// bit a bit a de antes.
 fn depth_gray(front_z: f64, view: CpuDebugView) -> [u8; 4] {
-    let t = ((front_z - view.depth_far_z) / (view.depth_near_z - view.depth_far_z)).clamp(0.0, 1.0);
+    let clamped = front_z.clamp(view.depth_far_z, view.depth_near_z);
+    let numerator = clamped - view.depth_far_z;
+    let denominator = view.depth_near_z - view.depth_far_z;
+    let t = if numerator.is_finite() && denominator.is_finite() {
+        numerator / denominator
+    } else {
+        (clamped / 2.0 - view.depth_far_z / 2.0)
+            / (view.depth_near_z / 2.0 - view.depth_far_z / 2.0)
+    }
+    .clamp(0.0, 1.0);
     let gray = (t * 255.0).round() as u8;
     [gray, gray, gray, 255]
 }
