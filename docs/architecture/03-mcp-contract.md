@@ -538,6 +538,25 @@ Sem mudar os schemas v1, o servidor stdio impõe tetos com erro estruturado:
 - Log JSON por chamada de ferramenta em `stderr` (ferramenta, duração,
   ok/erro, id de correlação, sem payload); `stdout` carrega só JSON-RPC.
 
+## Robustez do transporte e do `scene_patch` (fuzzing determinístico, fatia 3b da #72)
+
+`crates/mcp/tests/fuzz_properties.rs` muta sementes válidas com RNG
+próprio semeado (splitmix64, sem dependência nova), no mesmo desenho da
+fatia 3a do parser IR: truncar, trocar byte (incl. UTF-8 inválido no
+transporte), apagar/duplicar trecho, injetar token hostil e aninhamento
+profundo, mais entradas degeneradas e linha acima do teto de 1 MiB.
+Propriedades no CI existente, com orçamento fixo de iterações: o
+transporte nunca quebra — toda saída é envelope JSON-RPC 2.0 com
+`result` xor `error`, respostas nunca excedem as linhas de entrada, o
+servidor segue respondendo após o lote hostil e o mesmo lote produz as
+mesmas respostas; o `scene_patch` mutado (envelope completo e
+`operations` com envelope íntegro, sobre fixture descartável resetada
+por execução) nunca quebra — `Err` é sempre erro estruturado com a cena
+em disco byte a byte intacta, `Ok` avança a revisão exatamente 1 com o
+projeto resultante válido, e a mesma entrada sobre o mesmo estado
+inicial produz o mesmo desfecho e os mesmos bytes finais.
+libFuzzer/cargo-fuzz (toolchain nightly) não é usado.
+
 ## Erros estruturados
 
 Toda falha e todo diagnóstico usam `schemas/mcp/v1/error.schema.json`:
