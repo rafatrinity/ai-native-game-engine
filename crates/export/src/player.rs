@@ -22,7 +22,7 @@ use engine_assets::{GltfImporter, ImportedAsset};
 use engine_ir::pak::{read_pak, sha256_prefixed, Pak, PakError};
 use engine_ir::{parse_document, DocumentKind};
 use engine_physics::{Vec3, WorldConfig};
-use engine_render::{encode_png, render_meshes_ortho, MeshDraw, OrthoView};
+use engine_render::{encode_png, render_meshes_ortho, MeshDraw, MeshView, OrthoView};
 use engine_runtime::{Runtime, RuntimeError};
 use engine_scene::{Component, Entity, Projection, Scene};
 use serde_json::Value;
@@ -267,7 +267,8 @@ fn render_scene_frame(
 ) -> Result<(String, usize, Vec<u8>, Vec<String>), PlayerError> {
     let mut warnings = Vec::new();
     // Vista a partir da câmera principal (ou primeira câmera).
-    let mut center = [0.0, 0.0];
+    let mut camera_position = [0.0, 0.0, 0.0];
+    let mut camera_rotation = [0.0, 0.0, 0.0, 1.0];
     let mut pixels_per_meter = 32.0;
     let camera = entities
         .iter()
@@ -302,13 +303,15 @@ fn render_scene_frame(
         });
     match camera {
         Some((entity, Projection::Orthographic, ortho_size)) => {
-            center = [entity.transform.position[0], entity.transform.position[1]];
+            camera_position = entity.transform.position;
+            camera_rotation = entity.transform.rotation;
             if let Some(size) = ortho_size.filter(|s| s.is_finite() && *s > 0.0) {
                 pixels_per_meter = f64::from(FRAME_HEIGHT) / size;
             }
         }
         Some((entity, Projection::Perspective, _)) => {
-            center = [entity.transform.position[0], entity.transform.position[1]];
+            camera_position = entity.transform.position;
+            camera_rotation = entity.transform.rotation;
             warnings.push(
                 "câmera perspectiva renderizada na vista ortográfica default da fatia 1 da #127"
                     .to_owned(),
@@ -410,11 +413,15 @@ fn render_scene_frame(
         .collect();
     let rendered = render_meshes_ortho(
         &mesh_draws,
-        OrthoView {
-            width: FRAME_WIDTH,
-            height: FRAME_HEIGHT,
-            pixels_per_meter,
-            center,
+        MeshView {
+            view: OrthoView {
+                width: FRAME_WIDTH,
+                height: FRAME_HEIGHT,
+                pixels_per_meter,
+                center: [0.0, 0.0],
+            },
+            camera_position,
+            camera_rotation,
         },
     )
     .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))?;

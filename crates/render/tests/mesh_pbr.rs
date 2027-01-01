@@ -3,7 +3,7 @@
 
 use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
 use engine_assets::{AlphaMode, ImportedAsset, Mesh, PbrMaterial, Primitive, TextureRef};
-use engine_render::{render_meshes_ortho, MeshDraw, MeshRenderError, OrthoView};
+use engine_render::{render_meshes_ortho, MeshDraw, MeshRenderError, MeshView, OrthoView};
 use engine_scene::Transform;
 
 fn material(color: [f32; 4]) -> PbrMaterial {
@@ -65,12 +65,16 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
     }
 }
 
-fn view() -> OrthoView {
-    OrthoView {
-        width: 32,
-        height: 32,
-        pixels_per_meter: 16.0,
-        center: [0.0, 0.0],
+fn view() -> MeshView {
+    MeshView {
+        view: OrthoView {
+            width: 32,
+            height: 32,
+            pixels_per_meter: 16.0,
+            center: [0.0, 0.0],
+        },
+        camera_position: [0.0, 0.0, 0.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
     }
 }
 
@@ -209,13 +213,22 @@ fn textura_declarada_gera_warning_explicito() {
 #[test]
 fn invalidos_reprovam_sem_frame() {
     let asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
-    let bad_view = OrthoView { width: 0, ..view() };
+    let bad_view = MeshView {
+        view: OrthoView {
+            width: 0,
+            ..view().view
+        },
+        ..view()
+    };
     assert!(matches!(
         render_meshes_ortho(&[], bad_view),
         Err(MeshRenderError::InvalidDimensions { .. })
     ));
-    let bad_scale = OrthoView {
-        pixels_per_meter: f64::NAN,
+    let bad_scale = MeshView {
+        view: OrthoView {
+            pixels_per_meter: f64::NAN,
+            ..view().view
+        },
         ..view()
     };
     assert_eq!(
@@ -338,25 +351,32 @@ fn vista_e_draw_invalidos_sem_frame() {
         asset: &asset,
         transform: Transform::default(),
     }];
-    for bad_view in [
-        OrthoView { width: 0, ..view() },
+    for bad_ortho in [
+        OrthoView {
+            width: 0,
+            ..view().view
+        },
         OrthoView {
             height: 0,
-            ..view()
+            ..view().view
         },
         OrthoView {
             pixels_per_meter: 0.0,
-            ..view()
+            ..view().view
         },
         OrthoView {
             pixels_per_meter: f64::NAN,
-            ..view()
+            ..view().view
         },
         OrthoView {
             center: [f64::INFINITY, 0.0],
-            ..view()
+            ..view().view
         },
     ] {
+        let bad_view = MeshView {
+            view: bad_ortho,
+            ..view()
+        };
         assert!(
             render_meshes_ortho(&draw, bad_view).is_err(),
             "{bad_view:?}"
@@ -477,4 +497,85 @@ fn sem_material_degenerado_e_fora_da_tela() {
     let out = render_meshes_ortho(&[], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 0);
     assert!(out.warnings.is_empty());
+}
+
+#[test]
+fn normal_escala_nao_uniforme_usa_inversa_transposta() {
+    // Normal diagonal; escala x4 deve incliná-la para +z (n/scale),
+    // clareando o centro vs. sem escala. Sem inversa-transposta o
+    // sombreamento seria idêntico.
+    let mut asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    asset.meshes[0].primitives[0].normals = Some(vec![[diag, 0.0, diag]; 4]);
+    let plain = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let scaled = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform {
+                scale: [4.0, 1.0, 1.0],
+                ..Transform::default()
+            },
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(
+        center_pixel(&scaled.frame)[0] > center_pixel(&plain.frame)[0],
+        "inversa-transposta clareia: {:?} vs {:?}",
+        center_pixel(&scaled.frame),
+        center_pixel(&plain.frame)
+    );
+}
+
+#[test]
+fn camera_orientacao_gira_vista_e_culling() {
+    // Câmera girada 180° em Y olha +z: quad frontal (+z) vira costas
+    // (cull) e, double-sided, aparece espelhado em x.
+    let turned = MeshView {
+        camera_rotation: [0.0, 1.0, 0.0, 0.0],
+        ..view()
+    };
+    let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let culled = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        turned,
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(culled.triangles_drawn, 0);
+
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.materials[0].double_sided = true;
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform {
+            position: [0.75, 0.0, 0.0],
+            scale: [0.5, 0.5, 0.5],
+            ..Transform::default()
+        },
+    };
+    let out = render_meshes_ortho(&[draw], turned).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 2);
+    let left = ((16 * 32) + 3) * 4;
+    let right = ((16 * 32) + 28) * 4;
+    assert!(out.frame.pixels[left] > 16, "espelhado p/ esquerda");
+    assert_eq!(&out.frame.pixels[right..right + 4], &[16, 24, 40, 255]);
+    // Quaternion de câmera inválido reprova.
+    let bad = MeshView {
+        camera_rotation: [0.0; 4],
+        ..view()
+    };
+    assert_eq!(
+        render_meshes_ortho(&[], bad),
+        Err(MeshRenderError::InvalidView)
+    );
 }

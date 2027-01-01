@@ -4,9 +4,10 @@
 //! Consome o [`ImportedAsset`] do `engine-assets` (geometria
 //! triangular e materiais metallic-roughness) com o [`Transform`] da
 //! entidade da cena e produz um frame ortográfico determinístico:
-//! depth test por pixel (câmera em `+z` olhando `-z`, como os passes
-//! de debug), backface culling respeitando `doubleSided`, normais
-//! interpoladas (fallback: normal da face) e sombreamento PBR por
+//! depth test por pixel (pose da câmera em [`MeshView`]; identidade =
+//! câmera em `+z` olhando `-z`), backface culling respeitando
+//! `doubleSided`, normais interpoladas com inversa-transposta sob
+//! escala não-uniforme (fallback: normal da face) e sombreamento PBR por
 //! fatores (difuso Lambert escalado por `1 - metallic`, especular GGX
 //! simplificado com `roughness`/`metallic`, emissivo e `alphaMode`
 //! opaque/mask/blend, blend ordenado por profundidade sem escrever
@@ -33,6 +34,20 @@ pub const MESH_LIGHT_DIR: [f64; 3] = [-0.45, 0.75, 0.65];
 /// Teto de triângulos por frame (protege contra asset hostil forçando
 /// trabalho ilimitado no tier CPU).
 pub const MAX_MESH_TRIANGLES: usize = 2_000_000;
+
+/// Vista de malha: ortográfica + pose da câmera. A orientação gira o
+/// mundo para o espaço da câmera (`R⁻¹·(p − posição)`); identidade =
+/// câmera em `+z` olhando `-z`, `x` direita, `y` cima. `view.center`
+/// é o centro em espaço de câmera projetado no centro do frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshView {
+    /// Dimensões/escala/centro ortográficos.
+    pub view: OrthoView,
+    /// Posição da câmera no mundo, finita.
+    pub camera_position: [f64; 3],
+    /// Orientação da câmera, quaternion `[x, y, z, w]` não-nulo.
+    pub camera_rotation: [f64; 4],
+}
 
 /// Uma malha importada posicionada pelo transform da entidade.
 #[derive(Debug, Clone, Copy)]
@@ -146,13 +161,19 @@ fn transform_point(t: &Transform, p: [f32; 3]) -> V3 {
 }
 
 fn transform_normal(t: &Transform, n: [f32; 3]) -> V3 {
-    // Escala não-uniforme exigiria inversa-transposta; nesta fatia a
-    // normal é rotacionada e renormalizada (declarado no módulo).
-    let rotated = rotate(
-        t.rotation,
-        [f64::from(n[0]), f64::from(n[1]), f64::from(n[2])],
-    );
-    normalize(rotated).unwrap_or([0.0, 0.0, 1.0])
+    // Inversa-transposta de R·S é R·S⁻¹: divide pela escala antes de
+    // rotacionar (escala > 0 validada), renormaliza no fim.
+    let unscaled = [
+        f64::from(n[0]) / t.scale[0],
+        f64::from(n[1]) / t.scale[1],
+        f64::from(n[2]) / t.scale[2],
+    ];
+    normalize(rotate(t.rotation, unscaled)).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// Mundo -> espaço de câmera: `R⁻¹·(p − posição)` (quaternion unitário).
+fn to_camera(camera_position: V3, inv_rotation: [f64; 4], p: V3) -> V3 {
+    rotate(inv_rotation, sub(p, camera_position))
 }
 
 fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderError> {
@@ -295,8 +316,9 @@ struct Triangle {
 /// nenhum frame parcial é devolvido.
 pub fn render_meshes_ortho(
     draws: &[MeshDraw<'_>],
-    view: OrthoView,
+    mesh_view: MeshView,
 ) -> Result<MeshRender, MeshRenderError> {
+    let view = mesh_view.view;
     if view.width == 0
         || view.height == 0
         || view.width > MAX_PNG_DIMENSION
@@ -307,13 +329,26 @@ pub fn render_meshes_ortho(
             height: view.height,
         });
     }
+    let cam_qlen = mesh_view
+        .camera_rotation
+        .iter()
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt();
     if !view.pixels_per_meter.is_finite()
         || view.pixels_per_meter <= 0.0
         || !view.center[0].is_finite()
         || !view.center[1].is_finite()
+        || !mesh_view.camera_position.iter().all(|v| v.is_finite())
+        || !mesh_view.camera_rotation.iter().all(|v| v.is_finite())
+        || !(cam_qlen.is_finite() && cam_qlen > 0.0)
     {
         return Err(MeshRenderError::InvalidView);
     }
+    // Inversa do quaternion unitário = conjugado.
+    let q = mesh_view.camera_rotation.map(|v| v / cam_qlen);
+    let inv_rotation = [-q[0], -q[1], -q[2], q[3]];
+    let camera_position = mesh_view.camera_position;
     let mut total = 0usize;
     for (index, draw) in draws.iter().enumerate() {
         total += validate_draw(index, draw)?;
@@ -350,7 +385,13 @@ pub fn render_meshes_ortho(
                     .map_or_else(default_material, |m| draw.asset.materials[m].clone());
                 for tri in prim.indices.as_chunks::<3>().0 {
                     let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                    let points = idx.map(|i| transform_point(&transform, prim.positions[i]));
+                    let points = idx.map(|i| {
+                        to_camera(
+                            camera_position,
+                            inv_rotation,
+                            transform_point(&transform, prim.positions[i]),
+                        )
+                    });
                     let face = cross(sub(points[1], points[0]), sub(points[2], points[0]));
                     let face_normal = normalize(face).unwrap_or([0.0, 0.0, 0.0]);
                     // Câmera em +z: frente é normal com z > 0.
@@ -359,10 +400,10 @@ pub fn render_meshes_ortho(
                     }
                     let flip = face_normal[2] < 0.0;
                     let normals = idx.map(|i| {
-                        let n = prim
-                            .normals
-                            .as_ref()
-                            .map_or(face_normal, |ns| transform_normal(&transform, ns[i]));
+                        let n = prim.normals.as_ref().map_or(face_normal, |ns| {
+                            // Normal de mundo -> câmera (rotação pura).
+                            rotate(inv_rotation, transform_normal(&transform, ns[i]))
+                        });
                         if flip {
                             scale(n, -1.0)
                         } else {
@@ -394,7 +435,12 @@ pub fn render_meshes_ortho(
         chunk.copy_from_slice(&BACKGROUND_RGBA);
     }
     let mut depth = vec![f64::NEG_INFINITY; width * height];
-    let light = normalize(MESH_LIGHT_DIR).unwrap_or([0.0, 0.0, 1.0]);
+    // Luz fixa é direção de mundo; sombreamento em espaço de câmera.
+    let light = normalize(rotate(
+        inv_rotation,
+        normalize(MESH_LIGHT_DIR).unwrap_or([0.0, 0.0, 1.0]),
+    ))
+    .unwrap_or([0.0, 0.0, 1.0]);
     let mut drawn = 0usize;
 
     let rasterize = |tri: &Triangle, write_depth: bool, pixels: &mut [u8], depth: &mut [f64]| {

@@ -158,7 +158,10 @@ consumidor executa com o decodificador da plataforma.
   (`declared_dependency_paths`, relativas ao mesh, sem escapar do
   projeto) e o player importa do `.pak` e renderiza PBR por fatores
   no tier CPU (`engine-render::render_meshes_ortho`), reportando
-  `frame_hash` e PNG via `--frame`. Amostragem de textura/KTX2,
+  `frame_hash` e PNG via `--frame`. Normais sob escala não-uniforme
+  usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
+  (posição + orientação) gira o mundo para o espaço de câmera
+  (`MeshView`). Amostragem de textura/KTX2,
   perspectiva, sombras, nós do documento e render no MCP são fatias
   seguintes; textura declarada gera warning explícito no frame.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;
