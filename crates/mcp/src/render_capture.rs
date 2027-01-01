@@ -2433,6 +2433,29 @@ mod tests {
     }
 
     #[test]
+    fn mesh_warning_becomes_diagnostic() {
+        // texCoord != 0 gera warning do render -> diagnóstico MCP.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let gltf = fs::read_to_string(fixture.root.join("assets/hero.gltf"))
+            .unwrap_or_default()
+            .replace(
+                r#""baseColorFactor":[1.0,0.0,0.0,1.0]"#,
+                r#""baseColorFactor":[1.0,0.0,0.0,1.0],"baseColorTexture":{"index":0}"#,
+            )
+            .replace(
+                r#""buffers""#,
+                r#""textures":[{"source":0}],"images":[{"uri":"hero.jpg","mimeType":"image/jpeg"}],"buffers""#,
+            );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.jpg"), [255, 216, 255, 217]).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+    }
+
+    #[test]
     fn missing_mesh_fails_closed_without_publishing() {
         // Antes (fatia anterior) mesh ausente era warning e captura
         // sucedia sem desenhar; agora color exige a malha real.
