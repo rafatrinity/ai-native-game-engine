@@ -31,10 +31,12 @@ rede de autoria). O crate nunca toca disco ou rede.
 
 - Contêineres: `.gltf` (JSON) e `.glb` (chunks JSON + BIN).
 - Geometria: primitivas triangulares (`mode` 4 ou ausente) com `POSITION`
-  (VEC3 float, `min`/`max` obrigatórios e conferidos), `NORMAL` e
-  `TEXCOORD_0` opcionais, índices ubyte/ushort/uint ou sequência implícita.
-  Accessors interleaved (`byteStride`), normalizados e sem `bufferView`
-  (zeros) são lidos conforme a especificação.
+  (VEC3 float, `min`/`max` obrigatórios e conferidos), `NORMAL` (VEC3
+  float ou byte/short `normalized`) e `TEXCOORD_0` (VEC2 float ou
+  ubyte/ushort `normalized`) opcionais, índices ubyte/ushort/uint nunca
+  `normalized` ou sequência implícita. Combinação fora disso reprova.
+  Accessors interleaved (`byteStride`) e sem `bufferView` (zeros) são
+  lidos conforme a especificação.
 - Materiais PBR metallic-roughness básicos: fatores de cor base,
   metálico, rugosidade e emissivo (defaults do glTF materializados),
   `alphaMode`/`alphaCutoff`, `doubleSided` e referências de textura dos
@@ -50,8 +52,11 @@ rede de autoria). O crate nunca toca disco ou rede.
   de fallback: `extensionsRequired`, primitivas não triangulares, accessors
   sparse, versões diferentes de 2.0. Animação/skinning têm as referências
   validadas, mas os dados não são importados.
-- Tetos defensivos: fonte ≤ 64 MiB, buffers somados ≤ 256 MiB, accessor
-  ≤ 16.777.216 elementos.
+- Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
+  imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução —
+  buffer cujo `byteLength` declarado já estoura o orçamento restante nem
+  é resolvido, e após o teto nenhuma dependência seguinte é resolvida —
+  e accessor ≤ 16.777.216 elementos.
 - URIs externas: só relativas, sem esquema/`..`/barra invertida,
   percent-decodificadas antes de chegar ao resolver. Data URIs base64 são
   decodificadas; buffers declaram `byteLength` conferido contra os bytes

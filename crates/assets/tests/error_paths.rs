@@ -792,3 +792,73 @@ fn duplicate_dependency_with_different_content_fails() {
         "{result:?}"
     );
 }
+
+#[test]
+fn normalized_indices_are_rejected() {
+    // B1: indices normalized converteria 1 -> 1/65535 em f32 e o índice
+    // truncado viraria 0 silenciosamente; a especificação proíbe.
+    let mut document = valid_document();
+    document["accessors"][3]["normalized"] = json!(true);
+    let result = import(&document);
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        codes(&result).iter().any(|c| c == "ASSET_INVALID_GEOMETRY"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn normal_and_texcoord_component_types_are_validated() {
+    // B2: NORMAL só float ou byte/short normalized; TEXCOORD_0 só float
+    // ou ubyte/ushort normalized (glTF 2.0). Qualquer outra combinação
+    // reprova em vez de decodificar valores sem sentido.
+    let cases: Vec<(&str, usize, u64, bool)> = vec![
+        ("NORMAL ubyte normalized", 1, 5121, true),
+        ("NORMAL ushort normalized", 1, 5123, true),
+        ("NORMAL byte sem normalized", 1, 5120, false),
+        ("NORMAL short sem normalized", 1, 5122, false),
+        ("NORMAL uint", 1, 5125, false),
+        ("TEXCOORD byte normalized", 2, 5120, true),
+        ("TEXCOORD short normalized", 2, 5122, true),
+        ("TEXCOORD ubyte sem normalized", 2, 5121, false),
+        ("TEXCOORD ushort sem normalized", 2, 5123, false),
+        ("TEXCOORD uint", 2, 5125, false),
+    ];
+    for (name, accessor, component_type, normalized) in cases {
+        let mut document = valid_document();
+        document["accessors"][accessor]["componentType"] = json!(component_type);
+        document["accessors"][accessor]["normalized"] = json!(normalized);
+        let result = import(&document);
+        assert!(result.is_err(), "{name} deveria reprovar: {result:?}");
+        assert!(
+            codes(&result).iter().any(|c| c == "ASSET_INVALID_GEOMETRY"),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn declared_buffer_bytes_over_limit_are_not_resolved() {
+    // B3: o teto de memória é incremental — buffer cujo byteLength
+    // declarado já estoura o orçamento nem é resolvido (zero alocação
+    // via resolver), e dependências seguintes não são resolvidas.
+    use std::cell::Cell;
+    let mut document = valid_document();
+    document["buffers"] = json!([
+        {"byteLength": engine_assets::MAX_BUFFER_BYTES_TOTAL as u64 + 1, "uri": "big.bin"},
+        {"byteLength": 4, "uri": "hero.bin"}
+    ]);
+    let bytes = serde_json::to_vec(&document).unwrap_or_default();
+    let calls = Cell::new(0usize);
+    let counting = |_uri: &str| {
+        calls.set(calls.get() + 1);
+        Some(vec![0u8; 4])
+    };
+    let result = importer().import("assets/hero.gltf", &bytes, &counting);
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        codes(&result).iter().any(|c| c == "ASSET_LIMIT_EXCEEDED"),
+        "{result:?}"
+    );
+    assert_eq!(calls.get(), 0, "resolver não pode ser chamado além do teto");
+}

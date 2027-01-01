@@ -40,6 +40,11 @@ pub const IMPORTER_VERSION: u32 = 1;
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
 pub const MAX_BUFFER_BYTES_TOTAL: usize = 256 * 1024 * 1024;
+/// Teto de memória de dependências resolvidas (buffers + imagens),
+/// imposto incrementalmente durante a resolução: buffer cujo
+/// `byteLength` declarado já estoura o orçamento restante nem é
+/// resolvido, e nenhuma dependência seguinte é resolvida após o teto.
+pub const MAX_DEPENDENCY_BYTES_TOTAL: usize = MAX_BUFFER_BYTES_TOTAL;
 /// Teto de elementos por accessor (protege contra accessor sem bufferView
 /// declarando contagem absurda e forçando alocação).
 pub const MAX_ACCESSOR_COUNT: u64 = 16_777_216;
@@ -379,6 +384,7 @@ struct Prepared {
     content_hash: String,
 }
 
+#[derive(Debug)]
 struct Resolved {
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
@@ -638,6 +644,29 @@ fn resolve_dependencies(
     glb_binary: Option<&[u8]>,
     resolver: &DependencyResolver<'_>,
 ) -> Result<Resolved, Vec<Diagnostic>> {
+    resolve_dependencies_with_limit(
+        source_path,
+        document,
+        glb_binary,
+        resolver,
+        MAX_DEPENDENCY_BYTES_TOTAL,
+    )
+}
+
+/// Orçamento de memória incremental (B3): buffers e imagens dividem o
+/// mesmo teto, cobrado a cada dependência resolvida — nunca depois de
+/// resolver tudo. Buffer cujo `byteLength` declarado já estoura o
+/// orçamento restante não é resolvido (o resolver nem é chamado, zero
+/// alocação); bytes efetivamente devolvidos acima do restante são
+/// descartados sem registrar/reter; após o teto, nenhuma dependência
+/// seguinte é resolvida.
+fn resolve_dependencies_with_limit(
+    source_path: &str,
+    document: &Value,
+    glb_binary: Option<&[u8]>,
+    resolver: &DependencyResolver<'_>,
+    limit: usize,
+) -> Result<Resolved, Vec<Diagnostic>> {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut dependencies: BTreeMap<String, ResolvedDependency> = BTreeMap::new();
     let mut register =
@@ -663,9 +692,37 @@ fn resolve_dependencies(
         };
 
     let mut buffers: Vec<Vec<u8>> = Vec::new();
-    let mut total_buffer_bytes: usize = 0;
+    let mut total_dependency_bytes: usize = 0;
+    let mut limit_exceeded = false;
+    // Cobra `bytes` do orçamento; `false` (e diagnóstico) se estourar.
+    macro_rules! charge {
+        ($bytes:expr, $pointer:expr) => {{
+            let bytes: usize = $bytes;
+            if bytes > limit.saturating_sub(total_dependency_bytes) {
+                diagnostics.push(diag(
+                    "ASSET_LIMIT_EXCEEDED",
+                    source_path,
+                    Some($pointer.to_string()),
+                    format!(
+                        "dependências (buffers + imagens) excedem o teto de {limit} bytes \
+                         ({total_dependency_bytes} já resolvidos, próxima com {bytes})"
+                    ),
+                    Some("Reduza ou divida o asset.".into()),
+                ));
+                limit_exceeded = true;
+                false
+            } else {
+                total_dependency_bytes += bytes;
+                true
+            }
+        }};
+    }
+
     if let Some(declared) = as_array(document, "buffers") {
         for (index, buffer) in declared.iter().enumerate() {
+            if limit_exceeded {
+                break;
+            }
             let pointer = format!("/buffers/{index}");
             let byte_length = buffer.get("byteLength").and_then(Value::as_u64);
             let byte_length = match byte_length {
@@ -682,6 +739,16 @@ fn resolve_dependencies(
                     continue;
                 }
             };
+            // Pré-cobrança pelo tamanho declarado: estourar aqui significa
+            // não resolver (nem decodificar data URI, nem copiar o BIN).
+            let declared_len = usize::try_from(byte_length).unwrap_or(usize::MAX);
+            if !charge!(declared_len, format!("{pointer}/byteLength")) {
+                buffers.push(Vec::new());
+                break;
+            }
+            // A cobrança declarada é substituída pelos bytes efetivamente
+            // devolvidos (resolver pode entregar mais que o declarado).
+            total_dependency_bytes -= declared_len;
             let uri = buffer.get("uri").and_then(Value::as_str);
             let data: Option<Vec<u8>> = match uri {
                 None => {
@@ -726,15 +793,18 @@ fn resolve_dependencies(
                 Some(uri) => match normalize_uri(uri) {
                     Ok(normalized) => match resolver(&normalized) {
                         Some(data) => {
-                            let used_len = usize::try_from(byte_length)
-                                .unwrap_or(usize::MAX)
-                                .min(data.len());
-                            register(
-                                &normalized,
-                                &data[..used_len],
-                                &format!("{pointer}/uri"),
-                                &mut diagnostics,
-                            );
+                            // Só registra dentro do orçamento: registrar
+                            // hasheia e retém metadados de bytes que serão
+                            // descartados pelo teto.
+                            if data.len() <= limit.saturating_sub(total_dependency_bytes) {
+                                let used_len = declared_len.min(data.len());
+                                register(
+                                    &normalized,
+                                    &data[..used_len],
+                                    &format!("{pointer}/uri"),
+                                    &mut diagnostics,
+                                );
+                            }
                             Some(data)
                         }
                         None => {
@@ -762,6 +832,11 @@ fn resolve_dependencies(
             };
             match data {
                 Some(mut data) => {
+                    if !charge!(data.len(), format!("{pointer}/byteLength")) {
+                        // Descarta sem reter; nada mais é resolvido.
+                        buffers.push(Vec::new());
+                        break;
+                    }
                     if (data.len() as u64) < byte_length {
                         diagnostics.push(diag(
                             "ASSET_INVALID_BUFFER",
@@ -777,8 +852,7 @@ fn resolve_dependencies(
                     } else {
                         // Bytes além de byteLength (padding de GLB, por
                         // exemplo) não fazem parte do buffer.
-                        data.truncate(usize::try_from(byte_length).unwrap_or(usize::MAX));
-                        total_buffer_bytes = total_buffer_bytes.saturating_add(data.len());
+                        data.truncate(declared_len);
                         buffers.push(data);
                     }
                 }
@@ -786,58 +860,61 @@ fn resolve_dependencies(
             }
         }
     }
-    if total_buffer_bytes > MAX_BUFFER_BYTES_TOTAL {
-        diagnostics.push(diag(
-            "ASSET_LIMIT_EXCEEDED",
-            source_path,
-            Some("/buffers".into()),
-            format!("buffers somam {total_buffer_bytes} bytes, teto de {MAX_BUFFER_BYTES_TOTAL}"),
-            Some("Reduza ou divida o asset.".into()),
-        ));
-    }
 
     // Imagens externas também são dependências resolvidas e hasheadas,
     // mesmo sem decodificação nesta fatia: referência quebrada reprova.
-    if let Some(images) = as_array(document, "images") {
-        for (index, image) in images.iter().enumerate() {
-            let pointer = format!("/images/{index}");
-            match image.get("uri").and_then(Value::as_str) {
-                Some(uri) if uri.starts_with("data:") => {
-                    if let Err(message) = decode_data_uri(uri) {
-                        diagnostics.push(diag(
+    // Sem tamanho declarado, a cobrança é pelos bytes devolvidos, antes
+    // de registrar/reter qualquer coisa.
+    if !limit_exceeded {
+        if let Some(images) = as_array(document, "images") {
+            for (index, image) in images.iter().enumerate() {
+                if limit_exceeded {
+                    break;
+                }
+                let pointer = format!("/images/{index}");
+                match image.get("uri").and_then(Value::as_str) {
+                    Some(uri) if uri.starts_with("data:") => match decode_data_uri(uri) {
+                        Ok(data) => {
+                            charge!(data.len(), format!("{pointer}/uri"));
+                        }
+                        Err(message) => diagnostics.push(diag(
                             "ASSET_INVALID_DOCUMENT",
                             source_path,
                             Some(format!("{pointer}/uri")),
                             message,
                             Some("Use data URI base64 válida.".into()),
-                        ));
-                    }
-                }
-                Some(uri) => match normalize_uri(uri) {
-                    Ok(normalized) => match resolver(&normalized) {
-                        Some(data) => register(
-                            &normalized,
-                            &data,
-                            &format!("{pointer}/uri"),
-                            &mut diagnostics,
-                        ),
-                        None => diagnostics.push(diag(
-                            "ASSET_MISSING_DEPENDENCY",
-                            source_path,
-                            Some(format!("{pointer}/uri")),
-                            format!("dependência não resolvida: {normalized}"),
-                            Some("Forneça a imagem ao lado do glTF ou corrija a URI.".into()),
                         )),
                     },
-                    Err(message) => diagnostics.push(diag(
-                        "ASSET_INVALID_URI",
-                        source_path,
-                        Some(format!("{pointer}/uri")),
-                        message,
-                        Some("Use URI relativa sem '..' nem esquema.".into()),
-                    )),
-                },
-                None => {}
+                    Some(uri) => match normalize_uri(uri) {
+                        Ok(normalized) => match resolver(&normalized) {
+                            Some(data) => {
+                                if charge!(data.len(), format!("{pointer}/uri")) {
+                                    register(
+                                        &normalized,
+                                        &data,
+                                        &format!("{pointer}/uri"),
+                                        &mut diagnostics,
+                                    );
+                                }
+                            }
+                            None => diagnostics.push(diag(
+                                "ASSET_MISSING_DEPENDENCY",
+                                source_path,
+                                Some(format!("{pointer}/uri")),
+                                format!("dependência não resolvida: {normalized}"),
+                                Some("Forneça a imagem ao lado do glTF ou corrija a URI.".into()),
+                            )),
+                        },
+                        Err(message) => diagnostics.push(diag(
+                            "ASSET_INVALID_URI",
+                            source_path,
+                            Some(format!("{pointer}/uri")),
+                            message,
+                            Some("Use URI relativa sem '..' nem esquema.".into()),
+                        )),
+                    },
+                    None => {}
+                }
             }
         }
     }
@@ -1980,6 +2057,19 @@ fn attribute_accessor(primitive: &Value, name: &str) -> Option<usize> {
         .and_then(|i| usize::try_from(i).ok())
 }
 
+/// Forma de um accessor: (`type`, `componentType`, `normalized`).
+fn accessor_shape(prepared: &Prepared, accessor_index: usize) -> Option<(&str, u64, bool)> {
+    let accessor = as_array(&prepared.document, "accessors")?.get(accessor_index)?;
+    Some((
+        accessor.get("type").and_then(Value::as_str)?,
+        accessor.get("componentType").and_then(Value::as_u64)?,
+        accessor
+            .get("normalized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    ))
+}
+
 fn decode_primitive(
     prepared: &Prepared,
     primitive: &Value,
@@ -2060,6 +2150,18 @@ fn decode_primitive(
 
     let normals = match attribute_accessor(primitive, "NORMAL") {
         Some(accessor_index) => {
+            // glTF 2.0: NORMAL é VEC3 float ou byte/short normalized.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("VEC3", 5126, false) | ("VEC3", 5120 | 5122, true))
+            );
+            if !valid_shape {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/NORMAL"),
+                    "NORMAL deve ser VEC3 float ou byte/short normalized".into(),
+                ));
+            }
             let raw = read_accessor_f32(
                 prepared,
                 accessor_index,
@@ -2091,6 +2193,18 @@ fn decode_primitive(
 
     let tex_coords = match attribute_accessor(primitive, "TEXCOORD_0") {
         Some(accessor_index) => {
+            // glTF 2.0: TEXCOORD é VEC2 float ou ubyte/ushort normalized.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("VEC2", 5126, false) | ("VEC2", 5121 | 5123, true))
+            );
+            if !valid_shape {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/TEXCOORD_0"),
+                    "TEXCOORD_0 deve ser VEC2 float ou ubyte/ushort normalized".into(),
+                ));
+            }
             let raw = read_accessor_f32(
                 prepared,
                 accessor_index,
@@ -2123,15 +2237,12 @@ fn decode_primitive(
     let indices = match primitive.get("indices").and_then(Value::as_u64) {
         Some(accessor_index) => {
             let accessor_index = usize::try_from(accessor_index).unwrap_or(usize::MAX);
-            let accessor = as_array(&prepared.document, "accessors")
-                .and_then(|accessors| accessors.get(accessor_index));
-            let valid_shape = accessor.is_some_and(|accessor| {
-                accessor.get("type").and_then(Value::as_str) == Some("SCALAR")
-                    && matches!(
-                        accessor.get("componentType").and_then(Value::as_u64),
-                        Some(5121 | 5123 | 5125)
-                    )
-            });
+            // Índices nunca são normalized: converteria 1 em fração e o
+            // truncamento produziria índice errado em silêncio.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("SCALAR", 5121 | 5123 | 5125, false))
+            );
             if !valid_shape {
                 return Err(invalid(
                     "ASSET_INVALID_GEOMETRY",
@@ -2203,4 +2314,95 @@ pub fn declared_external_uris(document_bytes: &[u8]) -> Result<BTreeSet<String>,
         }
     }
     Ok(uris)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    fn codes(result: &Result<Resolved, Vec<Diagnostic>>) -> Vec<&str> {
+        match result {
+            Ok(_) => Vec::new(),
+            Err(diagnostics) => diagnostics.iter().map(|d| d.code.as_str()).collect(),
+        }
+    }
+
+    #[test]
+    fn dependency_budget_is_incremental_across_buffers_and_images() {
+        // Teto de 10: buffer de 6 resolve, imagem de 6 estoura o
+        // combinado (6+6 > 10) e a imagem seguinte nem é resolvida.
+        let document = json!({
+            "buffers": [{"byteLength": 6, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}, {"uri": "b.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 6])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin", "a.png"]);
+    }
+
+    #[test]
+    fn dependency_budget_stops_before_resolving_declared_overflow() {
+        // Segundo buffer declarado já estoura: resolver não é chamado
+        // para ele nem para a imagem seguinte.
+        let document = json!({
+            "buffers": [
+                {"byteLength": 6, "uri": "a.bin"},
+                {"byteLength": 6, "uri": "b.bin"}
+            ],
+            "images": [{"uri": "a.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 6])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin"]);
+    }
+
+    #[test]
+    fn dependency_budget_charges_actual_bytes_over_declared() {
+        // Resolver entrega mais que o declarado: cobrança é pelos bytes
+        // efetivos, e o excesso reprova sem registrar a dependência.
+        let document = json!({
+            "buffers": [{"byteLength": 4, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}]
+        });
+        let calls = RefCell::new(Vec::new());
+        let resolver = |uri: &str| {
+            calls.borrow_mut().push(uri.to_string());
+            Some(vec![0u8; 11])
+        };
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(
+            codes(&result).contains(&"ASSET_LIMIT_EXCEEDED"),
+            "{result:?}"
+        );
+        assert_eq!(*calls.borrow(), vec!["a.bin"]);
+    }
+
+    #[test]
+    fn dependency_budget_exact_limit_passes() {
+        let document = json!({
+            "buffers": [{"byteLength": 6, "uri": "a.bin"}],
+            "images": [{"uri": "a.png"}]
+        });
+        let resolver = |uri: &str| Some(vec![0u8; if uri.ends_with(".bin") { 6 } else { 4 }]);
+        let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
+        assert!(result.is_ok());
+    }
 }
