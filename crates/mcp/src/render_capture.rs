@@ -2283,6 +2283,74 @@ mod tests {
     }
 
     #[test]
+    fn undrawn_entities_warn_and_capture_still_succeeds() {
+        // Shape mesh segue sem extensão; mesh_renderer válido desenha
+        // e corpos ficam fora do color com diagnóstico (fatia 5).
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[]},{"id":"statue","transform":{"position":[1.0,0.0,0.0],"scale":[4.0,4.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]},{"id":"ghost","transform":{"position":[-1.0,0.0,0.0]},"components":[{"type":"rigid_body","body_type":"kinematic","shape":{"kind":"mesh","mesh":{"path":"assets/ghost.gltf"}}}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,1.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["images"].as_array().map(Vec::len), Some(1), "{value}");
+        assert_eq!(
+            codes(&value),
+            [
+                "RENDER_CAMERA_COMPONENT_MISSING",
+                "RENDER_SHAPE_UNSUPPORTED",
+                "RENDER_BODIES_NOT_IN_MESH_COLOR"
+            ]
+        );
+    }
+
+    #[test]
+    fn mesh_ortho_hash_mismatch_and_invalid_camera_fail_closed() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let ortho = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), ortho).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["black_frame"], false, "{value}");
+
+        let bad_hash = ortho.replace(
+            r#""path":"assets/hero.gltf""#,
+            r#""path":"assets/hero.gltf","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000""#,
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad_hash).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_HASH_MISMATCH".to_owned())
+        );
+
+        let bad_camera = ortho
+            .replace(r#""near":0.1,"far":100.0"#, r#""near":100.0,"far":0.1"#)
+            .replace("orthographic", "perspective");
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad_camera).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("IR_SCHEMA_VIOLATION".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mesh_symlink_is_refused() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        assert!(fs::remove_file(fixture.root.join("assets/hero.bin")).is_ok());
+        assert!(std::os::unix::fs::symlink(
+            fixture.root.join("assets/hero.gltf"),
+            fixture.root.join("assets/hero.bin")
+        )
+        .is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_INVALID".to_owned())
+        );
+    }
+
+    #[test]
     fn missing_mesh_fails_closed_without_publishing() {
         // Antes (fatia anterior) mesh ausente era warning e captura
         // sucedia sem desenhar; agora color exige a malha real.
