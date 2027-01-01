@@ -2404,6 +2404,26 @@ mod tests {
     }
 
     #[test]
+    fn mesh_debug_only_and_invalid_gltf() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let debug = fixture
+            .capture(json!({ "passes": ["albedo"] }))
+            .unwrap_or(Value::Null);
+        assert!(
+            codes(&debug).contains(&"RENDER_MESH_NOT_IN_DEBUG_PASSES"),
+            "{debug}"
+        );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), b"nao-e-gltf").is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_INVALID".to_owned())
+        );
+    }
+
+    #[test]
     fn missing_mesh_fails_closed_without_publishing() {
         // Antes (fatia anterior) mesh ausente era warning e captura
         // sucedia sem desenhar; agora color exige a malha real.
