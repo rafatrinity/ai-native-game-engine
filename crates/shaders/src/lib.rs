@@ -254,11 +254,17 @@ fn parse_position(text: &str) -> Option<u32> {
 /// Parseia `severidade [código]: mensagem` no início de `rest`.
 /// Código aceito: `[E30015]` ou token solto (`30015`) seguido de `:`.
 /// Sem `:` após severidade/código, ou mensagem vazia, não é cabeçalho.
-fn parse_severity(rest: &str) -> Option<(DiagnosticSeverity, Option<String>, String)> {
-    let lower = rest.to_ascii_lowercase();
-    let (word, severity) = SEVERITIES
-        .iter()
-        .find(|(word, _)| lower.starts_with(word))?;
+fn parse_severity(rest: &str) -> Option<(DiagnosticSeverity, Option<String>, &str)> {
+    // Só o prefixo da severidade é comparado (case-insensitive, sem
+    // alocar): lowercasing do sufixo inteiro a cada `:` candidato
+    // tornava o parser O(n²) numa linha adversarial de 64 KiB. A
+    // mensagem volta como slice pelo mesmo motivo — copiar o sufixo
+    // em cada tentativa rejeitada também era quadrático; quem aceita
+    // o cabeçalho faz o `to_owned` uma única vez.
+    let (word, severity) = SEVERITIES.iter().find(|(word, _)| {
+        rest.get(..word.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+    })?;
     let after = &rest[word.len()..];
     // Fronteira de palavra: `errors:` não é severidade.
     if after
@@ -270,7 +276,12 @@ fn parse_severity(rest: &str) -> Option<(DiagnosticSeverity, Option<String>, Str
     }
     let after = after.trim_start();
     let (compiler_code, message_part) = if let Some(bracketed) = after.strip_prefix('[') {
-        let (code, tail) = bracketed.split_once(']')?;
+        // Código tem teto de 32: o `]` precisa estar nos primeiros 33
+        // bytes — buscar no sufixo inteiro a cada `[` sem fechamento
+        // também era O(n²).
+        let window = &bracketed.as_bytes()[..bracketed.len().min(33)];
+        let close = window.iter().position(|b| *b == b']')?;
+        let (code, tail) = (&bracketed[..close], &bracketed[close + 1..]);
         if code.is_empty()
             || code.len() > 32
             || !code.bytes().any(|b| b.is_ascii_digit())
@@ -285,8 +296,11 @@ fn parse_severity(rest: &str) -> Option<(DiagnosticSeverity, Option<String>, Str
         (None, tail)
     } else {
         // Código solto: token curto seguido de `:` (`error 30015: ...`).
+        // Teto de 32 no código: parar de varrer em 33 basta para
+        // rejeitar token longo sem percorrer o resto da linha.
         let token_len = after
             .bytes()
+            .take(33)
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
             .count();
         // Código do compilador tem dígito (`30015`, `E30015`); palavra
@@ -304,7 +318,7 @@ fn parse_severity(rest: &str) -> Option<(DiagnosticSeverity, Option<String>, Str
     if message.is_empty() {
         return None;
     }
-    Some((*severity, compiler_code, message.to_owned()))
+    Some((*severity, compiler_code, message))
 }
 
 /// Arquivo declarado válido: não-vazio, sem controle, com teto — caminho
@@ -323,7 +337,7 @@ fn header(
     line: Option<u32>,
     column: Option<u32>,
     compiler_code: Option<String>,
-    message: String,
+    message: &str,
     raw: &str,
 ) -> CompilerDiagnostic {
     CompilerDiagnostic {
@@ -332,7 +346,7 @@ fn header(
         line,
         column,
         compiler_code,
-        message,
+        message: message.to_owned(),
         raw: raw.to_owned(),
     }
 }
@@ -448,6 +462,10 @@ pub fn parse_compiler_diagnostics(raw: &str) -> CompilerDiagnostics {
     let mut omitted = 0usize;
     let mut current_omitted = false;
     for line in bounded.lines() {
+        // Aparar o fim uma vez por linha: sem isso, o `trim` da
+        // mensagem em cada candidato `: severidade` revarreria um
+        // rabo de espaços gigante — outro caminho O(n²).
+        let line = line.trim_end();
         let parsed = parse_parenthesized(line).or_else(|| parse_colon_or_bare(line));
         match parsed {
             Some(diagnostic) => {

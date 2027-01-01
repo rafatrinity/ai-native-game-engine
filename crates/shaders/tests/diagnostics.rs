@@ -173,6 +173,48 @@ fn caps_bound_count_and_raw_with_explicit_truncation() {
 }
 
 #[test]
+fn adversarial_64kib_line_parses_in_linear_time() {
+    // B1: cada `:` candidato disparava lowercasing/cópia do sufixo
+    // inteiro em `parse_severity` — linha de 64 KiB cheia de
+    // candidatos era O(n²) (~2 GiB copiados). Linear termina em
+    // microssegundos; o teto folgado só reprova regressão quadrática.
+    let cases = [
+        // Só candidatos `:` sem severidade.
+        "x:".repeat(MAX_DIAGNOSTIC_RAW_BYTES / 2),
+        // Severidade válida repetida com localização inválida: cada
+        // tentativa rejeitada copiava a mensagem (sufixo) inteira.
+        "x: error: ".repeat(MAX_DIAGNOSTIC_RAW_BYTES / 11),
+        // `[` sem fechamento repetido: busca do `]` no sufixo inteiro.
+        "x: error[ ".repeat(MAX_DIAGNOSTIC_RAW_BYTES / 10),
+    ];
+    for raw in cases {
+        assert!(raw.len() <= MAX_DIAGNOSTIC_RAW_BYTES);
+        let start = std::time::Instant::now();
+        let parsed = parse_compiler_diagnostics(&raw);
+        let elapsed = start.elapsed();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "linha adversarial não é diagnóstico: {:?}",
+            parsed.diagnostics.first()
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "parser regrediu para quadrático: {elapsed:?} em {} bytes",
+            raw.len()
+        );
+    }
+
+    // E o caminho válido continua reconhecido na mesma escala:
+    // cabeçalho real no fim de uma linha longa de candidatos.
+    let mut raw = "x:".repeat(100);
+    raw.push_str(" shader.slang:9: error: no fim\n");
+    let parsed = parse_compiler_diagnostics(&raw);
+    assert_eq!(parsed.diagnostics.len(), 1);
+    assert_eq!(parsed.diagnostics[0].line, Some(9));
+    assert_eq!(parsed.diagnostics[0].message, "no fim");
+}
+
+#[test]
 fn compile_failure_exposes_structured_diagnostics_and_keeps_raw() {
     let dir = unique_dir("compile-fail");
     let work = unique_dir("compile-fail-work");
