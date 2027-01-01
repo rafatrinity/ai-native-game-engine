@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
+use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance};
 use engine_ir::pak::sha256_prefixed;
 use engine_ir::{Diagnostic, Severity};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 pub mod ktx2;
 
+pub use engine_artifact::ArtifactToolchain;
 pub use ktx2::Ktx2Texture;
 
 /// Versão do importador materializada nas opções da identidade (#49):

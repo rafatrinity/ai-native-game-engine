@@ -8,8 +8,12 @@
 //! plano XY, centrada na posição declarada da entidade `camera_entity`,
 //! com extensão vertical fixa de [`VIEW_HEIGHT_METERS`] metros (a largura
 //! em metros deriva do aspect da resolução pedida); rotação/projeção/FOV
-//! da câmera e cadeia de `parent` não são compostos nesta fatia — as
-//! posições são as declaradas, como no `physics_step`. Corpos são as
+//! da câmera só valem para malhas glTF (fatia 5 da #141); corpos AABB
+//! seguem na vista legada e cadeia de `parent` não é composta — as
+//! posições são as declaradas, como no `physics_step`. Com
+//! `mesh_renderer`, o pass `color` é o frame PBR CPU das malhas
+//! (importação contida no projeto) e corpos ficam fora dele com
+//! diagnóstico; debug segue AABB com diagnóstico explícito. Corpos são as
 //! entidades com `rigid_body`+`shape` (box/esfera/cápsula viram AABB pela
 //! mesma conversão do C1, meia-extensões multiplicadas por `|scale|`),
 //! pintados estáticos → cinemáticos → dinâmicos, desempate por id, para o
@@ -80,17 +84,23 @@
 //! identidade e segue fora do modelo single-writer, sem lock novo;
 //! a janela residual entre revalidar e renomear idem.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use engine_assets::{ArtifactToolchain, GltfImporter, ImportedAsset};
+use engine_ir::pak::is_valid_pak_path;
 use engine_physics::sha256_prefixed;
 use engine_render::{
     encode_png_cancellable, rasterize_debug_ortho_cancellable, rasterize_ortho_cancellable,
-    CpuDebugView, OrthoView, PngError, RasterError, SnapshotBody, SnapshotBodyKind,
+    render_meshes_ortho, render_meshes_perspective, CpuDebugView, MeshDraw, MeshPerspectiveView,
+    MeshView, OrthoView, PngError, RasterError, SnapshotBody, SnapshotBodyKind,
 };
+use engine_scene::Transform;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::{load_project, shape_half_extents, Clock, Deadline, ToolError, DEFAULT_TIMEOUT};
 
@@ -940,6 +950,247 @@ fn deadline_error(deadline: &Deadline) -> ToolError {
     }
 }
 
+/// Especificação de malha coletada da cena (`mesh_renderer`).
+struct MeshSpec {
+    path: String,
+    sha256: Option<String>,
+    transform: Transform,
+    pointer: String,
+}
+
+/// Quaternion `[x,y,z,w]` declarado, default identidade.
+fn transform_rotation(
+    entity: &Value,
+    scene_path: &str,
+    pointer: &str,
+) -> Result<[f64; 4], ToolError> {
+    let Some(value) = entity
+        .get("transform")
+        .and_then(|transform| transform.get("rotation"))
+    else {
+        return Ok([0.0, 0.0, 0.0, 1.0]);
+    };
+    let invalid = || {
+        ToolError::new(
+            "RENDER_INVALID_TRANSFORM",
+            "transform.rotation deve ter quatro componentes finitas e não-nulas.",
+            Some("Informe quaternion [x, y, z, w] finito e não-nulo."),
+        )
+        .file(scene_path.to_owned())
+        .pointer(pointer.to_owned())
+    };
+    let components = value
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .ok_or_else(invalid)?;
+    let mut result = [0.0; 4];
+    for (slot, component) in result.iter_mut().zip(components) {
+        *slot = component
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(invalid)?;
+    }
+    if result.iter().all(|v| *v == 0.0) {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+/// Lê asset contido na raiz: path válido, nenhum componente symlink,
+/// arquivo regular canonicalizado dentro da raiz, leitura com teto.
+fn read_contained_asset(root: &Path, relative: &str, cap: u64) -> Result<Vec<u8>, ToolError> {
+    let missing = |code: &str, message: String| {
+        ToolError::new(
+            code,
+            message,
+            Some("Adicione o arquivo ao projeto, sem symlink, ou corrija a referência."),
+        )
+        .file(relative.to_owned())
+    };
+    if !is_valid_pak_path(relative) {
+        return Err(missing(
+            "RENDER_MESH_PATH_UNSAFE",
+            format!("Mesh com path inválido/escapando do projeto: '{relative}'."),
+        ));
+    }
+    let mut cursor = root.to_path_buf();
+    for part in relative.split('/') {
+        cursor.push(part);
+        let metadata = fs::symlink_metadata(&cursor).map_err(|_| {
+            missing(
+                "RENDER_MESH_ASSET_MISSING",
+                format!("Asset de mesh ausente no projeto: '{relative}'."),
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(missing(
+                "RENDER_MESH_PATH_UNSAFE",
+                format!("Asset de mesh atravessa symlink: '{relative}'."),
+            ));
+        }
+    }
+    let metadata = fs::symlink_metadata(&cursor).map_err(super::io_error)?;
+    if !metadata.is_file() {
+        return Err(missing(
+            "RENDER_MESH_ASSET_MISSING",
+            format!("Asset de mesh não é arquivo regular: '{relative}'."),
+        ));
+    }
+    let canonical = cursor.canonicalize().map_err(super::io_error)?;
+    if !canonical.starts_with(root) {
+        return Err(missing(
+            "RENDER_MESH_PATH_UNSAFE",
+            format!("Asset de mesh resolve para fora do projeto: '{relative}'."),
+        ));
+    }
+    let file = fs::File::open(&canonical).map_err(super::io_error)?;
+    let mut content = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut content)
+        .map_err(super::io_error)?;
+    if content.len() as u64 > cap {
+        return Err(missing(
+            "RENDER_MESH_ASSET_TOO_LARGE",
+            format!("Asset de mesh '{relative}' excede o teto de {cap} bytes."),
+        ));
+    }
+    Ok(content)
+}
+
+/// Normaliza `dir + uri` dentro do projeto; `None` se escapa.
+fn join_project_path(dir: &str, uri: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if dir.is_empty() {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    for segment in uri.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Toolchain honesta do importador: checksum do executável do
+/// processo em fluxo (SHA-256 otimizado, sem carregar o binário),
+/// cacheado por processo sob mutex para não hashear em duplicidade.
+fn importer_toolchain() -> Result<ArtifactToolchain, ToolError> {
+    static CACHE: std::sync::Mutex<Option<ArtifactToolchain>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.as_ref() {
+        return Ok(cached.clone());
+    }
+    let exe = std::env::current_exe().map_err(super::io_error)?;
+    let mut file = fs::File::open(&exe).map_err(super::io_error)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(super::io_error)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let mut checksum = String::from("sha256:");
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(checksum, "{byte:02x}");
+    }
+    let toolchain = ArtifactToolchain {
+        name: "engine-mcp".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        checksum,
+    };
+    *cache = Some(toolchain.clone());
+    Ok(toolchain)
+}
+
+/// Importa as malhas distintas contidas no projeto; qualquer falha é
+/// erro estruturado antes de publicar PNG.
+fn import_meshes(
+    root: &Path,
+    specs: &[MeshSpec],
+    deadline: &Deadline,
+) -> Result<BTreeMap<String, ImportedAsset>, ToolError> {
+    let importer = GltfImporter::new(importer_toolchain()?, "mcp-render-capture");
+    let mut imported: BTreeMap<String, ImportedAsset> = BTreeMap::new();
+    // Hash real por path: dedup reusa o import, nunca pula a
+    // validação do sha256 declarado de cada referência.
+    let mut actual_hashes: BTreeMap<String, String> = BTreeMap::new();
+    for spec in specs {
+        deadline.check()?;
+        if let Some(actual) = actual_hashes.get(&spec.path) {
+            if let Some(declared) = &spec.sha256 {
+                if actual != declared {
+                    return Err(ToolError::new(
+                        "RENDER_MESH_HASH_MISMATCH",
+                        format!("Mesh '{}' diverge do sha256 declarado na cena.", spec.path),
+                        Some("Atualize o sha256 declarado ou restaure o asset."),
+                    )
+                    .file(spec.path.clone())
+                    .pointer(spec.pointer.clone()));
+                }
+            }
+            continue;
+        }
+        let bytes = read_contained_asset(root, &spec.path, 64 * 1024 * 1024)?;
+        let actual = sha256_prefixed(&bytes);
+        if let Some(declared) = &spec.sha256 {
+            if actual != *declared {
+                return Err(ToolError::new(
+                    "RENDER_MESH_HASH_MISMATCH",
+                    format!("Mesh '{}' diverge do sha256 declarado na cena.", spec.path),
+                    Some("Atualize o sha256 declarado ou restaure o asset."),
+                )
+                .file(spec.path.clone())
+                .pointer(spec.pointer.clone()));
+            }
+        }
+        actual_hashes.insert(spec.path.clone(), actual);
+        let dir = spec
+            .path
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
+            .to_owned();
+        let root_owned = root.to_path_buf();
+        let resolver = move |uri: &str, limit: usize| -> Option<Vec<u8>> {
+            let path = join_project_path(&dir, uri)?;
+            let content =
+                read_contained_asset(&root_owned, &path, limit.saturating_add(1) as u64).ok()?;
+            Some(content)
+        };
+        let asset = importer
+            .import(&spec.path, &bytes, &resolver)
+            .map_err(|diagnostics| {
+                let detail = diagnostics
+                    .iter()
+                    .map(|d| format!("{}: {}", d.code, d.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                ToolError::new(
+                    "RENDER_MESH_ASSET_INVALID",
+                    format!("Mesh '{}' inválido: {detail}", spec.path),
+                    Some("Corrija o glTF/dependências contidas no projeto."),
+                )
+                .file(spec.path.clone())
+                .pointer(spec.pointer.clone())
+            })?;
+        imported.insert(spec.path.clone(), asset);
+    }
+    Ok(imported)
+}
+
 pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Value, ToolError> {
     let started = Clock::now();
     // Deadline efetivo da captura: min(timeout_ms, 30 s, restante).
@@ -1044,6 +1295,20 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         &scene_path,
         &format!("/entities/{camera_index}/transform/position"),
     )?;
+    let camera_rotation = transform_rotation(
+        camera,
+        &scene_path,
+        &format!("/entities/{camera_index}/transform/rotation"),
+    )?;
+    let camera_component = camera
+        .get("components")
+        .and_then(Value::as_array)
+        .and_then(|components| {
+            components
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("camera"))
+        })
+        .cloned();
     let has_camera_component = camera
         .get("components")
         .and_then(Value::as_array)
@@ -1148,6 +1413,8 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
     if !supported.is_empty() && frame == 0 {
         // Corpos: rigid_body+shape, mesma conversão AABB do C1.
         let mut collected: Vec<CollectedBody> = Vec::new();
+        let mut mesh_specs: Vec<MeshSpec> = Vec::new();
+        let mut has_light = false;
         for (entity_index, entity) in entities.iter().enumerate() {
             deadline.check()?;
             let id = entity.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1155,25 +1422,69 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 .get("components")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
-            let has_rigid_body = components
+            if components
                 .iter()
-                .any(|c| c.get("type").and_then(Value::as_str) == Some("rigid_body"));
-            if !has_rigid_body
-                && components
-                    .iter()
-                    .any(|c| c.get("type").and_then(Value::as_str) == Some("mesh_renderer"))
+                .any(|c| c.get("type").and_then(Value::as_str) == Some("light"))
             {
-                diagnostics.push(diagnostic(
-                    "RENDER_ENTITY_NOT_DRAWN",
-                    "warning",
-                    Some(&scene_path),
-                    Some(&format!("/entities/{entity_index}")),
-                    format!(
-                        "Entidade '{id}' tem mesh_renderer sem rigid_body/shape; sem extensão conhecida, não é desenhada no raster CPU."
-                    ),
-                    "Adicione rigid_body com shape para a entidade aparecer na captura.",
-                    Some(json!({ "entity_id": id })),
-                ));
+                has_light = true;
+            }
+            for (component_index, component) in components.iter().enumerate() {
+                if component.get("type").and_then(Value::as_str) != Some("mesh_renderer") {
+                    continue;
+                }
+                let pointer = format!("/entities/{entity_index}/components/{component_index}");
+                let mesh = component.get("mesh");
+                let Some(path) = mesh.and_then(|m| m.get("path")).and_then(Value::as_str) else {
+                    return Err(ToolError::new(
+                        "RENDER_INVALID_ENTITY",
+                        format!("Entidade '{id}' tem mesh_renderer sem mesh.path."),
+                        Some("Declare mesh.path relativo ao projeto."),
+                    )
+                    .file(scene_path.clone())
+                    .pointer(pointer));
+                };
+                if entity.get("parent").is_some_and(|v| !v.is_null()) {
+                    diagnostics.push(diagnostic(
+                        "RENDER_MESH_PARENT_IGNORED",
+                        "warning",
+                        Some(&scene_path),
+                        Some(&format!("/entities/{entity_index}/parent")),
+                        format!(
+                            "Entidade '{id}' tem pai; captura de mesh usa só o transform local nesta fatia."
+                        ),
+                        "Componha o transform no pai ou aguarde a fatia de hierarquia.",
+                        Some(json!({ "entity_id": id })),
+                    ));
+                }
+                mesh_specs.push(MeshSpec {
+                    path: path.to_owned(),
+                    sha256: mesh
+                        .and_then(|m| m.get("sha256"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    transform: Transform {
+                        position: transform_vec3(
+                            entity,
+                            "position",
+                            [0.0, 0.0, 0.0],
+                            &scene_path,
+                            &format!("/entities/{entity_index}/transform/position"),
+                        )?,
+                        rotation: transform_rotation(
+                            entity,
+                            &scene_path,
+                            &format!("/entities/{entity_index}/transform/rotation"),
+                        )?,
+                        scale: transform_vec3(
+                            entity,
+                            "scale",
+                            [1.0, 1.0, 1.0],
+                            &scene_path,
+                            &format!("/entities/{entity_index}/transform/scale"),
+                        )?,
+                    },
+                    pointer,
+                });
             }
             for (component_index, component) in components.iter().enumerate() {
                 if component.get("type").and_then(Value::as_str) != Some("rigid_body") {
@@ -1261,7 +1572,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         }
         collected.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.cmp(&b.id)));
         // Color legado e produtor de debug são varreduras separadas.
-        let scans = u64::from(wants_color) + u64::from(wants_debug);
+        let scans = u64::from(wants_color && mesh_specs.is_empty()) + u64::from(wants_debug);
         let work = u64::from(width) * u64::from(height) * (collected.len() as u64).max(1) * scans;
         if work > MAX_RASTER_WORK {
             return Err(ToolError::new(
@@ -1272,6 +1583,139 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 Some("Reduza a resolução ou o número de corpos da cena."),
             )
             .pointer("/resolution"));
+        }
+
+        // Fatia 5 da #141: com mesh_renderer, `color` é o frame PBR
+        // das malhas; corpos/debug seguem AABB com diagnóstico.
+        let mut mesh_color = None;
+        if !mesh_specs.is_empty() {
+            if wants_debug {
+                diagnostics.push(diagnostic(
+                    "RENDER_MESH_NOT_IN_DEBUG_PASSES",
+                    "warning",
+                    Some(&scene_path),
+                    Some("/passes"),
+                    "Passes de debug desta fatia mostram só corpos AABB; malhas glTF entram no pass color.".to_owned(),
+                    "Peça color para ver as malhas; debug de mesh é fatia seguinte.",
+                    None,
+                ));
+            }
+            if wants_color {
+                if !collected.is_empty() {
+                    diagnostics.push(diagnostic(
+                        "RENDER_BODIES_NOT_IN_MESH_COLOR",
+                        "warning",
+                        Some(&scene_path),
+                        Some("/passes"),
+                        "Com mesh_renderer, o pass color é o frame PBR das malhas; corpos AABB ficam fora dele nesta fatia.".to_owned(),
+                        "Use passes de debug para os corpos ou aguarde composição com depth comum.",
+                        None,
+                    ));
+                }
+                if has_light {
+                    diagnostics.push(diagnostic(
+                        "RENDER_MESH_LIGHTS_IGNORED",
+                        "warning",
+                        Some(&scene_path),
+                        None,
+                        "Luzes da cena ignoradas nesta fatia; sombreamento usa a luz fixa declarada do render CPU.".to_owned(),
+                        "Aguarde a fatia de luzes da cena.",
+                        None,
+                    ));
+                }
+                let imported = import_meshes(&loaded.root, &mesh_specs, deadline)?;
+                deadline.check()?;
+                let draws: Vec<MeshDraw<'_>> = mesh_specs
+                    .iter()
+                    .map(|spec| MeshDraw {
+                        asset: &imported[&spec.path],
+                        transform: spec.transform,
+                    })
+                    .collect();
+                let projection = camera_component
+                    .as_ref()
+                    .and_then(|c| c.get("projection"))
+                    .and_then(Value::as_str);
+                let rendered = match projection {
+                    Some("perspective") => {
+                        let component = camera_component.as_ref().ok_or_else(|| {
+                            ToolError::new(
+                                "RENDER_INVALID_CAMERA",
+                                "Câmera perspectiva ausente.",
+                                None,
+                            )
+                        })?;
+                        let near = component.get("near").and_then(Value::as_f64);
+                        let far = component.get("far").and_then(Value::as_f64);
+                        let (Some(near), Some(far)) = (near, far) else {
+                            return Err(ToolError::new(
+                                "RENDER_INVALID_CAMERA",
+                                "Câmera perspectiva sem near/far para render de mesh.",
+                                Some("Declare 0 < near < far finitos no componente camera."),
+                            )
+                            .file(scene_path.clone())
+                            .pointer(format!("/entities/{camera_index}/components")));
+                        };
+                        render_meshes_perspective(
+                            &draws,
+                            MeshPerspectiveView {
+                                width,
+                                height,
+                                fov_deg: component
+                                    .get("fov_deg")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(60.0),
+                                near,
+                                far,
+                                camera_position,
+                                camera_rotation,
+                            },
+                        )
+                    }
+                    _ => {
+                        let ortho_size = camera_component
+                            .as_ref()
+                            .and_then(|c| c.get("ortho_size"))
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                        render_meshes_ortho(
+                            &draws,
+                            MeshView {
+                                view: OrthoView {
+                                    width,
+                                    height,
+                                    pixels_per_meter: f64::from(height)
+                                        / ortho_size.unwrap_or(VIEW_HEIGHT_METERS),
+                                    center: [0.0, 0.0],
+                                },
+                                camera_position,
+                                camera_rotation,
+                            },
+                        )
+                    }
+                }
+                .map_err(|error| {
+                    ToolError::new(
+                        "RENDER_MESH_FAILED",
+                        error.to_string(),
+                        Some("Corrija câmera/transform/mesh da cena."),
+                    )
+                    .file(scene_path.clone())
+                })?;
+                deadline.check()?;
+                for warning in rendered.warnings {
+                    diagnostics.push(diagnostic(
+                        "RENDER_MESH_WARNING",
+                        "warning",
+                        Some(&scene_path),
+                        None,
+                        warning,
+                        "Veja docs/architecture/08-assets-gltf.md.",
+                        None,
+                    ));
+                }
+                mesh_color = Some(rendered.frame);
+            }
         }
         let bodies: Vec<SnapshotBody> = collected.into_iter().map(|c| c.body).collect();
         let view = OrthoView {
@@ -1289,7 +1733,11 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         let mut debug_depth = None;
         for pass in &supported {
             deadline.check()?;
-            let frame_image = if *pass == "color" {
+            let frame_image = if *pass == "color" && mesh_color.is_some() {
+                mesh_color.take().ok_or_else(|| {
+                    ToolError::new("RENDER_RASTER_FAILED", "Frame de mesh ausente.", None)
+                })?
+            } else if *pass == "color" {
                 match rasterize_ortho_cancellable(&bodies, view, &mut || deadline.check().is_ok()) {
                     Ok(frame) => frame,
                     Err(RasterError::Cancelled) => return Err(deadline_error(deadline)),
@@ -1780,10 +2228,277 @@ mod tests {
         }
     }
 
+    fn write_quad_mesh(fixture: &Fixture) {
+        let mut bin = Vec::new();
+        for position in [
+            [-0.5f32, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [-0.5, 0.5, 0.0],
+        ] {
+            for component in position {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for _ in 0..4 {
+            for component in [0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for index in [0u16, 1, 2, 0, 2, 3] {
+            bin.extend_from_slice(&index.to_le_bytes());
+        }
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.0,0.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+            bin.len()
+        );
+        assert!(fs::create_dir_all(fixture.root.join("assets")).is_ok());
+        assert!(fs::create_dir_all(fixture.root.join("materials")).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.bin"), bin).is_ok());
+        assert!(fs::write(
+            fixture.root.join("materials/hero.material.json"),
+            r#"{"schema_version":1,"material":{"id":"hero","name":"Hero"},"shading_model":"pbr_metallic_roughness","base_color":[1.0,0.0,0.0,1.0],"metallic":0.0,"roughness":0.9}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn mesh_renderer_color_draws_gltf_deterministically() {
+        // Fatia 5 da #141: color é o frame PBR da malha real.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"perspective","fov_deg":60.0,"near":0.1,"far":100.0,"main":true}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[4.0,4.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]},{"id":"hero2","transform":{"position":[2.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+        let second = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(first["images"].as_array().map(Vec::len), Some(1), "{first}");
+        assert_eq!(first["black_frame"], false, "{first}");
+        assert_eq!(first["images"][0]["sha256"], second["images"][0]["sha256"]);
+        assert!(
+            !codes(&first).contains(&"RENDER_ENTITY_NOT_DRAWN"),
+            "{first}"
+        );
+        // Debug explícito: mesh fora dos passes AABB.
+        let debug = fixture
+            .capture(json!({ "passes": ["color", "albedo"] }))
+            .unwrap_or(Value::Null);
+        assert!(
+            codes(&debug).contains(&"RENDER_MESH_NOT_IN_DEBUG_PASSES"),
+            "{debug}"
+        );
+    }
+
     #[test]
     fn undrawn_entities_warn_and_capture_still_succeeds() {
+        // Shape mesh segue sem extensão; mesh_renderer válido desenha
+        // e corpos ficam fora do color com diagnóstico (fatia 5).
         let fixture = Fixture::new();
-        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[]},{"id":"statue","transform":{"position":[1.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/statue.gltf"},"material":"materials/statue.material.json"}]},{"id":"ghost","transform":{"position":[-1.0,0.0,0.0]},"components":[{"type":"rigid_body","body_type":"kinematic","shape":{"kind":"mesh","mesh":{"path":"assets/ghost.gltf"}}}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,1.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}]}"#;
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[]},{"id":"statue","transform":{"position":[1.0,0.0,0.0],"scale":[4.0,4.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]},{"id":"ghost","transform":{"position":[-1.0,0.0,0.0]},"components":[{"type":"rigid_body","body_type":"kinematic","shape":{"kind":"mesh","mesh":{"path":"assets/ghost.gltf"}}}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,1.0,1.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["images"].as_array().map(Vec::len), Some(1), "{value}");
+        assert_eq!(
+            codes(&value),
+            [
+                "RENDER_CAMERA_COMPONENT_MISSING",
+                "RENDER_SHAPE_UNSUPPORTED",
+                "RENDER_BODIES_NOT_IN_MESH_COLOR"
+            ]
+        );
+    }
+
+    #[test]
+    fn mesh_ortho_hash_mismatch_and_invalid_camera_fail_closed() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let ortho = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), ortho).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["black_frame"], false, "{value}");
+
+        let bad_hash = ortho.replace(
+            r#""path":"assets/hero.gltf""#,
+            r#""path":"assets/hero.gltf","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000""#,
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad_hash).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_HASH_MISMATCH".to_owned())
+        );
+
+        let bad_camera = ortho
+            .replace(r#""near":0.1,"far":100.0"#, r#""near":100.0,"far":0.1"#)
+            .replace("orthographic", "perspective");
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad_camera).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("IR_SCHEMA_VIOLATION".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_mesh_with_divergent_hash_fails_closed_without_publishing() {
+        // Dedup por path não pode pular o sha256 declarado da
+        // segunda referência ao mesmo arquivo.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let correct =
+            sha256_prefixed(&fs::read(fixture.root.join("assets/hero.gltf")).unwrap_or_default());
+        let scene = format!(
+            r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"main_camera","transform":{{"position":[0.0,0.0,8.0]}},"components":[{{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}}]}},{{"id":"hero","transform":{{"position":[0.0,0.0,0.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf","sha256":"{correct}"}},"material":"materials/hero.material.json"}}]}},{{"id":"hero2","transform":{{"position":[2.0,0.0,0.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf","sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}},"material":"materials/hero.material.json"}}]}}]}}"#
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_HASH_MISMATCH".to_owned())
+        );
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mesh_symlink_is_refused() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        assert!(fs::remove_file(fixture.root.join("assets/hero.bin")).is_ok());
+        assert!(std::os::unix::fs::symlink(
+            fixture.root.join("assets/hero.gltf"),
+            fixture.root.join("assets/hero.bin")
+        )
+        .is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_INVALID".to_owned())
+        );
+    }
+
+    #[test]
+    fn mesh_parent_light_and_containment_helpers() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","transform":{"position":[0.0,4.0,4.0]},"components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"hero","parent":"sun","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(
+            codes(&value).contains(&"RENDER_MESH_PARENT_IGNORED"),
+            "{value}"
+        );
+        assert!(
+            codes(&value).contains(&"RENDER_MESH_LIGHTS_IGNORED"),
+            "{value}"
+        );
+
+        assert_eq!(
+            join_project_path("assets", "../x.bin").as_deref(),
+            Some("x.bin")
+        );
+        assert_eq!(join_project_path("", "../x.bin"), None);
+        assert_eq!(
+            join_project_path("assets", "./hero.bin").as_deref(),
+            Some("assets/hero.bin")
+        );
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        assert_eq!(
+            read_contained_asset(&root, "../escape.gltf", 10)
+                .err()
+                .map(|e| e.code.to_string()),
+            Some("RENDER_MESH_PATH_UNSAFE".to_owned())
+        );
+        assert_eq!(
+            read_contained_asset(&root, "assets/hero.gltf", 1)
+                .err()
+                .map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_TOO_LARGE".to_owned())
+        );
+        assert_eq!(
+            read_contained_asset(&root, "assets", 10)
+                .err()
+                .map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_MISSING".to_owned())
+        );
+        assert_eq!(
+            transform_rotation(
+                &json!({"transform":{"rotation":[0.0,0.0,0.0,1.0]}}),
+                "s",
+                "/r"
+            )
+            .unwrap_or_default(),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert!(transform_rotation(
+            &json!({"transform":{"rotation":[0.0,0.0,0.0,0.0]}}),
+            "s",
+            "/r"
+        )
+        .is_err());
+        assert!(
+            transform_rotation(&json!({"transform":{"rotation":[0.0,0.0]}}), "s", "/r").is_err()
+        );
+        // Rotação inválida da câmera/mesh é erro estruturado.
+        let bad = scene.replace(
+            r#""position":[0.0,0.0,8.0]"#,
+            r#""position":[0.0,0.0,8.0],"rotation":[0.0,0.0,0.0,0.0]"#,
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
+        assert!(fixture.capture(json!({})).is_err());
+    }
+
+    #[test]
+    fn mesh_debug_only_and_invalid_gltf() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let debug = fixture
+            .capture(json!({ "passes": ["albedo"] }))
+            .unwrap_or(Value::Null);
+        assert!(
+            codes(&debug).contains(&"RENDER_MESH_NOT_IN_DEBUG_PASSES"),
+            "{debug}"
+        );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), b"nao-e-gltf").is_ok());
+        assert_eq!(
+            fixture.capture(json!({})).err().map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_INVALID".to_owned())
+        );
+    }
+
+    #[test]
+    fn mesh_warning_becomes_diagnostic() {
+        // texCoord != 0 gera warning do render -> diagnóstico MCP.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let gltf = fs::read_to_string(fixture.root.join("assets/hero.gltf"))
+            .unwrap_or_default()
+            .replace(
+                r#""baseColorFactor":[1.0,0.0,0.0,1.0]"#,
+                r#""baseColorFactor":[1.0,0.0,0.0,1.0],"baseColorTexture":{"index":0}"#,
+            )
+            .replace(
+                r#""buffers""#,
+                r#""textures":[{"source":0}],"images":[{"uri":"hero.jpg","mimeType":"image/jpeg"}],"buffers""#,
+            );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.jpg"), [255, 216, 255, 217]).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+    }
+
+    #[test]
+    fn missing_mesh_fails_closed_without_publishing() {
+        // Antes (fatia anterior) mesh ausente era warning e captura
+        // sucedia sem desenhar; agora color exige a malha real.
+        let fixture = Fixture::new();
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[]},{"id":"statue","transform":{"position":[1.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/statue.gltf"},"material":"materials/statue.material.json"}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"rigid_body","body_type":"dynamic","shape":{"kind":"box","size":[1.0,1.0,1.0]}}]}]}"#;
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
         assert!(fs::create_dir_all(fixture.root.join("materials")).is_ok());
         assert!(fs::write(
@@ -1791,19 +2506,15 @@ mod tests {
             r#"{"schema_version":1,"material":{"id":"statue","name":"Statue"},"shading_model":"pbr_metallic_roughness","base_color":[0.5,0.5,0.5,1.0],"metallic":0.0,"roughness":0.5}"#
         )
         .is_ok());
-        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
-        assert_eq!(value["images"].as_array().map(Vec::len), Some(1), "{value}");
+        let error = fixture.capture(json!({})).err();
         assert_eq!(
-            codes(&value),
-            [
-                "RENDER_CAMERA_COMPONENT_MISSING",
-                "RENDER_ENTITY_NOT_DRAWN",
-                "RENDER_SHAPE_UNSUPPORTED"
-            ]
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_MISSING".to_owned())
         );
-        assert!(value["diagnostics"]
-            .as_array()
-            .is_some_and(|items| items.iter().all(|d| d["severity"] == "warning")));
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-color.png")
+            .exists());
     }
 
     #[test]
