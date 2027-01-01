@@ -4,8 +4,9 @@ Crate: `crates/shaders` (`engine-shaders`). Origem: fatia 1 da #10;
 hardening das fatias 1–2 da #71 (revisão geral multi-IA, 2026-12-27);
 proveniência do contrato de artefatos na fatia 3 da #49 (única
 dependência interna: a crate folha `engine-artifact`); cache em disco
-endereçado pela identidade na fatia 2 parcial da #10 (diagnósticos
-completos e integração ao `shader_check` continuam fatias seguintes).
+endereçado pela identidade e diagnósticos completos na fatia 2 da #10
+(a integração dos diagnósticos estruturados à resposta do
+`shader_check` continua fatia seguinte).
 A fatia 3 da #71 (isolamento de build de código gerado por IA e
 autenticidade de artefatos como gate do M5) foi entregue no ADR 0011
 com validador em `engine-export`; não é coberta aqui.
@@ -104,7 +105,54 @@ sem executar a etapa.
   `shader_check` mapeia kind+forma para o enum do contrato MCP e
   diagnostica o que estiver fora do mapa). `baseShape` presente mas não
   textual é `SHADER_REFLECTION_INVALID`. Falha do compilador é
-  `SHADER_COMPILE_FAILED` com o stderr dele.
+  `SHADER_COMPILE_FAILED` com a saída bruta dele (ver "Diagnósticos
+  completos" abaixo).
+
+## Diagnósticos completos (#10, fatia 2 restante)
+
+Falha de compilação (`SHADER_COMPILE_FAILED`) preserva a saída bruta do
+`slangc` em `ShaderDiagnostic::message`: stderr como veio; stdout de
+uma falha nunca é descartado (sozinho, é a mensagem; junto ao stderr,
+é anexado rotulado `[stdout do compilador]`); sem saída alguma, a
+mensagem declara isso em vez de vir vazia. O contrato atual não muda —
+`ShaderDiagnostic` continua `code` + `message`, que é o que o
+`shader_check` consome hoje (ele ainda devolve um único diagnóstico MCP
+com `line: null`; mapear severidade/linha/coluna para a resposta é
+fatia própria, em `crates/mcp`).
+
+A visão estruturada sai de `ShaderDiagnostic::compiler_diagnostics()`
+(`Some` só para `SHADER_COMPILE_FAILED`) ou do parser público
+`parse_compiler_diagnostics(raw)`, retornando `CompilerDiagnostics`
+{ `diagnostics`, `raw`, `truncated`, `omitted` }. Cada
+`CompilerDiagnostic` traz `severity` (`fatal error`/`error`/`warning`/
+`note`/`info`), `file`/`line`/`column`/`compiler_code` quando
+declarados, `message` e o `raw` da linha com continuações (snippet,
+caret) anexadas. Formatos reconhecidos:
+
+- clássico do slangc: `arquivo(linha[,coluna]): severidade [código]: mensagem`
+  (código solto, ex. `error 30015:`);
+- clang-like: `arquivo:linha[:coluna]: severidade [código]: mensagem`
+  (código entre colchetes, ex. `error[E30015]:`);
+- severidade solta sem localização (`fatal error: ...`).
+
+Fail-closed: campo não declarado é `None` (nada inventado); linha sem
+formato reconhecível, preâmbulo ou localização inválida (linha/coluna
+zero ou acima de `u32`, código sem dígito) vive só em `raw`, sem virar
+diagnóstico fabricado. O `file` é o caminho como emitido — na
+compilação deste pipeline, o `shader.slang` materializado no diretório
+único; traduzir para o caminho do projeto é papel do consumidor.
+Tetos explícitos: até `MAX_COMPILER_DIAGNOSTICS` (64) diagnósticos
+(excedente contado em `omitted`) e `MAX_DIAGNOSTIC_RAW_BYTES` (64 KiB)
+na cópia bruta estruturada (`truncated: true` quando cortada); a
+`message` continua o bruto completo, já limitado pelo orçamento de
+1 MiB por stream. Warnings de compilação bem-sucedida ainda não são
+expostos (`CompiledShader` inalterado) — fatia futura se houver
+consumidor.
+
+Verificação: `crates/shaders/tests/diagnostics.rs` cobre os três
+formatos, continuações, saída não reconhecida/inválida preservada sem
+campos inventados, tetos de contagem/bruto e a falha de compilação via
+fake determinístico (stderr, só stdout, ambos e silenciosa).
 
 ## `#include` restrito
 
@@ -164,7 +212,7 @@ explícita de contrato.
 | `SHADER_IMPORT_UNRESOLVED` | `import` de módulo: idem, módulo não recebido não entra na proveniência (#49) |
 | `SHADER_PROVENANCE_INVALID` | entry/stage vazios ou identidade rejeitada pelo contrato #49 |
 | `SHADER_COMPILE_TIMEOUT` | compilação (ou `-version`) acima do teto; detalhe diz se a árvore foi encerrada e confirmada ou não, e por quê |
-| `SHADER_COMPILE_FAILED` | compilador recusou a fonte (stderr na mensagem) |
+| `SHADER_COMPILE_FAILED` | compilador recusou a fonte (saída bruta na mensagem; visão estruturada em `compiler_diagnostics()`) |
 | `SHADER_MULTIPLE_DESCRIPTOR_SETS` | binding fora do descriptor set 0 |
 | `SHADER_REFLECTION_INVALID` | JSON de reflexão inesperado |
 | `SHADER_BINDING_MISMATCH` | bindings ≠ esperados pelo material |
