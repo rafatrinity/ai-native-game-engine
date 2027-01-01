@@ -11,6 +11,7 @@ members = [
     "crates/export",
     "crates/script",
     "crates/shaders",
+    "crates/assets",
 ]
 
 [workspace.package]

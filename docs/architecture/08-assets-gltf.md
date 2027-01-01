@@ -1,0 +1,103 @@
+# Ingestão de assets — glTF 2.0 (fatia 1 da issue #12)
+
+Status: fatia 1 implementada em `crates/assets` (`engine-assets`).
+KTX2/BC7 é a fatia 2 da #12 e não faz parte deste documento.
+
+## Decisão: crate nova, não módulo
+
+`engine-assets` nasce como crate própria (como já reservado no overview e
+na descrição da label `layer:assets`), e não como módulo de `scene` ou
+`render`, porque:
+
+- a decodificação de assets externos é a fronteira que vai concentrar
+  dependências pesadas e código de parsing de formato não confiável
+  (KTX2/transcodificação na fatia 2, decodificadores de imagem depois);
+  isolá-la mantém `scene` (domínio determinístico) e `render` sem essas
+  dependências;
+- consumidores futuros são vários (render, runtime, MCP, export) e nenhum
+  deles deve arrastar os outros para importar um asset;
+- a política de fronteiras (`architecture/crate-boundaries.json`) passa a
+  impor mecanicamente: `assets` só depende de `ir` e `core`; núcleo
+  (`ir`/`core`/`physics`/`scene`), `script` e `shaders` não dependem de
+  `assets`; `render`/`runtime`/`mcp`/`export` podem consumir (aresta
+  permitida, ainda não usada nesta fatia).
+
+## Escopo da fatia 1
+
+Importação glTF 2.0 simples, zero I/O — bytes entram em memória e
+dependências externas (`.bin`, imagens) são resolvidas por um callback do
+chamador (`DependencyResolver`), que decide de onde vêm (disco, `.pak`,
+rede de autoria). O crate nunca toca disco ou rede.
+
+- Contêineres: `.gltf` (JSON) e `.glb` (chunks JSON + BIN).
+- Geometria: primitivas triangulares (`mode` 4 ou ausente) com `POSITION`
+  (VEC3 float, `min`/`max` obrigatórios e conferidos), `NORMAL` e
+  `TEXCOORD_0` opcionais, índices ubyte/ushort/uint ou sequência implícita.
+  Accessors interleaved (`byteStride`), normalizados e sem `bufferView`
+  (zeros) são lidos conforme a especificação.
+- Materiais PBR metallic-roughness básicos: fatores de cor base,
+  metálico, rugosidade e emissivo (defaults do glTF materializados),
+  `alphaMode`/`alphaCutoff`, `doubleSided` e referências de textura dos
+  cinco slots (índice validado; imagem **não** é decodificada nesta fatia).
+- Validação de referências do documento inteiro — buffers, bufferViews,
+  accessors, primitivas, materiais/texturas/imagens/samplers, cenas/nós
+  (inclui ciclo de hierarquia), skins e animações — coletando **todos** os
+  diagnósticos, ordenados deterministicamente, no formato estruturado do
+  `engine-ir` (`code`, `severity`, `file`, `json_pointer`, `message`,
+  `suggestion`, `retryable`). Referência quebrada reprova; nada é
+  ignorado em silêncio.
+- Fora do escopo, com diagnóstico explícito (`ASSET_UNSUPPORTED_*`) em vez
+  de fallback: `extensionsRequired`, primitivas não triangulares, accessors
+  sparse, versões diferentes de 2.0. Animação/skinning têm as referências
+  validadas, mas os dados não são importados.
+- Tetos defensivos: fonte ≤ 64 MiB, buffers somados ≤ 256 MiB, accessor
+  ≤ 16.777.216 elementos.
+- URIs externas: só relativas, sem esquema/`..`/barra invertida,
+  percent-decodificadas antes de chegar ao resolver. Data URIs base64 são
+  decodificadas; buffers declaram `byteLength` conferido contra os bytes
+  resolvidos (padding além de `byteLength` é descartado).
+
+## Hash e cache (contrato #49)
+
+Dois endereços, com papéis distintos:
+
+- `content_hash`: SHA-256 só do conteúdo (bytes da fonte + URI/hash/tamanho
+  de cada dependência externa, ordenadas). Mesmo conteúdo ⇒ mesmo
+  `content_hash`, independente de caminho, toolchain e target.
+- `provenance.artifact_hash`: identidade completa do contrato de artefatos
+  ([05-artifact-contract.md](05-artifact-contract.md)) — fonte (caminho +
+  hash), includes externos, toolchain do importador (nome, versão e
+  checksum materializados por quem compõe o processo; o crate não inventa
+  proveniência), target e opções (`importer`, `importer_version`,
+  `gltf_version`). É a chave do `AssetCache` em memória.
+
+Mudar qualquer componente da identidade muda a chave e força reimportação
+(invalidação por construção, sem TTL). Num hit, a fonte ainda é parseada e
+as dependências resolvidas/hasheadas para computar a identidade — é isso
+que prova que o conteúdo é o mesmo —, mas validação e decodificação de
+geometria/materiais são reutilizadas. Antes de servir um hit, a
+proveniência armazenada é revalidada; entrada inconsistente é descartada
+e reimportada, nunca servida.
+
+## Verificações
+
+`cargo test -p engine-assets` cobre: importação de geometria + material
+PBR com proveniência válida; mesmo conteúdo ⇒ mesmo hash e cache hit
+(provado por estatísticas do cache), conteúdo igual em outro caminho com
+`content_hash` igual e `artifact_hash` diferente, dependência alterada
+invalidando; buffer externo `.bin` e contêiner `.glb`; referências
+quebradas com pointers exatos; versão/extensão/modo/sparse/fatores fora de
+faixa/ciclo/sem geometria rejeitados com código estruturado; índice fora
+dos vértices e URI com `..` rejeitados (URI inválida nunca chega ao
+resolver).
+
+## Limites e próximos passos
+
+- Fatia 2 da #12: KTX2/BC7 distinguindo formato de armazenamento,
+  transcodificação e suporte real do dispositivo.
+- Integração com o manifesto IR (referenciar o asset importado por
+  `content_hash` na cena) e consumo por render/runtime/export ainda não
+  existem; esta fatia entrega o importador e o cache isolados.
+- Cache persistente em disco (sobreviver ao processo) não é desta fatia;
+  o formato de identidade já é o do contrato #49, então persistir é
+  armazenar `ImportedAsset` + proveniência sob o `artifact_hash`.
