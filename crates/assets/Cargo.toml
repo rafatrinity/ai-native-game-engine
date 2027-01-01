@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Ingestão de assets: importação glTF 2.0 (geometria + materiais PBR básicos), validação de referências e cache por hash SHA-256 (fatia 1 da issue #12; KTX2 é a fatia 2)."
+description = "Ingestão de assets: importação glTF 2.0 (geometria + materiais PBR básicos), validação KTX2 com plano de transcodificação por suporte do dispositivo, validação de referências e cache por hash SHA-256 (fatias 1–2 da issue #12)."
 
 [dependencies]
 engine-artifact = { path = "../artifact" }

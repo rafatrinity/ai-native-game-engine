@@ -17,9 +17,13 @@
 //! o conteúdo (fonte + dependências), independente de caminho/toolchain:
 //! mesmo conteúdo ⇒ mesmo `content_hash`.
 //!
-//! Fora desta fatia (explícito, nunca silencioso): KTX2/transcodificação
-//! (fatia 2 da #12), decodificação de imagens (texturas são validadas e
-//! referenciadas, não decodificadas), animação/skinning (referências são
+//! Fatia 2 da #12: imagens KTX2 (`image/ktx2` ou URI `.ktx2`) são
+//! validadas como contêiner e expostas em
+//! [`ImportedAsset::ktx2_textures`], com plano de transcodificação por
+//! suporte real do dispositivo em [`ktx2`]. Fora do escopo (explícito,
+//! nunca silencioso): decodificação Basis/imagens em si (o plano é o
+//! contrato; o decodificador é da plataforma), animação/skinning
+//! (referências são
 //! validadas, dados não são importados), primitivas não triangulares,
 //! accessors sparse e qualquer `extensionsRequired`.
 
@@ -32,10 +36,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub mod ktx2;
+
+pub use ktx2::Ktx2Texture;
+
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 1;
+pub const IMPORTER_VERSION: u32 = 2;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -176,6 +184,10 @@ pub struct ImportedAsset {
     pub meshes: Vec<Mesh>,
     /// Materiais PBR importados.
     pub materials: Vec<PbrMaterial>,
+    /// Texturas KTX2 validadas das imagens declaradas (fatia 2 da #12),
+    /// na ordem de `images[]`; imagens não-KTX2 não entram aqui.
+    #[serde(default)]
+    pub ktx2_textures: Vec<Ktx2Texture>,
 }
 
 /// Importador glTF com a identidade de toolchain/target exigida pelo
@@ -271,6 +283,7 @@ impl GltfImporter {
             document,
             buffers: resolved.buffers,
             dependencies: resolved.dependencies,
+            ktx2_textures: resolved.ktx2_textures,
             provenance,
             content_hash,
         })
@@ -290,6 +303,7 @@ impl GltfImporter {
             dependencies: prepared.dependencies,
             meshes,
             materials,
+            ktx2_textures: prepared.ktx2_textures,
         })
     }
 }
@@ -387,6 +401,7 @@ struct Prepared {
     document: Value,
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
+    ktx2_textures: Vec<Ktx2Texture>,
     provenance: ArtifactProvenance,
     content_hash: String,
 }
@@ -395,6 +410,7 @@ struct Prepared {
 struct Resolved {
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
+    ktx2_textures: Vec<Ktx2Texture>,
 }
 
 fn diag(
@@ -670,6 +686,37 @@ fn decode_base64(payload: &str, max_bytes: usize) -> Result<Vec<u8>, DataUriErro
     Ok(out)
 }
 
+/// Imagem declarada KTX2 (`mimeType: image/ktx2` ou URI `.ktx2`) é
+/// validada como contêiner na resolução (fatia 2 da #12): KTX2 inválido
+/// reprova a importação com diagnóstico estruturado no pointer da
+/// imagem, em vez de só ser hasheado como bytes opacos.
+fn validate_ktx2_image(
+    source_path: &str,
+    image: &Value,
+    pointer: &str,
+    data: &[u8],
+    ktx2_textures: &mut Vec<Ktx2Texture>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mime_ktx2 = image.get("mimeType").and_then(Value::as_str) == Some("image/ktx2");
+    let uri_ktx2 = image
+        .get("uri")
+        .and_then(Value::as_str)
+        .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".ktx2"));
+    if !mime_ktx2 && !uri_ktx2 {
+        return;
+    }
+    match Ktx2Texture::parse(source_path, data) {
+        Ok(texture) => ktx2_textures.push(texture),
+        Err(mut errors) => {
+            for error in &mut errors {
+                error.json_pointer = Some(pointer.to_string());
+            }
+            diagnostics.extend(errors);
+        }
+    }
+}
+
 /// Resolve buffers e imagens externas, coletando diagnósticos.
 fn resolve_dependencies(
     source_path: &str,
@@ -941,6 +988,7 @@ fn resolve_dependencies_with_limit(
     // mesmo sem decodificação nesta fatia: referência quebrada reprova.
     // Sem tamanho declarado, a cobrança é pelos bytes devolvidos, antes
     // de registrar/reter qualquer coisa.
+    let mut ktx2_textures: Vec<Ktx2Texture> = Vec::new();
     if !limit_exceeded {
         if let Some(images) = as_array(document, "images") {
             for (index, image) in images.iter().enumerate() {
@@ -952,7 +1000,16 @@ fn resolve_dependencies_with_limit(
                     Some(uri) if uri.starts_with("data:") => {
                         match decode_data_uri(uri, limit.saturating_sub(total_dependency_bytes)) {
                             Ok(data) => {
-                                charge!(data.len(), format!("{pointer}/uri"));
+                                if charge!(data.len(), format!("{pointer}/uri")) {
+                                    validate_ktx2_image(
+                                        source_path,
+                                        image,
+                                        &pointer,
+                                        &data,
+                                        &mut ktx2_textures,
+                                        &mut diagnostics,
+                                    );
+                                }
                             }
                             Err(DataUriError::OverLimit { decoded_len }) => {
                                 diagnostics
@@ -979,6 +1036,14 @@ fn resolve_dependencies_with_limit(
                                         &normalized,
                                         &data,
                                         &format!("{pointer}/uri"),
+                                        &mut diagnostics,
+                                    );
+                                    validate_ktx2_image(
+                                        source_path,
+                                        image,
+                                        &pointer,
+                                        &data,
+                                        &mut ktx2_textures,
                                         &mut diagnostics,
                                     );
                                 }
@@ -1009,6 +1074,7 @@ fn resolve_dependencies_with_limit(
         Ok(Resolved {
             buffers,
             dependencies: dependencies.into_values().collect(),
+            ktx2_textures,
         })
     } else {
         sort_diagnostics(&mut diagnostics);
