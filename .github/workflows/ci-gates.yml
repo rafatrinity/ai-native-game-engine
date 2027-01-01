@@ -335,7 +335,7 @@ jobs:
           SLANGC="$SLANGC_BIN" \
           SLANGC_SHA256="$SLANGC_SHA256" \
           VULKAN_EVIDENCE_PNG="$RUNNER_TEMP/vulkan-lavapipe.png" \
-            cargo test -p engine-render --features vulkan --locked --test vulkan_lavapipe -- --nocapture
+            cargo test -p engine-render --features vulkan --locked --test vulkan_lavapipe --test vulkan_debug_lavapipe -- --nocapture
           {
             echo "- PNG de evidência: \`$(sha256sum "$RUNNER_TEMP/vulkan-lavapipe.png" | cut -d' ' -f1)\` (sha256)"
           } >> "$GITHUB_STEP_SUMMARY"

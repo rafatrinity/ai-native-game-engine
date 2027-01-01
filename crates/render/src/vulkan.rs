@@ -32,6 +32,13 @@
 //! O SPIR-V é entregue ao wgpu como [`wgpu::ShaderSource::SpirV`] (feature
 //! `spirv`, caminho validado pelo Naga — sem `unsafe`, que o workspace
 //! proíbe).
+//!
+//! Fatia 2 da #11: render graph mínimo Color+Depth sob perspectiva
+//! ([`render_graph_vulkan`]). Fatia 3: passes de debug sobre o mesmo graph
+//! ([`render_debug_graph_vulkan`]) — MRT com color/albedo/normal + depth
+//! num único render pass e heatmap de profundidade derivado na CPU a
+//! partir do depth lido de volta (não é pass GPU; ver
+//! [`depth_heatmap_rgba`]). RT/PBR e GPU física continuam alvo futuro.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -711,10 +718,19 @@ pub struct PerspectiveView {
 /// Recurso do render graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphResource {
-    /// Textura de cor RGBA8.
+    /// Textura de cor RGBA8 (sombreada).
     Color,
     /// Textura de profundidade Depth32Float.
     Depth,
+    /// Textura de albedo RGBA8 (cor base sem sombreamento, fatia 3).
+    Albedo,
+    /// Textura de normais RGBA8 codificadas `(n*0.5+0.5)`, fundo preto
+    /// (fatia 3).
+    Normal,
+    /// Frame RGBA8 do heatmap de profundidade, derivado na CPU do depth
+    /// lido de volta — não é textura GPU (fatia 3, ver
+    /// [`depth_heatmap_rgba`]).
+    Heatmap,
 }
 
 /// Operação executável associada à declaração de um pass. O executor
@@ -729,6 +745,22 @@ pub enum GraphOperation {
     /// Copia os recursos lidos para staging de readback.
     /// Declaração exigida: `reads=[Color, Depth]`, `writes=[]`.
     Readback,
+    /// Rasteriza as caixas num único render pass MRT escrevendo
+    /// Color+Albedo+Normal com depth test em Depth (fatia 3).
+    /// Declaração exigida: `reads=[]`,
+    /// `writes=[Color, Albedo, Normal, Depth]`.
+    DebugMrt,
+    /// Deriva o heatmap na CPU a partir do Depth lido de volta via
+    /// staging (fatia 3). Não é shader nem pass GPU: a cópia do depth e
+    /// a paleta rodam na CPU, e é isso que a declaração diz.
+    /// Declaração exigida: `reads=[Depth]`, `writes=[Heatmap]`.
+    Heatmap,
+    /// Copia Color+Albedo+Normal+Depth para staging de readback
+    /// (fatia 3). O Heatmap não entra: já é frame CPU produzido pelo
+    /// pass [`GraphOperation::Heatmap`], não há textura para copiar.
+    /// Declaração exigida: `reads=[Color, Albedo, Normal, Depth]`,
+    /// `writes=[]`.
+    DebugReadback,
 }
 
 /// Pass declarado do graph: operação executável mais recursos lidos/
@@ -800,7 +832,13 @@ pub fn validate_render_graph(passes: &[GraphPass]) -> Result<Vec<usize>, VulkanE
     // Single-writer por recurso: sem isto, "quem lê depende de quem
     // escreveu" é ambíguo e a ordem entre escritores decidiria o frame
     // sem declaração que a justifique.
-    for resource in [GraphResource::Color, GraphResource::Depth] {
+    for resource in [
+        GraphResource::Color,
+        GraphResource::Depth,
+        GraphResource::Albedo,
+        GraphResource::Normal,
+        GraphResource::Heatmap,
+    ] {
         let writers: Vec<&str> = passes
             .iter()
             .filter(|pass| pass.writes.contains(&resource))
@@ -874,6 +912,20 @@ fn resources_match(actual: &[GraphResource], expected: &[GraphResource]) -> bool
 /// declaração incompatível com o executor desta fatia.
 fn plan_graph_execution(passes: &[GraphPass]) -> Result<Vec<GraphPass>, VulkanError> {
     let order = validate_render_graph(passes)?;
+    // Operações de debug (fatia 3) têm executor próprio
+    // (`plan_debug_graph_execution`); aqui são declaração incompatível,
+    // nunca ignoradas em silêncio.
+    for pass in passes {
+        if matches!(
+            pass.operation,
+            GraphOperation::DebugMrt | GraphOperation::Heatmap | GraphOperation::DebugReadback
+        ) {
+            return Err(VulkanError::InvalidGraph(format!(
+                "pass {} operação {:?} é do graph de debug, não do executor Color+Depth",
+                pass.name, pass.operation
+            )));
+        }
+    }
     for operation in [GraphOperation::ColorDepth, GraphOperation::Readback] {
         let count = passes.iter().filter(|p| p.operation == operation).count();
         if count != 1 {
@@ -883,9 +935,22 @@ fn plan_graph_execution(passes: &[GraphPass]) -> Result<Vec<GraphPass>, VulkanEr
         }
     }
     for pass in passes {
-        let (reads, writes): (&[GraphResource], &[GraphResource]) = match pass.operation {
-            GraphOperation::ColorDepth => (&[], &[GraphResource::Color, GraphResource::Depth]),
-            GraphOperation::Readback => (&[GraphResource::Color, GraphResource::Depth], &[]),
+        // Operações de debug já foram rejeitadas acima; `None` aqui é só
+        // a forma sem panic de dizer o mesmo.
+        let expected: Option<(&[GraphResource], &[GraphResource])> = match pass.operation {
+            GraphOperation::ColorDepth => {
+                Some((&[], &[GraphResource::Color, GraphResource::Depth]))
+            }
+            GraphOperation::Readback => Some((&[GraphResource::Color, GraphResource::Depth], &[])),
+            GraphOperation::DebugMrt | GraphOperation::Heatmap | GraphOperation::DebugReadback => {
+                None
+            }
+        };
+        let Some((reads, writes)) = expected else {
+            return Err(VulkanError::InvalidGraph(format!(
+                "pass {} operação {:?} é do graph de debug, não do executor Color+Depth",
+                pass.name, pass.operation
+            )));
         };
         if !resources_match(pass.reads, reads) || !resources_match(pass.writes, writes) {
             return Err(VulkanError::InvalidGraph(format!(
@@ -1008,15 +1073,34 @@ fn box_corners(body: &SnapshotBody) -> [[f64; 3]; 8] {
     ]
 }
 
-/// Faces da caixa (cantos, sombreamento fixo por face).
-const BOX_FACES: [([usize; 4], f32); 6] = [
-    ([4, 5, 6, 7], 1.0),  // +z
-    ([1, 0, 3, 2], 0.55), // -z
-    ([5, 1, 2, 6], 0.8),  // +x
-    ([0, 4, 7, 3], 0.65), // -x
-    ([7, 6, 2, 3], 0.9),  // +y
-    ([0, 1, 5, 4], 0.45), // -y
+/// Faces da caixa (cantos, sombreamento fixo por face, normal de face em
+/// espaço de mundo — caixas são AABB, a normal é o eixo da face).
+const BOX_FACES: [([usize; 4], f32, [f32; 3]); 6] = [
+    ([4, 5, 6, 7], 1.0, [0.0, 0.0, 1.0]),   // +z
+    ([1, 0, 3, 2], 0.55, [0.0, 0.0, -1.0]), // -z
+    ([5, 1, 2, 6], 0.8, [1.0, 0.0, 0.0]),   // +x
+    ([0, 4, 7, 3], 0.65, [-1.0, 0.0, 0.0]), // -x
+    ([7, 6, 2, 3], 0.9, [0.0, 1.0, 0.0]),   // +y
+    ([0, 1, 5, 4], 0.45, [0.0, -1.0, 0.0]), // -y
 ];
+
+/// Projeta ponto do mundo para NDC (divide na CPU; depth NDC Vulkan em
+/// [0,1], y invertido p/ framebuffer). Pressupõe ponto à frente do near
+/// plane (validado por [`validate_perspective`]).
+fn project_point(view: &PerspectiveView, basis: CameraBasis, point: [f64; 3]) -> [f32; 3] {
+    let (right, up, forward) = basis;
+    let focal = 1.0 / (view.fov_y_degrees.to_radians() / 2.0).tan();
+    let aspect = f64::from(view.width) / f64::from(view.height);
+    let rel = sub(point, view.eye);
+    let x = dot(rel, right);
+    let y = dot(rel, up);
+    let z = dot(rel, forward);
+    let ndc_x = focal * x / (aspect * z);
+    let ndc_y = -focal * y / z;
+    // z_view em [near,far] -> depth [0,1] (perspectiva padrão).
+    let depth = view.far / (view.far - view.near) * (1.0 - view.near / z);
+    [ndc_x as f32, ndc_y as f32, depth as f32]
+}
 
 /// Vértices NDC xyz + cor das caixas sob perspectiva (divide na CPU;
 /// depth NDC Vulkan em [0,1], y invertido p/ framebuffer).
@@ -1025,20 +1109,6 @@ fn build_graph_vertices(
     view: &PerspectiveView,
     basis: CameraBasis,
 ) -> Vec<[f32; 7]> {
-    let (right, up, forward) = basis;
-    let focal = 1.0 / (view.fov_y_degrees.to_radians() / 2.0).tan();
-    let aspect = f64::from(view.width) / f64::from(view.height);
-    let project = |point: [f64; 3]| -> [f32; 3] {
-        let rel = sub(point, view.eye);
-        let x = dot(rel, right);
-        let y = dot(rel, up);
-        let z = dot(rel, forward);
-        let ndc_x = focal * x / (aspect * z);
-        let ndc_y = -focal * y / z;
-        // z_view em [near,far] -> depth [0,1] (perspectiva padrão).
-        let depth = view.far / (view.far - view.near) * (1.0 - view.near / z);
-        [ndc_x as f32, ndc_y as f32, depth as f32]
-    };
     let mut vertices = Vec::with_capacity(bodies.len() * 36);
     for body in bodies {
         let base = rgba_f32(match body.kind {
@@ -1046,10 +1116,10 @@ fn build_graph_vertices(
             SnapshotBodyKind::Static => STATIC_RGBA,
         });
         let corners = box_corners(body);
-        for (face, shade) in BOX_FACES {
+        for (face, shade, _normal) in BOX_FACES {
             let color = [base[0] * shade, base[1] * shade, base[2] * shade, 1.0];
             for index in [0usize, 1, 2, 0, 2, 3] {
-                let p = project(corners[face[index]]);
+                let p = project_point(view, basis, corners[face[index]]);
                 vertices.push([p[0], p[1], p[2], color[0], color[1], color[2], color[3]]);
             }
         }
@@ -1379,6 +1449,15 @@ fn render_graph_with_device(
                             &depth_staging,
                             wgpu::TextureAspect::DepthOnly,
                         ),
+                        // O planner confere reads=[Color, Depth]; recurso
+                        // de debug aqui seria declaração divergente da
+                        // execução, então erro estruturado, não cópia
+                        // inventada.
+                        GraphResource::Albedo | GraphResource::Normal | GraphResource::Heatmap => {
+                            return Err(VulkanError::InvalidGraph(format!(
+                                "readback Color+Depth não copia {resource:?} (recurso do graph de debug)"
+                            )));
+                        }
                     };
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
@@ -1398,6 +1477,15 @@ fn render_graph_with_device(
                         size,
                     );
                 }
+            }
+            // O planner rejeita operações de debug neste executor; se uma
+            // chegar aqui, é divergência declaração/execução, não algo a
+            // executar em silêncio.
+            GraphOperation::DebugMrt | GraphOperation::Heatmap | GraphOperation::DebugReadback => {
+                return Err(VulkanError::InvalidGraph(format!(
+                    "pass {} operação {:?} é do graph de debug, não do executor Color+Depth",
+                    pass_decl.name, pass_decl.operation
+                )));
             }
         }
     }
@@ -1421,6 +1509,669 @@ fn render_graph_with_device(
             height: view.height,
             pixels: depth_pixels,
         },
+    })
+}
+
+// ---- Fatia 3 da #11: passes de debug (albedo/normal/depth/heatmap) ----
+
+/// Fonte Slang vertex de debug: posição NDC xyz (location 0), cor
+/// sombreada (1), albedo RGB sem sombreamento (2) e normal de face em
+/// espaço de mundo (3); varyings `COLOR`/`TEXCOORD0`/`TEXCOORD1`
+/// (locations 0/1/2). Compilar com entry `main`, stage `vertex`, pelo
+/// pipeline pinado de `engine-shaders` (ver [`compile_debug_shaders`]).
+pub const DEBUG_VERTEX_SLANG: &str = "\
+struct VSIn { float3 pos : POSITION; float4 color : COLOR; float3 albedo : TEXCOORD0; float3 normal : TEXCOORD1; };
+struct VSOut { float4 pos : SV_Position; float4 color : COLOR; float3 albedo : TEXCOORD0; float3 normal : TEXCOORD1; };
+[shader(\"vertex\")]
+VSOut main(VSIn input)
+{
+    VSOut output;
+    output.pos = float4(input.pos, 1.0);
+    output.color = input.color;
+    output.albedo = input.albedo;
+    output.normal = input.normal;
+    return output;
+}
+";
+
+/// Fonte Slang fragment de debug, MRT com três saídas: `SV_Target0` cor
+/// sombreada, `SV_Target1` albedo (alpha 1), `SV_Target2` normal
+/// codificada `RGB = n*0.5+0.5` (alpha 1). Compilar com entry `main`,
+/// stage `fragment`, pelo pipeline pinado (ver [`compile_debug_shaders`]).
+pub const DEBUG_FRAGMENT_SLANG: &str = "\
+struct FSIn { float4 color : COLOR; float3 albedo : TEXCOORD0; float3 normal : TEXCOORD1; };
+struct FSOut { float4 color : SV_Target0; float4 albedo : SV_Target1; float4 normal : SV_Target2; };
+[shader(\"fragment\")]
+FSOut main(FSIn input)
+{
+    FSOut output;
+    output.color = input.color;
+    output.albedo = float4(input.albedo, 1.0);
+    output.normal = float4(input.normal * 0.5 + 0.5, 1.0);
+    return output;
+}
+";
+
+/// Compila os shaders de debug ([`DEBUG_VERTEX_SLANG`]/
+/// [`DEBUG_FRAGMENT_SLANG`]) pelo Slang pinado.
+///
+/// # Errors
+/// [`VulkanError::ShaderCompile`].
+pub fn compile_debug_shaders(work_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), VulkanError> {
+    let vertex = engine_shaders::compile(DEBUG_VERTEX_SLANG, "main", "vertex", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    let fragment = engine_shaders::compile(DEBUG_FRAGMENT_SLANG, "main", "fragment", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    Ok((vertex.spirv, fragment.spirv))
+}
+
+/// Graph de debug declarado (fatia 3): `debug_mrt` escreve
+/// Color+Albedo+Normal+Depth num único render pass MRT; `heatmap` lê
+/// Depth e escreve Heatmap **na CPU** (derivação do depth lido de volta,
+/// não pass GPU); `debug_readback` lê Color+Albedo+Normal+Depth e copia
+/// para staging. Dependências derivadas das declarações, single-writer
+/// por recurso como na fatia 2.
+#[must_use]
+pub fn debug_render_graph() -> [GraphPass; 3] {
+    [
+        GraphPass {
+            name: "debug_mrt",
+            operation: GraphOperation::DebugMrt,
+            reads: &[],
+            writes: &[
+                GraphResource::Color,
+                GraphResource::Albedo,
+                GraphResource::Normal,
+                GraphResource::Depth,
+            ],
+        },
+        GraphPass {
+            name: "heatmap",
+            operation: GraphOperation::Heatmap,
+            reads: &[GraphResource::Depth],
+            writes: &[GraphResource::Heatmap],
+        },
+        GraphPass {
+            name: "debug_readback",
+            operation: GraphOperation::DebugReadback,
+            reads: &[
+                GraphResource::Color,
+                GraphResource::Albedo,
+                GraphResource::Normal,
+                GraphResource::Depth,
+            ],
+            writes: &[],
+        },
+    ]
+}
+
+/// Plano de execução do graph de debug: ordem topológica de
+/// [`validate_render_graph`], exatamente um pass de cada operação de
+/// debug, `reads`/`writes` coerentes com a operação. Operações da
+/// fatia 2 (`ColorDepth`/`Readback`) são incompatíveis aqui — cada
+/// executor roda só o graph que declara executar.
+///
+/// # Errors
+/// [`VulkanError::InvalidGraph`] do validador ou de operação/contagem/
+/// declaração incompatível.
+fn plan_debug_graph_execution(passes: &[GraphPass]) -> Result<Vec<GraphPass>, VulkanError> {
+    let order = validate_render_graph(passes)?;
+    for pass in passes {
+        if matches!(
+            pass.operation,
+            GraphOperation::ColorDepth | GraphOperation::Readback
+        ) {
+            return Err(VulkanError::InvalidGraph(format!(
+                "pass {} operação {:?} é do executor Color+Depth, não do graph de debug",
+                pass.name, pass.operation
+            )));
+        }
+    }
+    for operation in [
+        GraphOperation::DebugMrt,
+        GraphOperation::Heatmap,
+        GraphOperation::DebugReadback,
+    ] {
+        let count = passes.iter().filter(|p| p.operation == operation).count();
+        if count != 1 {
+            return Err(VulkanError::InvalidGraph(format!(
+                "executor de debug exige exatamente um pass {operation:?}, graph declara {count}"
+            )));
+        }
+    }
+    for pass in passes {
+        let expected: Option<(&[GraphResource], &[GraphResource])> = match pass.operation {
+            GraphOperation::DebugMrt => Some((
+                &[],
+                &[
+                    GraphResource::Color,
+                    GraphResource::Albedo,
+                    GraphResource::Normal,
+                    GraphResource::Depth,
+                ],
+            )),
+            GraphOperation::Heatmap => Some((&[GraphResource::Depth], &[GraphResource::Heatmap])),
+            GraphOperation::DebugReadback => Some((
+                &[
+                    GraphResource::Color,
+                    GraphResource::Albedo,
+                    GraphResource::Normal,
+                    GraphResource::Depth,
+                ],
+                &[],
+            )),
+            GraphOperation::ColorDepth | GraphOperation::Readback => None,
+        };
+        let Some((reads, writes)) = expected else {
+            return Err(VulkanError::InvalidGraph(format!(
+                "pass {} operação {:?} é do executor Color+Depth, não do graph de debug",
+                pass.name, pass.operation
+            )));
+        };
+        if !resources_match(pass.reads, reads) || !resources_match(pass.writes, writes) {
+            return Err(VulkanError::InvalidGraph(format!(
+                "pass {} operação {:?} incompatível com reads={:?} writes={:?} declarados",
+                pass.name, pass.operation, pass.reads, pass.writes
+            )));
+        }
+    }
+    Ok(order.into_iter().map(|i| passes[i].clone()).collect())
+}
+
+/// Vértice de debug: posição NDC, cor sombreada, albedo sem sombreamento
+/// e normal de face em espaço de mundo. É a fronteira testável sem
+/// driver dos passes de debug (ver [`build_debug_vertices`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DebugVertex {
+    /// Posição NDC xyz (depth em [0,1]).
+    pub position_ndc: [f32; 3],
+    /// Cor sombreada RGBA (mesmo sombreamento fixo por face da fatia 2).
+    pub color: [f32; 4],
+    /// Albedo RGB: cor base do corpo, sem sombreamento.
+    pub albedo: [f32; 3],
+    /// Normal de face em espaço de mundo (eixo unitário; caixas AABB).
+    pub normal: [f32; 3],
+}
+
+/// Vértices de debug das caixas sob perspectiva: mesma projeção e
+/// sombreamento de [`build_graph_vertices`], mais albedo (cor base) e
+/// normal de face por vértice. Valida vista/corpos com as mesmas regras
+/// do graph da fatia 2 (corpo cruzando o near plane é
+/// [`VulkanError::InvalidBody`], sem clipping nesta fatia).
+///
+/// # Errors
+/// [`VulkanError`] de validação de vista/corpos, antes de qualquer
+/// driver.
+pub fn build_debug_vertices(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+) -> Result<Vec<DebugVertex>, VulkanError> {
+    let basis = validate_perspective(bodies, view)?;
+    let mut vertices = Vec::with_capacity(bodies.len() * 36);
+    for body in bodies {
+        let base = rgba_f32(match body.kind {
+            SnapshotBodyKind::Dynamic => DYNAMIC_RGBA,
+            SnapshotBodyKind::Static => STATIC_RGBA,
+        });
+        let corners = box_corners(body);
+        for (face, shade, normal) in BOX_FACES {
+            let color = [base[0] * shade, base[1] * shade, base[2] * shade, 1.0];
+            for index in [0usize, 1, 2, 0, 2, 3] {
+                vertices.push(DebugVertex {
+                    position_ndc: project_point(view, basis, corners[face[index]]),
+                    color,
+                    albedo: [base[0], base[1], base[2]],
+                    normal,
+                });
+            }
+        }
+    }
+    Ok(vertices)
+}
+
+/// Paleta determinística do heatmap de profundidade: função pura do
+/// depth NDC lido de volta, derivada **na CPU** (não é pass GPU).
+/// `t = 1 - depth` (perto = quente): azul (t=0) → ciano (0.25) → verde
+/// (0.5) → amarelo (0.75) → vermelho (t=1), interpolação linear por
+/// canal com arredondamento. Fundo (`depth >= 1.0`, o clear, ou depth
+/// não-finito) é preto `[0, 0, 0, 255]`; `depth < 0` satura em vermelho.
+#[must_use]
+pub fn depth_heatmap_rgba(depth: f32) -> [u8; 4] {
+    if !depth.is_finite() || depth >= 1.0 {
+        return [0, 0, 0, 255];
+    }
+    let t = (1.0 - depth).clamp(0.0, 1.0);
+    // Paradas da paleta em t crescente (longe/frio -> perto/quente).
+    const STOPS: [[f32; 3]; 5] = [
+        [0.0, 0.0, 255.0],   // azul
+        [0.0, 255.0, 255.0], // ciano
+        [0.0, 255.0, 0.0],   // verde
+        [255.0, 255.0, 0.0], // amarelo
+        [255.0, 0.0, 0.0],   // vermelho
+    ];
+    let scaled = t * 4.0;
+    let segment = (scaled.floor() as usize).min(3);
+    let frac = scaled - segment as f32;
+    let (from, to) = (STOPS[segment], STOPS[segment + 1]);
+    let channel = |i: usize| (from[i] + (to[i] - from[i]) * frac).round() as u8;
+    [channel(0), channel(1), channel(2), 255]
+}
+
+/// Frames dos passes de debug (fatia 3), todos RGBA8 no tamanho da vista.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugFrames {
+    /// Cor sombreada (fundo [`BACKGROUND_RGBA`]).
+    pub color: Rgba8Frame,
+    /// Albedo sem sombreamento (fundo [`BACKGROUND_RGBA`], como a cor).
+    pub albedo: Rgba8Frame,
+    /// Normal codificada `RGB=(n*0.5+0.5)*255` em espaço de mundo
+    /// (fundo preto `[0,0,0,255]`).
+    pub normal: Rgba8Frame,
+    /// Profundidade visualizada em cinza, perto claro (fundo preto) —
+    /// mesma conversão do frame de depth da fatia 2.
+    pub depth: Rgba8Frame,
+    /// Heatmap de profundidade ([`depth_heatmap_rgba`]): perto vermelho,
+    /// longe azul, fundo preto. Derivado na CPU do depth lido de volta.
+    pub heatmap: Rgba8Frame,
+}
+
+/// Executa o graph de debug padrão ([`debug_render_graph`]) offscreen em
+/// lavapipe: MRT color/albedo/normal + depth num único render pass e
+/// heatmap derivado na CPU do depth.
+///
+/// # Errors
+/// [`VulkanError`] estruturado; nenhum frame parcial.
+pub fn render_debug_graph_vulkan(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<DebugFrames, VulkanError> {
+    render_debug_graph_vulkan_with_passes(
+        bodies,
+        view,
+        &debug_render_graph(),
+        vertex_spirv,
+        fragment_spirv,
+    )
+}
+
+/// Como [`render_debug_graph_vulkan`], executando o graph declarado em
+/// `passes` na ordem topológica do planner (declarar fora de ordem
+/// executa igual), despachando pela [`GraphOperation`] de cada pass. O
+/// graph precisa de exatamente um `DebugMrt`, um `Heatmap` e um
+/// `DebugReadback`, com declarações coerentes e single-writer por
+/// recurso; fora disso é [`VulkanError::InvalidGraph`] antes de tocar no
+/// driver. O pass `Heatmap` copia o Depth para staging, lê de volta e
+/// aplica [`depth_heatmap_rgba`] na CPU — não há shader de heatmap.
+///
+/// # Errors
+/// [`VulkanError`] estruturado; nenhum frame parcial.
+pub fn render_debug_graph_vulkan_with_passes(
+    bodies: &[SnapshotBody],
+    view: &PerspectiveView,
+    passes: &[GraphPass],
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<DebugFrames, VulkanError> {
+    let vertices = build_debug_vertices(bodies, view)?;
+    let ordered_passes = plan_debug_graph_execution(passes)?;
+    let vertex_words = spirv_words(vertex_spirv, "vertex")?;
+    let fragment_words = spirv_words(fragment_spirv, "fragment")?;
+    run_with_device(|device, queue| {
+        render_debug_graph_with_device(
+            device,
+            queue,
+            view,
+            &vertices,
+            &ordered_passes,
+            vertex_words,
+            fragment_words,
+        )
+    })
+}
+
+const DEBUG_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 12,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 28,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 40,
+        shader_location: 3,
+    },
+];
+
+/// Executor do graph de debug: consome `ordered_passes` na ordem do
+/// planner, um submit por pass. `DebugMrt` é o único render pass (MRT
+/// 3 targets + depth); `Heatmap` lê o Depth de volta e deriva na CPU;
+/// `DebugReadback` copia as quatro texturas para staging.
+fn render_debug_graph_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &PerspectiveView,
+    vertices: &[DebugVertex],
+    ordered_passes: &[GraphPass],
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+) -> Result<DebugFrames, VulkanError> {
+    let vertex_module = shader_module(device, vertex_words, "vertex")?;
+    let fragment_module = shader_module(device, fragment_words, "fragment")?;
+    let vertex_layouts = [Some(wgpu::VertexBufferLayout {
+        array_stride: 52,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &DEBUG_VERTEX_ATTRIBUTES,
+    })];
+    let target = Some(wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    });
+    let targets = [target.clone(), target.clone(), target];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("engine-render debug mrt"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &vertex_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &vertex_layouts,
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let size = wgpu::Extent3d {
+        width: view.width,
+        height: view.height,
+        depth_or_array_layers: 1,
+    };
+    let make_texture = |label: &'static str, format: wgpu::TextureFormat| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let color_texture = make_texture("debug color", wgpu::TextureFormat::Rgba8Unorm);
+    let albedo_texture = make_texture("debug albedo", wgpu::TextureFormat::Rgba8Unorm);
+    let normal_texture = make_texture("debug normal", wgpu::TextureFormat::Rgba8Unorm);
+    let depth_texture = make_texture("debug depth", wgpu::TextureFormat::Depth32Float);
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let albedo_view = albedo_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut vertex_bytes: Vec<u8> = Vec::with_capacity(vertices.len() * 52);
+    for vertex in vertices {
+        for value in vertex
+            .position_ndc
+            .iter()
+            .chain(&vertex.color)
+            .chain(&vertex.albedo)
+            .chain(&vertex.normal)
+        {
+            vertex_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("debug vertices"),
+        size: u64::try_from(vertex_bytes.len().max(52)).unwrap_or(u64::MAX),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !vertex_bytes.is_empty() {
+        queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
+    }
+
+    let padded_row = padded_bytes_per_row(view.width);
+    let make_staging = |label: &'static str| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: u64::from(padded_row) * u64::from(view.height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let color_staging = make_staging("debug color staging");
+    let albedo_staging = make_staging("debug albedo staging");
+    let normal_staging = make_staging("debug normal staging");
+    let depth_staging = make_staging("debug depth staging");
+
+    let background = rgba_f32(BACKGROUND_RGBA);
+    let clear_background = wgpu::Color {
+        r: f64::from(background[0]),
+        g: f64::from(background[1]),
+        b: f64::from(background[2]),
+        a: f64::from(background[3]),
+    };
+    let clear_black = wgpu::Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let copy_to_staging = |encoder: &mut wgpu::CommandEncoder,
+                           texture: &wgpu::Texture,
+                           buffer: &wgpu::Buffer,
+                           aspect: wgpu::TextureAspect| {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(view.height),
+                },
+            },
+            size,
+        );
+    };
+    let frame = |pixels: Vec<u8>| Rgba8Frame {
+        width: view.width,
+        height: view.height,
+        pixels,
+    };
+
+    let mut heatmap: Option<Rgba8Frame> = None;
+    let mut readback: Option<(Rgba8Frame, Rgba8Frame, Rgba8Frame, Rgba8Frame)> = None;
+    for pass_decl in ordered_passes {
+        match pass_decl.operation {
+            GraphOperation::DebugMrt => {
+                // Escreve exatamente os recursos declarados (planner
+                // conferiu writes=[Color, Albedo, Normal, Depth]): três
+                // attachments MRT + depth, um único draw com depth test.
+                // Fundos: color/albedo BACKGROUND, normal preto.
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(pass_decl.name),
+                });
+                {
+                    fn attachment<'a>(
+                        view: &'a wgpu::TextureView,
+                        clear: wgpu::Color,
+                    ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
+                        Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })
+                    }
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(pass_decl.name),
+                        color_attachments: &[
+                            attachment(&color_view, clear_background),
+                            attachment(&albedo_view, clear_background),
+                            attachment(&normal_view, clear_black),
+                        ],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&pipeline);
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.draw(0..u32::try_from(vertices.len()).unwrap_or(u32::MAX), 0..1);
+                }
+                queue.submit([encoder.finish()]);
+            }
+            GraphOperation::Heatmap => {
+                // Lê o Depth declarado via staging e deriva o heatmap na
+                // CPU (paleta pura de `depth_heatmap_rgba`). Não é pass
+                // GPU e não finge ser: o custo é cópia + map + CPU.
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(pass_decl.name),
+                });
+                copy_to_staging(
+                    &mut encoder,
+                    &depth_texture,
+                    &depth_staging,
+                    wgpu::TextureAspect::DepthOnly,
+                );
+                queue.submit([encoder.finish()]);
+                let depth_bytes =
+                    readback_buffer(device, &depth_staging, view.width, view.height, 4)?;
+                let mut pixels = Vec::with_capacity(depth_bytes.len());
+                for chunk in depth_bytes.as_chunks::<4>().0 {
+                    pixels.extend_from_slice(&depth_heatmap_rgba(f32::from_le_bytes(*chunk)));
+                }
+                heatmap = Some(frame(pixels));
+            }
+            GraphOperation::DebugReadback => {
+                // Copia exatamente os recursos declarados em `reads`
+                // (planner conferiu [Color, Albedo, Normal, Depth]).
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(pass_decl.name),
+                });
+                for resource in pass_decl.reads {
+                    let (texture, buffer, aspect) = match resource {
+                        GraphResource::Color => {
+                            (&color_texture, &color_staging, wgpu::TextureAspect::All)
+                        }
+                        GraphResource::Albedo => {
+                            (&albedo_texture, &albedo_staging, wgpu::TextureAspect::All)
+                        }
+                        GraphResource::Normal => {
+                            (&normal_texture, &normal_staging, wgpu::TextureAspect::All)
+                        }
+                        GraphResource::Depth => (
+                            &depth_texture,
+                            &depth_staging,
+                            wgpu::TextureAspect::DepthOnly,
+                        ),
+                        GraphResource::Heatmap => {
+                            return Err(VulkanError::InvalidGraph(
+                                "debug_readback não copia Heatmap (frame CPU, sem textura)"
+                                    .to_owned(),
+                            ));
+                        }
+                    };
+                    copy_to_staging(&mut encoder, texture, buffer, aspect);
+                }
+                queue.submit([encoder.finish()]);
+                let color = frame(readback_buffer(
+                    device,
+                    &color_staging,
+                    view.width,
+                    view.height,
+                    4,
+                )?);
+                let albedo = frame(readback_buffer(
+                    device,
+                    &albedo_staging,
+                    view.width,
+                    view.height,
+                    4,
+                )?);
+                let normal = frame(readback_buffer(
+                    device,
+                    &normal_staging,
+                    view.width,
+                    view.height,
+                    4,
+                )?);
+                let depth_bytes =
+                    readback_buffer(device, &depth_staging, view.width, view.height, 4)?;
+                let mut depth_pixels = Vec::with_capacity(depth_bytes.len());
+                for chunk in depth_bytes.as_chunks::<4>().0 {
+                    let d = f32::from_le_bytes(*chunk).clamp(0.0, 1.0);
+                    let gray = ((1.0 - d) * 255.0).round() as u8;
+                    depth_pixels.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                readback = Some((color, albedo, normal, frame(depth_pixels)));
+            }
+            GraphOperation::ColorDepth | GraphOperation::Readback => {
+                return Err(VulkanError::InvalidGraph(format!(
+                    "pass {} operação {:?} é do executor Color+Depth, não do graph de debug",
+                    pass_decl.name, pass_decl.operation
+                )));
+            }
+        }
+    }
+    // O planner exige exatamente um pass de cada operação, então os dois
+    // produtos existem; ausência seria divergência planner/executor.
+    let (Some(heatmap), Some((color, albedo, normal, depth))) = (heatmap, readback) else {
+        return Err(VulkanError::InvalidGraph(
+            "graph de debug executou sem produzir heatmap/readback".to_owned(),
+        ));
+    };
+    Ok(DebugFrames {
+        color,
+        albedo,
+        normal,
+        depth,
+        heatmap,
     })
 }
 

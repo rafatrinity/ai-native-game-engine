@@ -164,3 +164,44 @@ não muda o frame (provado byte a byte no teste lavapipe, com frame de
 depth em cinza, perto claro; mesma caixa a duas distâncias produz cinza
 intermediário distinto e coerente com a fórmula perspectiva).
 RT/PBR/glTF continuam alvo futuro.
+
+## Passes de debug albedo/normal/depth/heatmap (fatia 3 da #11)
+
+`render_debug_graph_vulkan(bodies, PerspectiveView, vs, fs)` executa o
+graph declarado `debug_render_graph()` (ou o de
+`render_debug_graph_vulkan_with_passes`) sobre o mesmo planner da
+fatia 2 (ordem topológica, single-writer por recurso — agora também
+Albedo/Normal/Heatmap —, coerência operação/declaração; cada executor
+rejeita as operações do outro). Três passes:
+
+- `debug_mrt` (`GraphOperation::DebugMrt`): um único render pass MRT
+  escreve Color+Albedo+Normal (três targets `Rgba8Unorm`,
+  `SV_Target0/1/2` no fragment Slang de debug) com depth test em Depth.
+  Albedo é a cor base do corpo **sem** o sombreamento fixo por face da
+  cor; normal é a normal de face em espaço de mundo codificada
+  `RGB=(n*0.5+0.5)*255`. Fundos: color/albedo `BACKGROUND_RGBA`,
+  normal preto. Oclusão por depth vale para os três targets (ordem de
+  entrada não muda frame algum, provado byte a byte no lavapipe).
+- `heatmap` (`GraphOperation::Heatmap`): lê Depth e escreve Heatmap
+  **na CPU** — copia o depth para staging, lê de volta e aplica a
+  paleta pura `depth_heatmap_rgba` (perto vermelho, longe azul, fundo
+  preto; paradas azul→ciano→verde→amarelo→vermelho em `t=1-depth`).
+  Não é pass GPU nem shader, e a declaração diz isso; um heatmap em
+  shader é fatia futura se houver necessidade.
+- `debug_readback` (`GraphOperation::DebugReadback`): copia
+  Color+Albedo+Normal+Depth para staging. Heatmap não entra na cópia:
+  já é frame CPU. O depth volta como cinza (perto claro), mesma
+  conversão da fatia 2.
+
+`DebugFrames { color, albedo, normal, depth, heatmap }`, todos RGBA8 no
+tamanho da vista. Vértices de debug (`build_debug_vertices`, fronteira
+testável sem driver) carregam posição NDC, cor sombreada, albedo e
+normal de face; shaders compilados pelo pipeline Slang pinado
+(`compile_debug_shaders`). Prova: `crates/render/tests/vulkan_debug_lavapipe.rs`
+— planner/paleta/vértices sem driver sempre (com a feature); lavapipe
+gated por `VULKAN_LAVAPIPE_REQUIRED=1` como os demais, no mesmo job
+`vulkan-lavapipe` do CI: pixel central da face frontal com albedo exato
+e normal +Z, fundos por frame, heatmap perto mais quente que longe,
+ordem declarada invertida executando igual e determinismo byte a byte
+dos cinco frames. RT/PBR/glTF e GPU física continuam alvo futuro;
+nível de evidência continua lavapipe (nível 2).
