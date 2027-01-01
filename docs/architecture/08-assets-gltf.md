@@ -156,7 +156,7 @@ consumidor executa com o decodificador da plataforma.
   glTF por path (+ `sha256` opcional conferido pelo player); export e
   MCP empacotam mesh + dependências externas declaradas
   (`declared_dependency_paths`, relativas ao mesh, sem escapar do
-  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler; PNG decodificado no `engine-assets` com tetos de pixels, JPEG/KTX2/normal map geram warning explícito)
+  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler — `magFilter`/`minFilter` pelo footprint UV por pixel (sem mipmaps: minificação amostra o nível base), baseColor/emissive convertidos sRGB→linear por texel antes de interpolar; PNG de qualquer variante (grayscale, grayscale-alpha, RGB, indexed, RGBA) normalizado para RGBA8 no `engine-assets` com tetos de pixels, JPEG/KTX2/normal map geram warning explícito)
   no tier CPU (`engine-render::render_meshes_ortho`), reportando
   `frame_hash` e PNG via `--frame`. Normais sob escala não-uniforme
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena

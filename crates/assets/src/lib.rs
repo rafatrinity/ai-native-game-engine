@@ -2179,14 +2179,40 @@ fn decode_png_image(
             ))
         })?;
     *budget -= pixels;
-    let mut buf = vec![0u8; pixels * 4];
+    // EXPAND+ALPHA+STRIP_16 não garantem 4 canais: grayscale vira
+    // grayscale-alpha (2 canais). Normaliza explicitamente p/ RGBA8
+    // conforme o color type de saída, qualquer variante válida.
+    let mut raw = vec![0u8; pixels * 4];
     let frame = reader
-        .next_frame(&mut buf)
+        .next_frame(&mut raw)
         .map_err(|e| invalid(format!("PNG inválido: {e}")))?;
-    if frame.width != width || frame.height != height || frame.buffer_size() != pixels * 4 {
+    let channels = match frame.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => {
+            return Err(invalid("PNG indexed não expandido".into()));
+        }
+    };
+    if frame.width != width
+        || frame.height != height
+        || frame.bit_depth != png::BitDepth::Eight
+        || frame.buffer_size() != pixels * channels
+    {
         return Err(invalid("PNG decodificado divergente do header".into()));
     }
-    buf.truncate(frame.buffer_size());
+    raw.truncate(frame.buffer_size());
+    let mut buf = vec![0u8; pixels * 4];
+    for (index, pixel) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let src = &raw[index * channels..(index + 1) * channels];
+        *pixel = match channels {
+            1 => [src[0], src[0], src[0], 255],
+            2 => [src[0], src[0], src[0], src[1]],
+            3 => [src[0], src[1], src[2], 255],
+            _ => [src[0], src[1], src[2], src[3]],
+        };
+    }
     Ok(DecodedImage {
         width,
         height,

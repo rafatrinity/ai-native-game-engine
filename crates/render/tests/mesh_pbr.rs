@@ -789,3 +789,79 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
         out.warnings
     );
 }
+
+#[test]
+fn bilinear_srgb_interpola_em_linear() {
+    // Preto/branco 50/50: interpolar em sRGB daria albedo linear
+    // ~0.214; correto é converter por texel e misturar 0.5 linear.
+    let mut asset = textured_asset(Sampler::default(), 1.0);
+    asset.textures[0].image = TextureImage::Decoded(DecodedImage {
+        width: 2,
+        height: 1,
+        pixels: vec![0, 0, 0, 255, 255, 255, 255, 255],
+    });
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let center = center_pixel(&out.frame);
+    assert!(
+        center[0] > 170,
+        "mistura linear 0.5 esperada (sRGB daria bem menos): {center:?}"
+    );
+    assert_eq!(center[0], center[1]);
+    assert_eq!(center[1], center[2]);
+}
+
+#[test]
+fn min_filter_respeitado_sob_minificacao() {
+    // UV 64x sobre 16px: footprint >> 1 texel/pixel = minificação.
+    // magFilter Nearest não pode mandar; minFilter Linear mistura.
+    let linear = Sampler {
+        mag_filter: FilterMode::Nearest,
+        min_filter: FilterMode::Linear,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    };
+    let asset = textured_asset(linear, 64.0);
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let center = center_pixel(&out.frame);
+    assert!(
+        center[0] > 40 && center[1] > 40,
+        "minFilter linear mistura na minificação: {center:?}"
+    );
+
+    // E minFilter Nearest sob minificação não mistura, mesmo com
+    // magFilter Linear.
+    let nearest = Sampler {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Nearest,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    };
+    let asset = textured_asset(nearest, 64.0);
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    let center = center_pixel(&out.frame);
+    assert!(
+        center[0] < 40 || center[1] < 40,
+        "minFilter nearest não mistura na minificação: {center:?}"
+    );
+}

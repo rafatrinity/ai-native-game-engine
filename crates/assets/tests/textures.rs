@@ -194,3 +194,66 @@ fn png_invalido_e_sampler_invalido_reprovam() {
         TextureImage::Unsupported { format } if format == "image/jpeg"
     ));
 }
+
+fn png_variant(color: png::ColorType, data: &[u8], palette: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 2, 1);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        if let Some(palette) = palette {
+            encoder.set_palette(palette.to_vec());
+        }
+        let mut writer = encoder
+            .write_header()
+            .unwrap_or_else(|_| std::process::abort());
+        writer
+            .write_image_data(data)
+            .unwrap_or_else(|_| std::process::abort());
+        writer.finish().unwrap_or_else(|_| std::process::abort());
+    }
+    out
+}
+
+#[test]
+fn png_todas_variantes_normalizam_rgba8() {
+    // Grayscale, grayscale-alpha, RGB e indexed são PNG válidos em
+    // glTF: todos normalizam para RGBA8, nenhum reprova por canais.
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (
+            png_variant(png::ColorType::Grayscale, &[64, 192], None),
+            vec![64, 64, 64, 255, 192, 192, 192, 255],
+        ),
+        (
+            png_variant(png::ColorType::GrayscaleAlpha, &[64, 128, 192, 255], None),
+            vec![64, 64, 64, 128, 192, 192, 192, 255],
+        ),
+        (
+            png_variant(png::ColorType::Rgb, &[255, 0, 0, 0, 255, 0], None),
+            vec![255, 0, 0, 255, 0, 255, 0, 255],
+        ),
+        (
+            png_variant(
+                png::ColorType::Indexed,
+                &[0, 1],
+                Some(&[255, 0, 0, 0, 255, 0]),
+            ),
+            vec![255, 0, 0, 255, 0, 255, 0, 255],
+        ),
+    ];
+    for (png, expected) in cases {
+        let files = BTreeMap::from([("tex.png".to_string(), png)]);
+        let resolver = |uri: &str, _limit: usize| files.get(uri).cloned();
+        let asset = importer()
+            .import(
+                "assets/a.gltf",
+                &document(json!({"uri": "tex.png", "mimeType": "image/png"}), &[]),
+                &resolver,
+            )
+            .unwrap_or_else(|_| std::process::abort());
+        match &asset.textures[0].image {
+            TextureImage::Decoded(image) => assert_eq!(image.pixels, expected),
+            other => assert!(matches!(other, TextureImage::Decoded(_)), "{other:?}"),
+        }
+    }
+}

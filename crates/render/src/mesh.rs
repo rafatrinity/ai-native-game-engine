@@ -401,23 +401,49 @@ fn wrap_index(index: i64, dimension: i64, wrap: WrapMode) -> usize {
     wrapped as usize
 }
 
-/// Amostra RGBA em `0..=1` (sem conversão de cor): nearest ou
-/// bilinear conforme `magFilter`, wrap por eixo. Origem UV glTF:
-/// `v = 0` é o topo da imagem (linha 0).
-fn sample(image: &DecodedImage, sampler: Sampler, uv: [f64; 2]) -> [f64; 4] {
+/// Amostra RGBA em `0..=1`: nearest ou bilinear conforme o filtro
+/// do regime — footprint UV (derivadas por pixel, em texels) > 1 é
+/// minificação e usa `minFilter`; senão `magFilter`. Sem mipmaps:
+/// minificação amostra o nível base com o filtro declarado.
+/// `srgb` converte RGB por texel para linear ANTES de interpolar
+/// (alpha nunca converte); slots de dados amostram crus.
+/// Wrap por eixo. Origem UV glTF: `v = 0` é o topo (linha 0).
+fn sample(
+    image: &DecodedImage,
+    sampler: Sampler,
+    uv: [f64; 2],
+    uv_derivs: [[f64; 2]; 2],
+    srgb: bool,
+) -> [f64; 4] {
     let (w, h) = (i64::from(image.width), i64::from(image.height));
     let texel = |x: i64, y: i64| -> [f64; 4] {
         let xi = wrap_index(x, w, sampler.wrap_s);
         let yi = wrap_index(y, h, sampler.wrap_t);
         let i = (yi * image.width as usize + xi) * 4;
-        [
+        let mut rgba = [
             f64::from(image.pixels[i]) / 255.0,
             f64::from(image.pixels[i + 1]) / 255.0,
             f64::from(image.pixels[i + 2]) / 255.0,
             f64::from(image.pixels[i + 3]) / 255.0,
-        ]
+        ];
+        if srgb {
+            for channel in &mut rgba[..3] {
+                *channel = srgb_to_linear(*channel);
+            }
+        }
+        rgba
     };
-    match sampler.mag_filter {
+    // Footprint em texels/pixel: maior eixo das derivadas UV.
+    let rho = uv_derivs
+        .iter()
+        .map(|d| ((d[0] * w as f64).powi(2) + (d[1] * h as f64).powi(2)).sqrt())
+        .fold(0.0f64, f64::max);
+    let filter = if rho > 1.0 {
+        sampler.min_filter
+    } else {
+        sampler.mag_filter
+    };
+    match filter {
         FilterMode::Nearest => texel(
             (uv[0] * w as f64).floor() as i64,
             (uv[1] * h as f64).floor() as i64,
@@ -460,7 +486,12 @@ fn srgb_to_linear(channel: f64) -> f64 {
 
 /// Sombreamento PBR: fatores × texturas amostradas. Devolve RGB
 /// linear + alpha.
-fn shade(resolved: &ResolvedMaterial, normal: V3, light: V3, uv: Option<[f64; 2]>) -> [f64; 4] {
+fn shade(
+    resolved: &ResolvedMaterial,
+    normal: V3,
+    light: V3,
+    uv: Option<([f64; 2], [[f64; 2]; 2])>,
+) -> [f64; 4] {
     let material = &resolved.material;
     let mut albedo = [
         f64::from(material.base_color_factor[0]).clamp(0.0, 1.0),
@@ -472,27 +503,28 @@ fn shade(resolved: &ResolvedMaterial, normal: V3, light: V3, uv: Option<[f64; 2]
     let mut roughness = f64::from(material.roughness_factor).clamp(0.0, 1.0);
     let mut emissive = material.emissive_factor.map(|v| f64::from(v).max(0.0));
     let mut occlusion = 1.0;
-    if let Some(uv) = uv {
+    if let Some((uv, derivs)) = uv {
         if let Some((image, sampler)) = &resolved.base_color {
-            let texel = sample(image, *sampler, uv);
+            // sRGB -> linear por texel dentro de sample(), antes do bilinear.
+            let texel = sample(image, *sampler, uv, derivs, true);
             for i in 0..3 {
-                albedo[i] *= srgb_to_linear(texel[i]);
+                albedo[i] *= texel[i];
             }
             alpha *= texel[3];
         }
         if let Some((image, sampler)) = &resolved.metallic_roughness {
-            let texel = sample(image, *sampler, uv);
+            let texel = sample(image, *sampler, uv, derivs, false);
             roughness *= texel[1];
             metallic *= texel[2];
         }
         if let Some((image, sampler)) = &resolved.emissive {
-            let texel = sample(image, *sampler, uv);
+            let texel = sample(image, *sampler, uv, derivs, true);
             for i in 0..3 {
-                emissive[i] *= srgb_to_linear(texel[i]);
+                emissive[i] *= texel[i];
             }
         }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
-            let texel = sample(image, *sampler, uv);
+            let texel = sample(image, *sampler, uv, derivs, false);
             let strength = f64::from(*strength).clamp(0.0, 1.0);
             occlusion = 1.0 - strength + strength * texel[0];
         }
@@ -726,10 +758,33 @@ pub fn render_meshes_ortho(
                     scale(tri.normals[2], w2),
                 );
                 let uv = tri.uvs.map(|uvs| {
-                    [
-                        w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0],
-                        w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1],
-                    ]
+                    // Derivadas UV por pixel via gradientes baricêntricos
+                    // (w linear na tela): footprint p/ mag/minFilter.
+                    let grad = [
+                        [
+                            (proj[1][1] - proj[2][1]) / area,
+                            (proj[2][0] - proj[1][0]) / area,
+                        ],
+                        [
+                            (proj[2][1] - proj[0][1]) / area,
+                            (proj[0][0] - proj[2][0]) / area,
+                        ],
+                    ];
+                    let deriv = |axis: usize| {
+                        [
+                            grad[0][axis] * (uvs[0][0] - uvs[2][0])
+                                + grad[1][axis] * (uvs[1][0] - uvs[2][0]),
+                            grad[0][axis] * (uvs[0][1] - uvs[2][1])
+                                + grad[1][axis] * (uvs[1][1] - uvs[2][1]),
+                        ]
+                    };
+                    (
+                        [
+                            w0 * uvs[0][0] + w1 * uvs[1][0] + w2 * uvs[2][0],
+                            w0 * uvs[0][1] + w1 * uvs[1][1] + w2 * uvs[2][1],
+                        ],
+                        [deriv(0), deriv(1)],
+                    )
                 });
                 let rgba = shade(&tri.material, normal, light, uv);
                 if tri.material.material.alpha_mode == AlphaMode::Mask
