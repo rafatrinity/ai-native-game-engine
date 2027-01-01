@@ -2488,6 +2488,16 @@ mod tests {
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
         let value = fixture.capture(json!({})).unwrap_or(Value::Null);
         assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+        for bad in [
+            scene.replace(r#""intensity":2.0"#, r#""intensity":-1.0"#),
+            scene
+                .replace(r#""kind":"spot""#, r#""kind":"point""#)
+                .replace(r#""range":10.0"#, r#""range":null"#),
+            scene.replace(r#""angle_deg":60.0"#, r#""angle_deg":null"#),
+        ] {
+            assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
+            let _ = fixture.capture(json!({}));
+        }
         let bad = scene.replace(r#""intensity":2.0"#, r#""intensity":-1.0"#);
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
         assert!(fixture.capture(json!({})).is_err());
