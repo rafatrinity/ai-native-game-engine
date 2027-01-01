@@ -1,0 +1,74 @@
+name: arm64-determinism
+
+# Fatia 2 da #50 (e fatia 3 da #72): prova cross-arch do golden de
+# determinismo da física. Roda a mesma bateria da fatia 1
+# (crates/physics/tests/golden_determinism.rs) num runner ARM64 e
+# compara contra a fixture congelada do x86_64
+# (crates/physics/tests/golden/x86_64-unknown-linux-gnu.fixtures).
+# Divergência reprova nomeando a operação
+# (op=<nome> status=DIVERGENT expected=<hash> actual=<hash>);
+# nenhuma tolerância nova é introduzida aqui.
+# Job ainda nao required no ruleset protect-main (decisao do dono).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-determinism-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64-golden:
+    name: arm64-golden
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm ARM64 runner
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "uname -m: $arch"
+          if [ "$arch" != "aarch64" ]; then
+            echo "::error::runner nao e ARM64 (uname -m=$arch); prova cross-arch invalida"
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.101.0 --profile minimal
+
+      - name: Golden determinism vs x86_64 fixture (issue 50)
+        run: |
+          set -uo pipefail
+          {
+            echo "## Determinismo ARM64 × fixture x86_64 (issue #50, fatia 2)"
+            echo ""
+            echo "- Runner: \`ubuntu-24.04-arm\` (\`$(uname -m)\`)"
+            echo "- Host Rust: \`$(rustc -vV | grep '^host:')\`"
+            echo "- Fixture: \`crates/physics/tests/golden/x86_64-unknown-linux-gnu.fixtures\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo test -p engine-physics --locked --test golden_determinism -- --nocapture 2>&1 | tee "$RUNNER_TEMP/arm64-golden.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "### Divergências (operação nomeada)"
+              echo ""
+              echo '```'
+              grep -E 'op=[^ ]+ status=(DIVERGENT|MISSING)' "$RUNNER_TEMP/arm64-golden.log" \
+                || echo "sem linha op=/status= no log; ver log completo do job"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::golden ARM64 divergiu da fixture x86_64; operacao nomeada no log e no resumo do job"
+            exit "$status"
+          fi
+          echo "Resultado: hashes ARM64 idênticos à fixture x86_64 (bit-a-bit nas operações da bateria)." >> "$GITHUB_STEP_SUMMARY"
