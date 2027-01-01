@@ -1136,7 +1136,8 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
     // curto e limitado (nunca além do teto da chamada) em vez de
     // diagnóstico definitivo por uma janela de milissegundos.
     let spawn_budget = timeout.min(Duration::from_secs(2));
-    let mut spawn_elapsed = Duration::ZERO;
+    let spawn_start = std::time::Instant::now();
+    let spawn_deadline = spawn_start + spawn_budget;
     let mut spawn_backoff = Duration::from_millis(5);
     let mut child = loop {
         match command
@@ -1145,11 +1146,15 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
             .spawn()
         {
             Ok(child) => break child,
-            Err(e)
-                if cfg!(unix) && e.raw_os_error() == Some(26) && spawn_elapsed < spawn_budget =>
-            {
-                std::thread::sleep(spawn_backoff);
-                spawn_elapsed += spawn_backoff;
+            Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) => {
+                // Deadline monotônico real: o tempo de cada tentativa de
+                // spawn conta, e a espera nunca passa do restante do
+                // orçamento (backoff nominal não estoura o teto).
+                let remaining = spawn_deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(RunError::Spawn(e));
+                }
+                std::thread::sleep(spawn_backoff.min(remaining));
                 spawn_backoff = (spawn_backoff * 2).min(Duration::from_millis(100));
             }
             Err(e) => return Err(RunError::Spawn(e)),
@@ -1175,7 +1180,8 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<ProcOutp
     // descendente segurando o pipe: limitada, nunca join sem teto.
     let grace = Duration::from_secs(2);
     let poll = Duration::from_millis(5);
-    let mut elapsed = Duration::ZERO;
+    // O retry de spawn consome do mesmo teto da chamada.
+    let mut elapsed = spawn_start.elapsed();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -3072,13 +3078,22 @@ mod tests {
         // sem espera infinita.
         let writer = std::fs::OpenOptions::new().write(true).open(&script);
         assert!(writer.is_ok());
+        let persistent_start = std::time::Instant::now();
         let result = run_with_timeout(
             &mut std::process::Command::new(&script),
             Duration::from_millis(120),
         );
+        let persistent_elapsed = persistent_start.elapsed();
         assert!(
             matches!(&result, Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26)),
             "ETXTBSY persistente devia seguir Spawn(26)"
+        );
+        // Backoff limitado ao restante do deadline: sem o teto, as
+        // esperas nominais somariam 155 ms para um orçamento de 120 ms.
+        // Margem para overshoot de escalonamento do sleep.
+        assert!(
+            persistent_elapsed < Duration::from_millis(145),
+            "retry estourou o orçamento: {persistent_elapsed:?}"
         );
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
