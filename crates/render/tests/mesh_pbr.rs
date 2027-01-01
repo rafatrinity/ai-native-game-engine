@@ -59,6 +59,7 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
                 ],
                 normals: Some(vec![[0.0, 0.0, 1.0]; 4]),
                 tex_coords: None,
+                tangents: None,
                 indices: vec![0, 1, 2, 0, 2, 3],
                 material: Some(0),
             }],
@@ -864,4 +865,113 @@ fn min_filter_respeitado_sob_minificacao() {
         center[0] < 40 || center[1] < 40,
         "minFilter nearest não mistura na minificação: {center:?}"
     );
+}
+
+#[test]
+fn normal_map_perturba_com_tbn_e_handedness() {
+    // Normal map 1x1 inclinado em +Y tangente (RGB 128,255,128):
+    // com tangente +X e w=+1, bitangente=+Y aproxima da luz (y alto)
+    // e clareia; w=-1 inverte bitangente e escurece vs geométrica.
+    let make = |w: f32, with_tangent: bool| {
+        let mut asset = textured_asset(Sampler::default(), 1.0);
+        asset.materials[0].base_color_texture = None;
+        asset.materials[0].normal_texture = Some(TextureRef {
+            texture: 0,
+            tex_coord: 0,
+            scale: Some(1.0),
+            strength: None,
+        });
+        asset.textures[0].image = TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels: vec![128, 255, 128, 255],
+        });
+        if with_tangent {
+            asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, w]; 4]);
+        }
+        asset
+    };
+    let render = |asset: &ImportedAsset| {
+        render_meshes_ortho(
+            &[MeshDraw {
+                asset,
+                transform: Transform::default(),
+            }],
+            view(),
+        )
+        .unwrap_or_else(|_| std::process::abort())
+    };
+    let plus = render(&make(1.0, true));
+    let minus = render(&make(-1.0, true));
+    let plain = render(&make(1.0, false));
+    assert!(plus.warnings.is_empty(), "{:?}", plus.warnings);
+    assert!(
+        center_pixel(&plus.frame)[0] > center_pixel(&plain.frame)[0],
+        "normal +Y tangente clareia: {:?} vs {:?}",
+        center_pixel(&plus.frame),
+        center_pixel(&plain.frame)
+    );
+    assert!(
+        center_pixel(&minus.frame)[0] < center_pixel(&plain.frame)[0],
+        "handedness -1 escurece: {:?} vs {:?}",
+        center_pixel(&minus.frame),
+        center_pixel(&plain.frame)
+    );
+    assert!(
+        plain.warnings.iter().any(|w| w.contains("sem TANGENT")),
+        "{:?}",
+        plain.warnings
+    );
+    // Backface doubleSided: normal invertida já inverte a bitangente
+    // via cross(N,T); handedness original deve ser mantido (inverter
+    // também cancelaria). Com N=-Z e T=+X: w=+1 -> B=-Y (escuro),
+    // w=-1 -> B=+Y (claro, aproxima da luz).
+    let make_backface = |w: f32, with_tangent: bool| {
+        let mut asset = make(w, with_tangent);
+        asset.materials[0].double_sided = true;
+        asset.meshes[0].primitives[0].indices = vec![0, 2, 1, 0, 3, 2];
+        asset
+    };
+    let back_plus = render(&make_backface(1.0, true));
+    let back_minus = render(&make_backface(-1.0, true));
+    let back_plain = render(&make_backface(1.0, false));
+    assert_eq!(back_plus.triangles_drawn, 2);
+    assert!(
+        center_pixel(&back_minus.frame)[0] > center_pixel(&back_plain.frame)[0],
+        "backface w=-1 clareia: {:?} vs {:?}",
+        center_pixel(&back_minus.frame),
+        center_pixel(&back_plain.frame)
+    );
+    assert!(
+        center_pixel(&back_plus.frame)[0] <= center_pixel(&back_plain.frame)[0],
+        "backface w=+1 não clareia: {:?} vs {:?}",
+        center_pixel(&back_plus.frame),
+        center_pixel(&back_plain.frame)
+    );
+    assert!(
+        center_pixel(&back_minus.frame)[0] > center_pixel(&back_plus.frame)[0],
+        "backface handedness distingue: {:?} vs {:?}",
+        center_pixel(&back_minus.frame),
+        center_pixel(&back_plus.frame)
+    );
+    // Determinístico.
+    assert_eq!(plus, render(&make(1.0, true)));
+    // Asset construído direto: handedness fora de ±1 reprova na
+    // fronteira do renderer, sem reduzir ao sinal em silêncio.
+    for w in [0.0, 0.5, -0.5] {
+        let asset = make(w, true);
+        let err = render_meshes_ortho(
+            &[MeshDraw {
+                asset: &asset,
+                transform: Transform::default(),
+            }],
+            view(),
+        )
+        .err()
+        .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(err, MeshRenderError::InvalidDraw { .. }),
+            "w={w}: {err:?}"
+        );
+    }
 }
