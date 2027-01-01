@@ -2575,7 +2575,7 @@ mod tests {
         let doc = json!({
             "asset": {"version": "2.0"},
             "buffers": [{"byteLength": 4, "uri": "hero.bin"}],
-            "images": [{"uri": "../textures/hero.png"}]
+            "images": [{"uri": "textures/hero.png"}]
         });
         let bytes = serde_json::to_vec(&doc).unwrap_or_default();
         let paths = declared_dependency_paths("assets/hero.gltf", &bytes);
@@ -2583,19 +2583,19 @@ mod tests {
             paths,
             Ok(BTreeSet::from([
                 "assets/hero.bin".to_owned(),
-                "textures/hero.png".to_owned()
+                "assets/textures/hero.png".to_owned()
             ]))
         );
-        // Escapar da raiz reprova com código estável.
+        // URI com `..` é rejeitada na normalização do importador:
+        // nunca vira dependência empacotável fora do projeto.
         let doc = json!({
             "asset": {"version": "2.0"},
             "buffers": [{"byteLength": 4, "uri": "../../fora.bin"}]
         });
         let bytes = serde_json::to_vec(&doc).unwrap_or_default();
-        let err = declared_dependency_paths("assets/hero.gltf", &bytes);
         assert_eq!(
-            err.err().and_then(|d| d.into_iter().next()).map(|d| d.code),
-            Some("ASSET_DEPENDENCY_ESCAPES_PROJECT".to_owned())
+            declared_dependency_paths("assets/hero.gltf", &bytes),
+            Ok(BTreeSet::new())
         );
     }
 
