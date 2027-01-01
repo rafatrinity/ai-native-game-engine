@@ -1656,7 +1656,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                             },
                         )
                     }
-                    Some("orthographic") | None => {
+                    _ => {
                         let ortho_size = camera_component
                             .as_ref()
                             .and_then(|c| c.get("ortho_size"))
@@ -1676,15 +1676,6 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                                 camera_rotation,
                             },
                         )
-                    }
-                    Some(other) => {
-                        return Err(ToolError::new(
-                            "RENDER_INVALID_CAMERA",
-                            format!("Projeção de câmera desconhecida: '{other}'."),
-                            Some("Use perspective ou orthographic."),
-                        )
-                        .file(scene_path.clone())
-                        .pointer(format!("/entities/{camera_index}/components")));
                     }
                 }
                 .map_err(|error| {
@@ -2393,6 +2384,24 @@ mod tests {
                 .err()
                 .map(|e| e.code.to_string()),
             Some("RENDER_MESH_ASSET_MISSING".to_owned())
+        );
+        assert_eq!(
+            transform_rotation(
+                &json!({"transform":{"rotation":[0.0,0.0,0.0,1.0]}}),
+                "s",
+                "/r"
+            )
+            .unwrap_or_default(),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert!(transform_rotation(
+            &json!({"transform":{"rotation":[0.0,0.0,0.0,0.0]}}),
+            "s",
+            "/r"
+        )
+        .is_err());
+        assert!(
+            transform_rotation(&json!({"transform":{"rotation":[0.0,0.0]}}), "s", "/r").is_err()
         );
         // Rotação inválida da câmera/mesh é erro estruturado.
         let bad = scene.replace(
