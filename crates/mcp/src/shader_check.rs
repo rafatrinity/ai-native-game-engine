@@ -7,7 +7,12 @@
 //! diagnóstico `SHADER_DEFINES_UNSUPPORTED`, nunca ignorados em silêncio;
 //! `dxil`/`msl` são `SHADER_TARGET_UNSUPPORTED` por target (`spirv` compila;
 //! só targets não suportados não compila; `spirv` + não suportado compila
-//! mas `valid: false`). Problema de projeto/caminho é erro de ferramenta
+//! mas `valid: false`). Falha de compilação com diagnósticos estruturados
+//! do compilador (fatia 2 restante da #10) expande para um diagnóstico MCP
+//! por item — severidade/linha mapeadas, `file` sempre o `shader_path` do
+//! projeto, bruto em `details` — sem mudar o schema v1; sem formato
+//! reconhecível (ou outro código), um único diagnóstico com a mensagem
+//! bruta, como antes. Problema de projeto/caminho é erro de ferramenta
 //! estruturado; problema de conteúdo/toolchain/target/defines é diagnóstico
 //! na resposta com `valid: false` — inclusive toolchain ausente
 //! (`SHADER_TOOLCHAIN_MISSING`), sem crash e sem fingir sucesso.
@@ -36,7 +41,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use engine_shaders::{Binding, CompiledShader, ShaderDiagnostic};
+use engine_shaders::{Binding, CompiledShader, DiagnosticSeverity, ShaderDiagnostic};
 use serde_json::{json, Value};
 
 use super::{load_project, Deadline, ToolError, DEFAULT_TIMEOUT};
@@ -87,6 +92,69 @@ fn diagnostic(
         value["details"] = details;
     }
     value
+}
+
+/// Severidade do compilador no enum do schema v1 (`error|warning|info`):
+/// `fatal error`/`error` → `error`, `warning` → `warning`,
+/// `note`/`info` → `info`.
+fn schema_severity(severity: DiagnosticSeverity) -> &'static str {
+    match severity {
+        DiagnosticSeverity::FatalError | DiagnosticSeverity::Error => "error",
+        DiagnosticSeverity::Warning => "warning",
+        DiagnosticSeverity::Note | DiagnosticSeverity::Info => "info",
+    }
+}
+
+/// Expande `SHADER_COMPILE_FAILED` com diagnósticos estruturados
+/// não-vazios (#10, fatia 2 restante) para a lista `diagnostics` da
+/// resposta, sem mudar o schema congelado: `code` continua
+/// `SHADER_COMPILE_FAILED` em todos (namespace estável), `file` é o
+/// `shader_path` do projeto — nunca o caminho temporário que o
+/// compilador declarou — e `line` só quando declarada (localização
+/// nunca inventada). `details` carrega `column`/`compiler_code` quando
+/// declarados e o `raw` do item; o primeiro item também carrega
+/// `raw_output`/`truncated`/`omitted` da visão estruturada, para o
+/// bruto não se perder (tetos de 64 itens / 64 KiB já aplicados pelo
+/// parser). Retorna `None` para outro código ou falha sem formato
+/// reconhecível — quem chama mantém o diagnóstico único atual.
+fn compile_failed_diagnostics(d: &ShaderDiagnostic, shader_path: &str) -> Option<Vec<Value>> {
+    let structured = d.compiler_diagnostics()?;
+    if structured.diagnostics.is_empty() {
+        return None;
+    }
+    Some(
+        structured
+            .diagnostics
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut details = serde_json::Map::new();
+                if let Some(column) = item.column {
+                    details.insert("column".to_owned(), json!(column));
+                }
+                if let Some(compiler_code) = &item.compiler_code {
+                    details.insert("compiler_code".to_owned(), json!(compiler_code));
+                }
+                details.insert("raw".to_owned(), json!(item.raw));
+                if index == 0 {
+                    details.insert("raw_output".to_owned(), json!(structured.raw));
+                    details.insert("truncated".to_owned(), json!(structured.truncated));
+                    details.insert("omitted".to_owned(), json!(structured.omitted));
+                }
+                json!({
+                    "code": "SHADER_COMPILE_FAILED",
+                    "severity": schema_severity(item.severity),
+                    "file": shader_path,
+                    "line": item.line,
+                    "json_pointer": Value::Null,
+                    "message": item.message,
+                    "suggestion": "Corrija o shader conforme o diagnóstico do compilador e repita a chamada.",
+                    "retryable": false,
+                    "details": Value::Object(details),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn response(
@@ -345,19 +413,25 @@ fn shader_check_with(
     let compiled = match compiler(&source, &work_dir.0, compile_timeout(request, deadline)) {
         Ok(compiled) => compiled,
         Err(d) => {
-            diagnostics.push(diagnostic(
-                d.code,
-                shader_path,
-                None,
-                if d.message.trim().is_empty() {
-                    format!("Compilação falhou ({}) sem detalhe do compilador.", d.code)
-                } else {
-                    d.message
-                },
-                "Corrija o shader/toolchain conforme o diagnóstico e repita a chamada.",
-                d.code == "SHADER_COMPILE_TIMEOUT",
-                None,
-            ));
+            // Só SHADER_COMPILE_FAILED com estrutura reconhecível
+            // expande; demais códigos e falha sem formato mantêm o
+            // diagnóstico único com a mensagem bruta, exato como antes.
+            match compile_failed_diagnostics(&d, shader_path) {
+                Some(expanded) => diagnostics.extend(expanded),
+                None => diagnostics.push(diagnostic(
+                    d.code,
+                    shader_path,
+                    None,
+                    if d.message.trim().is_empty() {
+                        format!("Compilação falhou ({}) sem detalhe do compilador.", d.code)
+                    } else {
+                        d.message
+                    },
+                    "Corrija o shader/toolchain conforme o diagnóstico e repita a chamada.",
+                    d.code == "SHADER_COMPILE_TIMEOUT",
+                    None,
+                )),
+            }
             return Ok(response(false, Vec::new(), None, diagnostics));
         }
     };
@@ -649,6 +723,220 @@ mod tests {
         assert_eq!(codes(&value), ["SHADER_TARGET_UNSUPPORTED"]);
         assert!(value["compiled_hashes"]["spirv"].is_string());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn compile_failed_expands_structured_diagnostics() {
+        // Fatia 2 restante da #10: SHADER_COMPILE_FAILED com saída
+        // reconhecível expande para um diagnóstico MCP por item do
+        // compilador, sem mudar o schema v1 nem o code estável.
+        let fixture = Fixture::new();
+        let raw = "/tmp/run-xyz/shader.slang(3,9): error 30015: undefined identifier 'foo'.\n\
+                   /tmp/run-xyz/shader.slang(5): warning 30081: unused variable 'bar'.\n\
+                   shader.slang:12:7: error[E30015]: type mismatch\n\
+                   fatal error: compilation aborted\n";
+        let compiler = |_: &str, _: &Path, _: Duration| {
+            Err(ShaderDiagnostic {
+                code: "SHADER_COMPILE_FAILED",
+                message: raw.to_owned(),
+            })
+        };
+        let value = shader_check_with(
+            &fixture.request(json!({})),
+            &Deadline::from_request(&json!({})),
+            &compiler,
+        )
+        .unwrap_or(Value::Null);
+        assert_eq!(value["valid"], false);
+        assert!(value.get("compiled_hashes").is_none());
+        let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert_eq!(diagnostics.len(), 4);
+        assert!(diagnostics
+            .iter()
+            .all(|d| d["code"] == "SHADER_COMPILE_FAILED"));
+        let severities: Vec<&str> = diagnostics
+            .iter()
+            .filter_map(|d| d["severity"].as_str())
+            .collect();
+        assert_eq!(severities, ["error", "warning", "error", "error"]);
+        // file é sempre o shader_path do projeto, nunca o caminho
+        // temporário que o compilador declarou.
+        assert!(diagnostics
+            .iter()
+            .all(|d| d["file"] == "shaders/hero.slang"));
+        let lines: Vec<Value> = diagnostics.iter().map(|d| d["line"].clone()).collect();
+        assert_eq!(lines, [json!(3), json!(5), json!(12), Value::Null]);
+        assert!(diagnostics.iter().all(|d| d["json_pointer"].is_null()));
+        assert!(diagnostics
+            .iter()
+            .all(|d| d["suggestion"].as_str().is_some_and(|s| !s.is_empty())));
+        assert!(diagnostics.iter().all(|d| d["retryable"] == false));
+        assert_eq!(diagnostics[0]["message"], "undefined identifier 'foo'.");
+        assert_eq!(diagnostics[0]["details"]["column"], 9);
+        assert_eq!(diagnostics[0]["details"]["compiler_code"], "30015");
+        assert!(diagnostics[0]["details"]["raw"]
+            .as_str()
+            .is_some_and(|raw| raw.contains("error 30015")));
+        // O bruto da visão estruturada não se perde: vai no primeiro
+        // item, com os tetos do parser declarados.
+        assert_eq!(diagnostics[0]["details"]["raw_output"], raw.trim_end());
+        assert_eq!(diagnostics[0]["details"]["truncated"], false);
+        assert_eq!(diagnostics[0]["details"]["omitted"], 0);
+        assert!(diagnostics[1..]
+            .iter()
+            .all(|d| d["details"].get("raw_output").is_none()));
+        // Campo não declarado pelo compilador não é inventado.
+        assert!(diagnostics[1]["details"].get("column").is_none());
+        assert_eq!(diagnostics[1]["details"]["compiler_code"], "30081");
+        assert_eq!(diagnostics[2]["details"]["column"], 7);
+        assert_eq!(diagnostics[2]["details"]["compiler_code"], "E30015");
+        assert_eq!(diagnostics[3]["message"], "compilation aborted");
+        assert!(diagnostics[3]["details"].get("column").is_none());
+        assert!(diagnostics[3]["details"].get("compiler_code").is_none());
+    }
+
+    #[test]
+    fn note_and_info_map_to_info_severity() {
+        // O enum do schema v1 só tem error|warning|info: note/info do
+        // compilador viram info, sem localização inventada.
+        let fixture = Fixture::new();
+        let compiler = |_: &str, _: &Path, _: Duration| {
+            Err(ShaderDiagnostic {
+                code: "SHADER_COMPILE_FAILED",
+                message: "shader.slang:12: note: declared here\n\
+                          info: contexto do compilador\n\
+                          shader.slang(1): error: boom\n"
+                    .to_owned(),
+            })
+        };
+        let value = shader_check_with(
+            &fixture.request(json!({})),
+            &Deadline::from_request(&json!({})),
+            &compiler,
+        )
+        .unwrap_or(Value::Null);
+        let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert_eq!(diagnostics.len(), 3);
+        let severities: Vec<&str> = diagnostics
+            .iter()
+            .filter_map(|d| d["severity"].as_str())
+            .collect();
+        assert_eq!(severities, ["info", "info", "error"]);
+        let lines: Vec<Value> = diagnostics.iter().map(|d| d["line"].clone()).collect();
+        assert_eq!(lines, [json!(12), Value::Null, json!(1)]);
+    }
+
+    #[test]
+    fn compile_failed_caps_propagate_truncated_and_omitted() {
+        // Os tetos do parser (64 diagnósticos / 64 KiB de bruto) valem
+        // na resposta: excedente é contado em omitted e o corte do
+        // bruto é declarado em truncated, nunca silencioso.
+        let fixture = Fixture::new();
+        let mut many = String::new();
+        for i in 1..=70 {
+            many.push_str(&format!("shader.slang({i}): error: erro {i}\n"));
+        }
+        let compiler = move |_: &str, _: &Path, _: Duration| {
+            Err(ShaderDiagnostic {
+                code: "SHADER_COMPILE_FAILED",
+                message: many.clone(),
+            })
+        };
+        let value = shader_check_with(
+            &fixture.request(json!({})),
+            &Deadline::from_request(&json!({})),
+            &compiler,
+        )
+        .unwrap_or(Value::Null);
+        let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert_eq!(diagnostics.len(), 64);
+        assert_eq!(diagnostics[0]["details"]["omitted"], 6);
+        assert_eq!(diagnostics[0]["details"]["truncated"], false);
+
+        // Cabeçalho dentro do teto + continuação gigante: o bruto
+        // estruturado corta em 64 KiB e declara truncated.
+        let huge = format!("shader.slang(1): error: boom\n{}\n", "x".repeat(70 * 1024));
+        let compiler = move |_: &str, _: &Path, _: Duration| {
+            Err(ShaderDiagnostic {
+                code: "SHADER_COMPILE_FAILED",
+                message: huge.clone(),
+            })
+        };
+        let value = shader_check_with(
+            &fixture.request(json!({})),
+            &Deadline::from_request(&json!({})),
+            &compiler,
+        )
+        .unwrap_or(Value::Null);
+        let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["details"]["truncated"], true);
+        assert!(diagnostics[0]["details"]["raw_output"]
+            .as_str()
+            .is_some_and(|raw| raw.len() <= 64 * 1024));
+    }
+
+    #[test]
+    fn compile_failed_without_recognized_format_keeps_single_raw_diagnostic() {
+        // Sem formato reconhecível, o comportamento atual é exato: um
+        // diagnóstico, line null, mensagem bruta preservada, sem details.
+        let fixture = Fixture::new();
+        let compiler = |_: &str, _: &Path, _: Duration| {
+            Err(ShaderDiagnostic {
+                code: "SHADER_COMPILE_FAILED",
+                message: "algo estranho aconteceu\nsegunda linha sem formato".to_owned(),
+            })
+        };
+        let value = shader_check_with(
+            &fixture.request(json!({})),
+            &Deadline::from_request(&json!({})),
+            &compiler,
+        )
+        .unwrap_or(Value::Null);
+        assert_eq!(value["valid"], false);
+        let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"], "SHADER_COMPILE_FAILED");
+        assert_eq!(diagnostics[0]["severity"], "error");
+        assert_eq!(diagnostics[0]["file"], "shaders/hero.slang");
+        assert!(diagnostics[0]["line"].is_null());
+        assert_eq!(
+            diagnostics[0]["message"],
+            "algo estranho aconteceu\nsegunda linha sem formato"
+        );
+        assert!(diagnostics[0].get("details").is_none());
+        assert_eq!(diagnostics[0]["retryable"], false);
+    }
+
+    #[test]
+    fn other_codes_with_compiler_like_message_are_not_expanded() {
+        // Só SHADER_COMPILE_FAILED expande: outro código mantém um
+        // diagnóstico com a mensagem bruta, mesmo se ela parecer saída
+        // de compilador (estrutura não é fingida para outra falha).
+        let fixture = Fixture::new();
+        let compiler = |_: &str, _: &Path, _: Duration| {
+            Err(ShaderDiagnostic {
+                code: "SHADER_COMPILE_TIMEOUT",
+                message: "shader.slang(3): error 30015: undefined identifier 'foo'.".to_owned(),
+            })
+        };
+        let value = shader_check_with(
+            &fixture.request(json!({})),
+            &Deadline::from_request(&json!({})),
+            &compiler,
+        )
+        .unwrap_or(Value::Null);
+        let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"], "SHADER_COMPILE_TIMEOUT");
+        assert_eq!(diagnostics[0]["severity"], "error");
+        assert!(diagnostics[0]["line"].is_null());
+        assert_eq!(
+            diagnostics[0]["message"],
+            "shader.slang(3): error 30015: undefined identifier 'foo'."
+        );
+        assert!(diagnostics[0].get("details").is_none());
+        assert_eq!(diagnostics[0]["retryable"], true);
     }
 
     #[test]

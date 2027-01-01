@@ -225,7 +225,8 @@ impl ShaderDiagnostic {
     /// `message`. Outros códigos retornam `None` — estrutura de
     /// compilador não é fingida para falha que não veio dele. O contrato
     /// atual (`code` + `message`, consumido pelo `shader_check`) não
-    /// muda; mapear severidade/linha para a resposta MCP é fatia própria.
+    /// muda; o `shader_check` mapeia severidade/linha desta visão para
+    /// a resposta MCP (fatia 2 restante da #10, em `crates/mcp`).
     #[must_use]
     pub fn compiler_diagnostics(&self) -> Option<CompilerDiagnostics> {
         (self.code == "SHADER_COMPILE_FAILED").then(|| parse_compiler_diagnostics(&self.message))
