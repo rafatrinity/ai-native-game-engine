@@ -107,10 +107,8 @@ fn depth_encoding_survives_extreme_finite_interval() -> Result<(), RasterError> 
     extreme.depth_near_z = f64::MAX;
     extreme.depth_far_z = -f64::MAX;
     // Meio do intervalo: t = 0.5, cinza 128 (não 0 do NaN).
-    let middle = rasterize_debug_ortho(
-        &[body([0.0, 0.0, 0.0], SnapshotBodyKind::Dynamic)],
-        extreme,
-    )?;
+    let middle =
+        rasterize_debug_ortho(&[body([0.0, 0.0, 0.0], SnapshotBodyKind::Dynamic)], extreme)?;
     assert_eq!(pixel(&middle.depth, 8, 8), [128, 128, 128, 255]);
     // Face frontal além do near (z + meia-extensão transborda para
     // +inf): grampeia em 255, nunca NaN.
