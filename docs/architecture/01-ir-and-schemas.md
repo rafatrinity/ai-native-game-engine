@@ -73,3 +73,15 @@ JSON Schema não expressa tudo. O validador (`engine-ir`, implementado no M1: `v
 `render_capture`, `regression_diff`, `export_build` — contratos congelados
 em `schemas/mcp/v1/` e documentados em
 `docs/architecture/03-mcp-contract.md` (issue #3).
+
+## Robustez do parser (fuzzing determinístico, fatia 3a da #72)
+
+`crates/ir/tests/fuzz_properties.rs` muta as fixtures válidas congeladas
+dos 6 tipos de documento com RNG próprio semeado (splitmix64, sem
+dependência nova): truncar, trocar byte, apagar/duplicar trecho, injetar
+token hostil (`1e999`, `NaN` textual, escape inválido, `schema_version`
+extrema) e aninhamento profundo, mais entradas degeneradas. Propriedades
+por iteração, no CI existente: nunca panic; `Err` sempre com diagnóstico
+estruturado; mesmo resultado em duas execuções; `Ok` implica validação
+limpa. Orçamento fixo de iterações por tipo — subir é decisão revisada.
+JSON-RPC/`scene_patch` são a fatia 3b; libFuzzer (nightly) não é usado.
