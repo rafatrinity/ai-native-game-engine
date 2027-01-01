@@ -257,3 +257,50 @@ fn png_todas_variantes_normalizam_rgba8() {
         }
     }
 }
+
+#[test]
+fn tangent_importado_e_invalido_reprova() {
+    let make = |w: f32| {
+        let mut buffer = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                buffer.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for _ in 0..3 {
+            for c in [1.0f32, 0.0, 0.0, w] {
+                buffer.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TANGENT": 1}}]}],
+            "buffers": [{"byteLength": buffer.len(), "uri": format!("data:application/octet-stream;base64,{}", base64_encode(&buffer))}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 48}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0,0.0,0.0], "max": [1.0,1.0,0.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC4"}
+            ]
+        });
+        serde_json::to_vec(&doc).unwrap_or_default()
+    };
+    let resolver = |_: &str, _: usize| None;
+    let asset = importer()
+        .import("assets/a.gltf", &make(-1.0), &resolver)
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(
+        asset.meshes[0].primitives[0].tangents,
+        Some(vec![[1.0, 0.0, 0.0, -1.0]; 3])
+    );
+    let err = importer()
+        .import("assets/a.gltf", &make(0.0), &resolver)
+        .err()
+        .unwrap_or_else(|| std::process::abort());
+    assert!(
+        err.iter().any(|d| d.code == "ASSET_INVALID_GEOMETRY"),
+        "{err:?}"
+    );
+}

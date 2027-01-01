@@ -274,3 +274,73 @@ fn textura_png_externa_empacotada_e_amostrada_no_player() {
         "centro verde amostrado: {px:?}"
     );
 }
+
+#[test]
+fn normal_map_png_externo_perturba_frame_no_player() {
+    let fixture = fixture();
+    let mut bin = Vec::new();
+    for position in [
+        [-0.5f32, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ] {
+        for c in position {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for _ in 0..4 {
+        for c in [0.0f32, 0.0, 1.0] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for uv in [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]] {
+        for c in uv {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for _ in 0..4 {
+        for c in [1.0f32, 0.0, 0.0, 1.0] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for index in [0u16, 1, 2, 0, 2, 3] {
+        bin.extend_from_slice(&index.to_le_bytes());
+    }
+    // offsets: pos 0/48, normal 48/48, uv 96/32, tangent 128/64, idx 192/12
+    let gltf = format!(
+        r#"{{"asset":{{"version":"2.0"}},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TANGENT":3}},"indices":4,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}},"normalTexture":{{"index":0,"scale":1.0}}}}],"textures":[{{"source":0}}],"images":[{{"uri":"hero.png","mimeType":"image/png"}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":32}},{{"buffer":0,"byteOffset":128,"byteLength":64}},{{"buffer":0,"byteOffset":192,"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":3,"componentType":5126,"count":4,"type":"VEC4"}},{{"bufferView":4,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+        bin.len()
+    );
+    fs::write(fixture.root.join("assets/hero.gltf"), gltf)
+        .unwrap_or_else(|_| std::process::abort());
+    fs::write(fixture.root.join("assets/hero.bin"), bin).unwrap_or_else(|_| std::process::abort());
+    // PNG 1x1 normal inclinado +Y tangente (128,255,128).
+    let normal_png: Vec<u8> = vec![
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 104, 248, 223, 240,
+        31, 0, 7, 1, 2, 255, 39, 31, 202, 23, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(fixture.root.join("assets/hero.png"), normal_png)
+        .unwrap_or_else(|_| std::process::abort());
+    let player = fixture.root.join("fake-player");
+    fs::write(&player, b"PLAYER-BYTES").unwrap_or_else(|_| std::process::abort());
+    export_project(&fixture.root, &player, &fixture.root.join("dist/demo"))
+        .unwrap_or_else(|_| std::process::abort());
+    let pak_bytes =
+        fs::read(fixture.root.join("dist/game.pak")).unwrap_or_else(|_| std::process::abort());
+    let first = run_pak(&pak_bytes, 60, None).unwrap_or_else(|_| std::process::abort());
+    let second = run_pak(&pak_bytes, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(first.frame_hash, second.frame_hash);
+    assert!(
+        !first.warnings.iter().any(|w| w.contains("normal")),
+        "{:?}",
+        first.warnings
+    );
+    let frame =
+        engine_render::decode_png(&first.frame_png).unwrap_or_else(|_| std::process::abort());
+    let center = ((90 * 320) + 160) * 4;
+    let px = &frame.pixels[center..center + 4];
+    // Branco perturbado em direção à luz: centro bem claro.
+    assert!(px[0] > 180, "centro claro perturbado: {px:?}");
+}

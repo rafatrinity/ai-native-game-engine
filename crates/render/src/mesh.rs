@@ -15,8 +15,10 @@
 //! opaque/mask/blend, blend ordenado por profundidade sem escrever
 //! depth). Luz direcional fixa declarada em [`MESH_LIGHT_DIR`].
 //!
-//! Fora desta fatia (explícito, nunca silencioso): normal map,
-//! `texCoord != 0`, JPEG/KTX2 — geram warning em
+//! Normal mapping tangente-espaço (fatia 3 da #137): TBN por vértice
+//! com handedness, `scale` do slot, RGB linear. Fora desta fatia
+//! (explícito, nunca silencioso): `texCoord != 0`, JPEG/KTX2,
+//! normal map sem TANGENT/UV0 — geram warning em
 //! [`MeshRender::warnings`] e sombreiam só pelos fatores nesses
 //! slots —, mipmaps (usa `magFilter`), perspectiva, sombras e nós do
 //! documento glTF (todas as malhas do asset são desenhadas com o
@@ -220,6 +222,17 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     return Err(invalid("normais divergentes/não-finitas"));
                 }
             }
+            if let Some(tangents) = &prim.tangents {
+                if tangents.len() != prim.positions.len()
+                    || tangents.iter().any(|t| {
+                        !t.iter().all(|v| v.is_finite())
+                            || t[..3].iter().all(|v| *v == 0.0)
+                            || t[3] == 0.0
+                    })
+                {
+                    return Err(invalid("tangentes divergentes/inválidas"));
+                }
+            }
             if let Some(uvs) = &prim.tex_coords {
                 if uvs.len() != prim.positions.len() || uvs.iter().flatten().any(|v| !v.is_finite())
                 {
@@ -256,7 +269,10 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             && material.emissive_factor.iter().all(|v| v.is_finite())
             && material.metallic_factor.is_finite()
             && material.roughness_factor.is_finite()
-            && material.alpha_cutoff.is_finite();
+            && material.alpha_cutoff.is_finite()
+            && material
+                .normal_texture
+                .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
         if !factors_ok {
             return Err(invalid("fator de material não-finito"));
         }
@@ -292,6 +308,7 @@ struct ResolvedMaterial {
     metallic_roughness: Sampled,
     emissive: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
+    normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
 }
 
 fn resolve_slot(
@@ -335,11 +352,20 @@ fn resolve_material(
     material: &PbrMaterial,
     warnings: &mut Vec<String>,
 ) -> Rc<ResolvedMaterial> {
-    if material.normal_texture.is_some() {
-        warnings.push(format!(
-            "material {material_index} declara normal map; amostragem fora desta fatia, normal geométrica usada"
-        ));
-    }
+    let normal = resolve_slot(
+        asset,
+        material.normal_texture,
+        material_index,
+        "normal",
+        warnings,
+    )
+    .map(|(image, sampler)| {
+        (
+            image,
+            sampler,
+            material.normal_texture.and_then(|t| t.scale).unwrap_or(1.0),
+        )
+    });
     let occlusion = resolve_slot(
         asset,
         material.occlusion_texture,
@@ -381,6 +407,7 @@ fn resolve_material(
             warnings,
         ),
         occlusion,
+        normal,
     })
 }
 
@@ -489,6 +516,7 @@ fn srgb_to_linear(channel: f64) -> f64 {
 fn shade(
     resolved: &ResolvedMaterial,
     normal: V3,
+    tangent: Option<[f64; 4]>,
     light: V3,
     uv: Option<([f64; 2], [[f64; 2]; 2])>,
 ) -> [f64; 4] {
@@ -530,7 +558,31 @@ fn shade(
         }
     }
     let roughness = roughness.clamp(0.05, 1.0);
-    let n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
+    let mut n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
+    if let (Some((uv, derivs)), Some(tangent), Some((image, sampler, scale_factor))) =
+        (uv, tangent, &resolved.normal)
+    {
+        // Normal map é dado linear (sem sRGB): RGB -> [-1,1], xy*scale.
+        let texel = sample(image, *sampler, uv, derivs, false);
+        let scale_factor = f64::from(*scale_factor);
+        let tangent_space = [
+            (texel[0] * 2.0 - 1.0) * scale_factor,
+            (texel[1] * 2.0 - 1.0) * scale_factor,
+            texel[2] * 2.0 - 1.0,
+        ];
+        // Gram-Schmidt: tangente ortogonalizada à normal interpolada.
+        let t_raw = [tangent[0], tangent[1], tangent[2]];
+        if let Some(t) = normalize(sub(t_raw, scale(n, dot(n, t_raw)))) {
+            let handedness = if tangent[3] < 0.0 { -1.0 } else { 1.0 };
+            let b = scale(cross(n, t), handedness);
+            if let Some(perturbed) = normalize(add(
+                add(scale(t, tangent_space[0]), scale(b, tangent_space[1])),
+                scale(n, tangent_space[2]),
+            )) {
+                n = perturbed;
+            }
+        }
+    }
     let view = [0.0, 0.0, 1.0];
     let n_dot_l = dot(n, light).max(0.0);
     let n_dot_v = dot(n, view).max(0.0);
@@ -559,6 +611,7 @@ fn encode_channel(linear: f64) -> u8 {
 struct Triangle {
     points: [V3; 3],
     normals: [V3; 3],
+    tangents: Option<[[f64; 4]; 3]>,
     uvs: Option<[[f64; 2]; 3]>,
     material: Rc<ResolvedMaterial>,
     centroid_z: f64,
@@ -676,6 +729,39 @@ pub fn render_meshes_ortho(
                             n
                         }
                     });
+                    if resolved.normal.is_some()
+                        && (prim.tangents.is_none() || prim.tex_coords.is_none())
+                    {
+                        let warning = format!(
+                            "material {} declara normal map mas primitiva sem {}; normal geométrica usada",
+                            prim.material.unwrap_or(usize::MAX),
+                            if prim.tangents.is_none() { "TANGENT" } else { "UV0" }
+                        );
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
+                    let tangents = prim.tangents.as_ref().map(|tangents| {
+                        idx.map(|i| {
+                            let t = tangents[i];
+                            // Tangente é direção da superfície: R*S, depois câmera.
+                            let world = rotate(
+                                transform.rotation,
+                                [
+                                    f64::from(t[0]) * transform.scale[0],
+                                    f64::from(t[1]) * transform.scale[1],
+                                    f64::from(t[2]) * transform.scale[2],
+                                ],
+                            );
+                            let cam = rotate(inv_rotation, world);
+                            let w = if flip {
+                                -f64::from(t[3])
+                            } else {
+                                f64::from(t[3])
+                            };
+                            [cam[0], cam[1], cam[2], w]
+                        })
+                    });
                     let centroid_z = (points[0][2] + points[1][2] + points[2][2]) / 3.0;
                     let uvs = prim
                         .tex_coords
@@ -684,6 +770,7 @@ pub fn render_meshes_ortho(
                     let triangle = Triangle {
                         points,
                         normals,
+                        tangents,
                         uvs,
                         material: Rc::clone(&resolved),
                         centroid_z,
@@ -786,7 +873,16 @@ pub fn render_meshes_ortho(
                         [deriv(0), deriv(1)],
                     )
                 });
-                let rgba = shade(&tri.material, normal, light, uv);
+                let tangent = tri.tangents.map(|tangents| {
+                    let mut out = [0.0; 4];
+                    for (axis, value) in out.iter_mut().enumerate() {
+                        *value = w0 * tangents[0][axis]
+                            + w1 * tangents[1][axis]
+                            + w2 * tangents[2][axis];
+                    }
+                    out
+                });
+                let rgba = shade(&tri.material, normal, tangent, light, uv);
                 if tri.material.material.alpha_mode == AlphaMode::Mask
                     && rgba[3] < f64::from(tri.material.material.alpha_cutoff)
                 {

@@ -44,7 +44,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 3;
+pub const IMPORTER_VERSION: u32 = 4;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -228,6 +228,9 @@ pub struct Primitive {
     pub normals: Option<Vec<[f32; 3]>>,
     /// UVs `TEXCOORD_0`, se declarados (mesma contagem das posições).
     pub tex_coords: Option<Vec<[f32; 2]>>,
+    /// Tangentes `TANGENT` (xyz + handedness w=±1), se declaradas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangents: Option<Vec<[f32; 4]>>,
     /// Índices de triângulos (contagem múltipla de 3, todos < vértices).
     pub indices: Vec<u32>,
     /// Índice em [`ImportedAsset::materials`], se a primitiva declara material.
@@ -2762,6 +2765,50 @@ fn decode_primitive(
         None => None,
     };
 
+    let tangents = match attribute_accessor(primitive, "TANGENT") {
+        Some(accessor_index) => {
+            // glTF 2.0: TANGENT é VEC4 float ou byte/short normalized.
+            let valid_shape = matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("VEC4", 5126, false) | ("VEC4", 5120 | 5122, true))
+            );
+            if !valid_shape {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/TANGENT"),
+                    "TANGENT deve ser VEC4 float ou byte/short normalized".into(),
+                ));
+            }
+            let raw = read_accessor_f32(
+                prepared,
+                accessor_index,
+                &format!("{pointer}/attributes/TANGENT"),
+            )?;
+            if raw.len() != positions.len() || raw.iter().any(|v| v.len() != 4) {
+                return Err(invalid(
+                    "ASSET_INVALID_GEOMETRY",
+                    format!("{pointer}/attributes/TANGENT"),
+                    "TANGENT deve ser VEC4 com a mesma contagem de POSITION".into(),
+                ));
+            }
+            let mut tangents: Vec<[f32; 4]> = Vec::with_capacity(raw.len());
+            for value in &raw {
+                let tangent = [value[0], value[1], value[2], value[3]];
+                let xyz_len2 = tangent[..3].iter().map(|c| c * c).sum::<f32>();
+                if !tangent.iter().all(|c| c.is_finite()) || xyz_len2 <= 0.0 || tangent[3] == 0.0 {
+                    return Err(invalid(
+                        "ASSET_INVALID_GEOMETRY",
+                        format!("{pointer}/attributes/TANGENT"),
+                        "tangente não finita, xyz nulo ou handedness w=0".into(),
+                    ));
+                }
+                tangents.push(tangent);
+            }
+            Some(tangents)
+        }
+        None => None,
+    };
+
     let indices = match primitive.get("indices").and_then(Value::as_u64) {
         Some(accessor_index) => {
             let accessor_index = usize::try_from(accessor_index).unwrap_or(usize::MAX);
@@ -2815,6 +2862,7 @@ fn decode_primitive(
         positions,
         normals,
         tex_coords,
+        tangents,
         indices,
         material: primitive
             .get("material")
