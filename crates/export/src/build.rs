@@ -1103,30 +1103,6 @@ mod tests {
 
     static NONCE: AtomicU64 = AtomicU64::new(0);
 
-    /// Proveniência mínima só para o fallback inalcançável dos
-    /// `unwrap_or_else` (o `assert!(is_ok)` anterior já reprova):
-    /// identidade sintética válida, nunca um relatório real.
-    fn fallback_provenance() -> ArtifactProvenance {
-        let digest = format!("sha256:{}", "0".repeat(64));
-        ArtifactProvenance::new(ArtifactIdentity {
-            source: ArtifactInputFile {
-                path: "project.toml".to_owned(),
-                sha256: digest.clone(),
-            },
-            includes: Vec::new(),
-            defines: BTreeMap::new(),
-            toolchain: ArtifactToolchain {
-                name: "engine-export".to_owned(),
-                version: "0.0.0".to_owned(),
-                checksum: digest,
-            },
-            target: EXPORT_TARGET.to_owned(),
-            options: BTreeMap::new(),
-            dependencies: Vec::new(),
-        })
-        .unwrap_or_else(|_| std::process::abort())
-    }
-
     const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\ndefault_seed = 42\n";
     const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,2.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"},{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}},{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}]}]}"#;
     const MATERIAL: &str = r#"{"schema_version":1,"material":{"id":"hero","name":"Hero"},"shading_model":"pbr_metallic_roughness","base_color":[1.0,1.0,1.0,1.0],"metallic":0.0,"roughness":0.5}"#;
@@ -1172,17 +1148,9 @@ mod tests {
         let output = fixture.root.join("dist/demo");
         let report = export_project(&fixture.root, &player, &output);
         assert!(report.is_ok(), "{report:?}");
-        let report = report.unwrap_or_else(|_| ExportReport {
-            artifact_path: PathBuf::new(),
-            artifact_sha256: String::new(),
-            artifact_size_bytes: 0,
-            pak_path: PathBuf::new(),
-            pak_sha256: String::new(),
-            pak_size_bytes: 0,
-            packed_files: Vec::new(),
-            provenance: fallback_provenance(),
-            diagnostics: Vec::new(),
-        });
+        // Fallback inalcançável (assert acima já reprova): abort em
+        // vez de literal sintético, que só poluiria a cobertura.
+        let report = report.unwrap_or_else(|_| std::process::abort());
         assert_eq!(
             report.packed_files,
             [
@@ -1216,17 +1184,9 @@ mod tests {
         let output = fixture.root.join("dist/demo");
         let report = export_project(&fixture.root, &player, &output);
         assert!(report.is_ok(), "{report:?}");
-        let report = report.unwrap_or_else(|_| ExportReport {
-            artifact_path: PathBuf::new(),
-            artifact_sha256: String::new(),
-            artifact_size_bytes: 0,
-            pak_path: PathBuf::new(),
-            pak_sha256: String::new(),
-            pak_size_bytes: 0,
-            packed_files: Vec::new(),
-            provenance: fallback_provenance(),
-            diagnostics: Vec::new(),
-        });
+        // Fallback inalcançável (assert acima já reprova): abort em
+        // vez de literal sintético, que só poluiria a cobertura.
+        let report = report.unwrap_or_else(|_| std::process::abort());
         let provenance = &report.provenance;
         assert!(provenance.validate().is_ok(), "{provenance:?}");
         assert_eq!(
@@ -1379,6 +1339,94 @@ mod tests {
         assert_eq!(toolchain.name, env!("CARGO_PKG_NAME"));
         assert_eq!(toolchain.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(toolchain.checksum, sha256_prefixed(b"EXE-BYTES"));
+    }
+
+    #[test]
+    fn export_error_surface_covers_every_variant() {
+        // Superfície pública de erro: toda variante tem código
+        // estável, mensagem que nomeia o problema e Display
+        // `CODIGO: mensagem` — inclusive a de proveniência (#49).
+        let diagnostic = Diagnostic {
+            code: "IR_EXAMPLE".to_owned(),
+            severity: Severity::Error,
+            file: Some("project.toml".to_owned()),
+            line: None,
+            json_pointer: None,
+            message: "exemplo".to_owned(),
+            suggestion: None,
+            retryable: false,
+        };
+        let cases: Vec<(ExportError, &str, &str)> = vec![
+            (
+                ExportError::Io {
+                    message: "disco cheio".to_owned(),
+                },
+                "EXPORT_IO_ERROR",
+                "disco cheio",
+            ),
+            (
+                ExportError::ManifestMissing,
+                "EXPORT_MANIFEST_MISSING",
+                "project.toml ausente",
+            ),
+            (
+                ExportError::InvalidProject {
+                    diagnostics: vec![diagnostic],
+                },
+                "EXPORT_PROJECT_INVALID",
+                "IR_EXAMPLE: exemplo",
+            ),
+            (
+                ExportError::AssetMissing {
+                    path: "logic/hero.wasm".to_owned(),
+                },
+                "EXPORT_ASSET_MISSING",
+                "logic/hero.wasm",
+            ),
+            (
+                ExportError::PlayerNotFound {
+                    path: PathBuf::from("player"),
+                },
+                "EXPORT_PLAYER_NOT_FOUND",
+                "player",
+            ),
+            (
+                ExportError::Pak(PakError::InvalidPath {
+                    path: "../x".to_owned(),
+                }),
+                "EXPORT_PAK_INVALID_PATH",
+                "../x",
+            ),
+            (
+                ExportError::ProjectTooLarge {
+                    what: "10 arquivos".to_owned(),
+                },
+                "EXPORT_PROJECT_TOO_LARGE",
+                "10 arquivos",
+            ),
+            (
+                ExportError::OutputPathUnsafe {
+                    path: PathBuf::from("game.pak"),
+                    collides_with: GAME_PAK_NAME.to_owned(),
+                },
+                "EXPORT_OUTPUT_PATH_UNSAFE",
+                GAME_PAK_NAME,
+            ),
+            (
+                ExportError::Provenance(ArtifactContractError {
+                    code: "ARTIFACT_INVALID_PATH".to_owned(),
+                    field: "includes[0].path".to_owned(),
+                    message: "path inválido".to_owned(),
+                }),
+                "EXPORT_PROVENANCE_INVALID",
+                "ARTIFACT_INVALID_PATH",
+            ),
+        ];
+        for (error, code, needle) in cases {
+            assert_eq!(error.code(), code);
+            assert!(error.message().contains(needle), "{}", error.message());
+            assert_eq!(format!("{error}"), format!("{code}: {}", error.message()));
+        }
     }
 
     /// Toolchain sintética válida só para os testes de helper.
