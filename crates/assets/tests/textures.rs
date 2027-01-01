@@ -142,6 +142,28 @@ fn png_externo_data_uri_e_bufferview_decodificam() {
 
 #[test]
 fn png_invalido_e_sampler_invalido_reprovam() {
+    // Sampler fora dos valores glTF reprova na validação.
+    let mut doc: Value = serde_json::from_slice(&document(
+        json!({"uri": "tex.png", "mimeType": "image/png"}),
+        &[],
+    ))
+    .unwrap_or_default();
+    doc["samplers"][0]["wrapS"] = json!(9999);
+    let files = BTreeMap::from([("tex.png".to_string(), png_bytes())]);
+    let resolver = |uri: &str, _limit: usize| files.get(uri).cloned();
+    let err = importer()
+        .import(
+            "assets/a.gltf",
+            &serde_json::to_vec(&doc).unwrap_or_default(),
+            &resolver,
+        )
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter().any(|d| d.code == "ASSET_INVALID_SAMPLER"),
+        "{err:?}"
+    );
+
     let files = BTreeMap::from([("tex.png".to_string(), b"nao-e-png".to_vec())]);
     let resolver = |uri: &str, _limit: usize| files.get(uri).cloned();
     let err = importer()

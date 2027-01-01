@@ -715,3 +715,77 @@ fn textura_jpeg_e_normal_geram_warning_explicito() {
     assert!(out.warnings.iter().any(|w| w.contains("image/jpeg")));
     assert!(out.warnings.iter().any(|w| w.contains("normal map")));
 }
+
+#[test]
+fn slots_mr_emissive_occlusion_e_wraps_amostram() {
+    // Textura 1x1: MR (G=0 roughness, B=255 metallic), emissive verde,
+    // occlusion 0 (escurece ambient) — mesmo índice nos três slots.
+    let mut asset = textured_asset(Sampler::default(), 1.0);
+    asset.textures[0].image = TextureImage::Decoded(DecodedImage {
+        width: 1,
+        height: 1,
+        pixels: vec![0, 255, 255, 255],
+    });
+    let slot = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: Some(1.0),
+    });
+    asset.materials[0].base_color_texture = None;
+    asset.materials[0].metallic_roughness_texture = slot;
+    asset.materials[0].emissive_texture = slot;
+    asset.materials[0].emissive_factor = [0.0, 1.0, 0.0];
+    asset.materials[0].occlusion_texture = slot;
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let center = center_pixel(&out.frame);
+    assert!(
+        center[1] > center[0],
+        "emissive verde amostrado: {center:?}"
+    );
+
+    // Clamp e mirrored com UV fora de 0..1 não panica e determinístico.
+    for wrap in [WrapMode::ClampToEdge, WrapMode::MirroredRepeat] {
+        let sampler = Sampler {
+            mag_filter: FilterMode::Nearest,
+            wrap_s: wrap,
+            wrap_t: wrap,
+            ..Sampler::default()
+        };
+        let asset = textured_asset(sampler, 3.0);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        };
+        let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(a, b);
+    }
+
+    // texCoord != 0: warning explícito.
+    let mut asset = textured_asset(Sampler::default(), 1.0);
+    if let Some(slot) = &mut asset.materials[0].base_color_texture {
+        slot.tex_coord = 1;
+    }
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: Transform::default(),
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(
+        out.warnings.iter().any(|w| w.contains("texCoord 1")),
+        "{:?}",
+        out.warnings
+    );
+}
