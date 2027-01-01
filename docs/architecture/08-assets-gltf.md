@@ -1,7 +1,7 @@
-# Ingestão de assets — glTF 2.0 (fatia 1 da issue #12)
+# Ingestão de assets — glTF 2.0 + KTX2 (fatias 1–2 da issue #12)
 
-Status: fatia 1 implementada em `crates/assets` (`engine-assets`).
-KTX2/BC7 é a fatia 2 da #12 e não faz parte deste documento.
+Status: fatias 1 (glTF) e 2 (KTX2) implementadas em `crates/assets`
+(`engine-assets`).
 
 ## Decisão: crate nova, não módulo
 
@@ -101,10 +101,57 @@ faixa/ciclo/sem geometria rejeitados com código estruturado; índice fora
 dos vértices e URI com `..` rejeitados (URI inválida nunca chega ao
 resolver).
 
-## Limites e próximos passos
+## KTX2 (fatia 2)
 
-- Fatia 2 da #12: KTX2/BC7 distinguindo formato de armazenamento,
-  transcodificação e suporte real do dispositivo.
+`crates/assets/src/ktx2.rs` valida o contêiner (identificador, header,
+índice de níveis, DFD, faixas sem sobreposição, tamanho esperado dos
+níveis nos formatos conhecidos) e distingue três coisas que não se
+confundem:
+
+1. **Armazenamento**: Basis ETC1S/UASTC (`vkFormat = 0`, modelo no DFD)
+   ou `VkFormat` concreto (ex.: BC7 transcodificado no build).
+2. **Supercompressão**: BasisLZ (só ETC1S, com dados globais),
+   Zstandard ou ZLIB sobre os níveis — camada de transporte.
+3. **Suporte real do dispositivo**: `DeviceTextureSupport` é declarado
+   pelo chamador a partir da consulta à API gráfica. BC7 não é
+   universal; `Ktx2Texture::plan` escolhe BC7 → ASTC 4×4 → ETC2 RGBA →
+   RGBA8 (`VK_FORMAT_R8G8B8A8_UNORM/SRGB` = 37/43; fallback só com
+   opt-in explícito — 44/50 são BGRA8, canais trocados, e só sobem
+   direto com suporte BGRA8 declarado) e reprova com
+   `ASSET_KTX2_DEVICE_UNSUPPORTED` quando nenhum alvo serve. `VkFormat`
+   armazenado sem suporte no dispositivo também reprova, e `VkFormat`
+   fora da tabela de suporte conhecida reprova fail-closed — nunca
+   finge suporte nem cai em fallback silencioso. A transferência do
+   DFD só aceita linear (1) e sRGB (2): HDR (PQ/HLG) e demais curvas
+   reprovam com `ASSET_KTX2_UNSUPPORTED_TRANSFER` em vez de virar
+   linear/UNORM em silêncio, e `VkFormat` conhecido incoerente com o
+   DFD (`_SRGB` × linear ou UNORM/SNORM/float × sRGB) reprova com
+   `ASSET_KTX2_TRANSFER_MISMATCH`. Dimensões seguem a tabela de tipos
+   da especificação: `pixelHeight = 0` (1D) é proibido em formato
+   block-compressed, incluindo Basis ETC1S/UASTC, altura 0 com
+   profundidade > 0 é combinação inválida, `pixelDepth > 0` é
+   proibido em formato depth/stencil e `levelCount = 0` (gerar mips)
+   é proibido em qualquer block-compressed — tudo com
+   `ASSET_KTX2_INVALID_DIMENSIONS`. Offsets seguem os alinhamentos da
+   especificação: DFD, KVD e dados de nível em múltiplo de 4, SGD em
+   múltiplo de 8 — desalinhado reprova no código da seção
+   (`INVALID_DFD`/`INVALID_METADATA`/`INVALID_LEVEL`/
+   `INVALID_GLOBAL_DATA`).
+
+Imagens glTF declaradas KTX2 (`mimeType: image/ktx2` ou URI `.ktx2`)
+são validadas na resolução — via URI, data URI ou `bufferView`
+(embutida, ex.: GLB) — e expostas em
+`ImportedAsset::ktx2_textures`, endereçadas pelo SHA-256 do conteúdo
+(mesmo conteúdo ⇒ mesmo hash); KTX2 inválido reprova a importação com
+diagnóstico no pointer da imagem.
+
+Limite honesto: a transcodificação Basis em si (ETC1S/UASTC →
+BC7/ASTC/ETC2/RGBA8) exige o decodificador Basis Universal, que não é
+dependência deste crate. O `TranscodePlan` é o contrato determinístico
+(alvo, variante sRGB, flags de transcodificação/supercompressão) que o
+consumidor executa com o decodificador da plataforma.
+
+## Limites e próximos passos
 - Integração com o manifesto IR (referenciar o asset importado por
   `content_hash` na cena) e consumo por render/runtime/export ainda não
   existem; esta fatia entrega o importador e o cache isolados.
