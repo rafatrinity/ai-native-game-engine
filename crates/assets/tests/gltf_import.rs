@@ -599,3 +599,51 @@ fn node_com_matrix_e_trs_juntos_reprova() {
         );
     }
 }
+
+
+#[test]
+fn scene_default_usa_primeira_e_scene_presente_exige_indice_valido() {
+    let mut document = triangle_document();
+    document["nodes"] = json!([{"mesh": 0}, {"mesh": 0}]);
+    document["scenes"] = json!([
+        {"nodes": [0]},
+        {"nodes": [1]}
+    ]);
+    // Campo ausente: a primeira cena é o default glTF.
+    document.as_object_mut()
+        .unwrap_or_else(|| std::process::abort())
+        .remove("scene");
+    let bytes = document_bytes(&document);
+    let imported = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+    assert!(imported.is_ok(), "default ausente deveria selecionar scenes[0]: {imported:?}");
+    let Ok(asset) = imported else { return };
+    assert_eq!(asset.scene_roots, vec![0]);
+
+    // Campo presente precisa ser um índice inteiro não-negativo e dentro
+    // do array; nenhum tipo inválido pode cair silenciosamente em scene 0.
+    for invalid_scene in [json!("1"), json!(-1), json!(1.5), json!(2), Value::Null] {
+        let mut invalid_document = document.clone();
+        invalid_document["scene"] = invalid_scene;
+        let bytes = document_bytes(&invalid_document);
+        let result = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+        assert!(result.is_err(), "scene inválida foi aceita: {:?}", invalid_document["scene"]);
+        let Err(diagnostics) = result else { return };
+        assert!(
+            diagnostics.iter().any(|d| d.json_pointer.as_deref() == Some("/scene")),
+            "diagnóstico de /scene ausente: {diagnostics:?}"
+        );
+    }
+
+    // A própria declaração scenes também não pode ser ignorada se tiver
+    // um tipo diferente de array.
+    let mut malformed_scenes = document;
+    malformed_scenes["scenes"] = json!({"nodes": [0]});
+    let bytes = document_bytes(&malformed_scenes);
+    let result = importer().import("assets/hero.gltf", &bytes, &hero_resolver());
+    assert!(result.is_err(), "scenes não-array foi aceita");
+    let Err(diagnostics) = result else { return };
+    assert!(
+        diagnostics.iter().any(|d| d.json_pointer.as_deref() == Some("/scenes")),
+        "diagnóstico de /scenes ausente: {diagnostics:?}"
+    );
+}
