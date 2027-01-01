@@ -167,8 +167,10 @@ consumidor executa com o decodificador da plataforma.
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
   (posição + orientação) gira o mundo para o espaço de câmera
   (`MeshView`). JPEG, Basis/KTX2 decodificado,
-  mipmaps, sombras, nós do documento e render no MCP são
-  fatias seguintes.
+  mipmaps, sombras e nós do documento são fatias seguintes.
+  Render no MCP: fatia 5 da #141 — `render_capture color` importa o
+  glTF contido no projeto e desenha o mesmo frame PBR (debug segue
+  AABB com diagnóstico).
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

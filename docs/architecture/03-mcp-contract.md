@@ -189,9 +189,12 @@ ele não expressa são estas:
   na posição declarada da entidade `camera_entity` (que precisa existir
   na cena; ausência é erro de ferramenta `RENDER_CAMERA_NOT_FOUND`),
   com extensão vertical fixa de 10 metros — a largura em metros deriva
-  do aspect da resolução pedida. Rotação, projeção e FOV/`ortho_size`
-  da câmera e a cadeia de `parent` não são compostos nesta fatia: as
-  posições são as declaradas, como no `physics_step`. Entidade nomeada
+  do aspect da resolução pedida. Para corpos AABB, rotação/projeção/FOV
+  não são compostos; para malhas glTF (fatia 5 da #141), o pass
+  `color` usa pose/projeção reais da câmera nomeada (perspectiva com
+  FOV/`near`/`far`, ortográfica com `ortho_size`). Cadeia de `parent`
+  não é composta nesta fatia: as posições são as declaradas, como no
+  `physics_step` (mesh com pai gera warning). Entidade nomeada
   sem componente `camera` captura mesmo assim, com warning
   `RENDER_CAMERA_COMPONENT_MISSING` — nunca em silêncio.
 - **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula
@@ -199,14 +202,18 @@ ele não expressa são estas:
   meia-extensões multiplicadas por `|scale|`; pintados estáticos →
   cinemáticos → dinâmicos, desempate por id (dinâmico sobre estático,
   como no golden do C1; cinemático usa a cor de dinâmico). Rotação não
-  entra no AABB. `mesh_renderer` sem `rigid_body`/`shape` e shape
-  `mesh` não têm extensão conhecida: warning
-  `RENDER_ENTITY_NOT_DRAWN`/`RENDER_SHAPE_UNSUPPORTED` e a entidade não
-  é desenhada — nunca fingida. Shape/transform inválidos são erro
+  entra no AABB. Shape `mesh` não tem extensão conhecida: warning
+  `RENDER_SHAPE_UNSUPPORTED`. `mesh_renderer` importa o glTF contido
+  no projeto (path/`sha256` conferidos, dependências relativas
+  contidas, symlink/escape recusados; ausente/inválido é erro
+  estruturado antes de publicar) e desenha no `color` pelo raster PBR
+  CPU das fatias #127–#139; com malhas, corpos ficam fora do `color`
+  e passes de debug seguem AABB, ambos com diagnóstico explícito. Shape/transform inválidos são erro
   `RENDER_INVALID_ENTITY`/`RENDER_INVALID_TRANSFORM`.
-- **Passes:** `color` usa o raster legado por ordem de pintura
-  (estáticos → cinemáticos → dinâmicos), byte a byte como antes,
-  mesmo pedido junto com debug. `albedo`/`normal`/`depth` usam o
+- **Passes:** sem `mesh_renderer`, `color` usa o raster legado por
+  ordem de pintura (estáticos → cinemáticos → dinâmicos), byte a byte
+  como antes, mesmo pedido junto com debug; com malhas, `color` é o
+  frame PBR das malhas. `albedo`/`normal`/`depth` usam o
   produtor CPU da #48 com depth test pela face frontal
   (`z + half_extents[2]`, câmera em `+z`): albedo é a cor base sem
   sombreamento, normal é a face frontal `(0,0,1)` codificada
