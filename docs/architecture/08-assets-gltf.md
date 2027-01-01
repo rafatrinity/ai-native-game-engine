@@ -53,10 +53,15 @@ rede de autoria). O crate nunca toca disco ou rede.
   sparse, versões diferentes de 2.0. Animação/skinning têm as referências
   validadas, mas os dados não são importados.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
-  imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução —
-  buffer cujo `byteLength` declarado já estoura o orçamento restante nem
-  é resolvido, e após o teto nenhuma dependência seguinte é resolvida —
-  e accessor ≤ 16.777.216 elementos.
+  imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
+  nenhuma alocação acima do orçamento restante — buffer cujo
+  `byteLength` declarado já estoura o restante nem é resolvido; data URI
+  cujo payload decodificaria acima do restante é recusada pelo tamanho
+  do payload, antes de decodificar; chunk BIN maior que o restante não é
+  copiado; o `DependencyResolver` recebe o restante como limite e nunca
+  deve materializar mais que `limite + 1` bytes (sentinela de estouro).
+  Após o teto, nenhuma dependência seguinte é resolvida. Accessor ≤
+  16.777.216 elementos.
 - URIs externas: só relativas, sem esquema/`..`/barra invertida,
   percent-decodificadas antes de chegar ao resolver. Data URIs base64 são
   decodificadas; buffers declaram `byteLength` conferido contra os bytes

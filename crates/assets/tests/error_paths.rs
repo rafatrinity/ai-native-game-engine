@@ -104,7 +104,7 @@ fn valid_document() -> Value {
     })
 }
 
-fn resolver(uri: &str) -> Option<Vec<u8>> {
+fn resolver(uri: &str, _limit: usize) -> Option<Vec<u8>> {
     match uri {
         "textures/hero.png" => Some(b"PNG".to_vec()),
         "hero.bin" => Some(triangle_buffer()),
@@ -508,7 +508,7 @@ fn mutated_documents_fail_with_expected_code() {
 
 #[test]
 fn malformed_containers_fail_with_parse_diagnostic() {
-    let no_deps = |_: &str| -> Option<Vec<u8>> { None };
+    let no_deps = |_: &str, _: usize| -> Option<Vec<u8>> { None };
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
         ("json invalido", b"{quebrado".to_vec(), "ASSET_PARSE_ERROR"),
         ("json nao-objeto", b"[1,2,3]".to_vec(), "ASSET_PARSE_ERROR"),
@@ -850,7 +850,7 @@ fn declared_buffer_bytes_over_limit_are_not_resolved() {
     ]);
     let bytes = serde_json::to_vec(&document).unwrap_or_default();
     let calls = Cell::new(0usize);
-    let counting = |_uri: &str| {
+    let counting = |_uri: &str, _limit: usize| {
         calls.set(calls.get() + 1);
         Some(vec![0u8; 4])
     };

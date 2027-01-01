@@ -126,11 +126,11 @@ fn document_bytes(document: &Value) -> Vec<u8> {
     serde_json::to_vec(document).unwrap_or_default()
 }
 
-fn resolver_with(files: BTreeMap<String, Vec<u8>>) -> impl Fn(&str) -> Option<Vec<u8>> {
-    move |uri: &str| files.get(uri).cloned()
+fn resolver_with(files: BTreeMap<String, Vec<u8>>) -> impl Fn(&str, usize) -> Option<Vec<u8>> {
+    move |uri: &str, _limit: usize| files.get(uri).cloned()
 }
 
-fn hero_resolver() -> impl Fn(&str) -> Option<Vec<u8>> {
+fn hero_resolver() -> impl Fn(&str, usize) -> Option<Vec<u8>> {
     resolver_with(BTreeMap::from([(
         "textures/hero.png".to_string(),
         b"PNG-FAKE-BYTES".to_vec(),
@@ -309,7 +309,7 @@ fn glb_container_imports_binary_chunk() {
     glb.extend_from_slice(b"BIN\0");
     glb.extend_from_slice(&bin_bytes);
 
-    let no_deps = |_: &str| -> Option<Vec<u8>> { None };
+    let no_deps = |_: &str, _: usize| -> Option<Vec<u8>> { None };
     let result = importer().import("assets/hero.glb", &glb, &no_deps);
     assert!(result.is_ok(), "{result:?}");
     let Ok(asset) = result else { return };
@@ -431,7 +431,7 @@ fn geometry_out_of_range_and_bad_uri_are_rejected() {
     document["images"][0]["uri"] = json!("../segredo.png");
     let bytes = document_bytes(&document);
     let calls = Cell::new(0u32);
-    let counting = |_: &str| -> Option<Vec<u8>> {
+    let counting = |_: &str, _: usize| -> Option<Vec<u8>> {
         calls.set(calls.get() + 1);
         Some(b"X".to_vec())
     };
