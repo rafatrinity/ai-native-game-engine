@@ -376,3 +376,178 @@ fn gltf_imagem_ktx2_em_bufferview_valida_e_expoe() {
         .iter()
         .any(|e| e.code == "ASSET_KTX2_INVALID_BUFFER_VIEW"));
 }
+
+fn put32(bytes: &mut [u8], at: usize, v: u32) {
+    bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(bytes: &mut [u8], at: usize, v: u64) {
+    bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn codes(bytes: &[u8]) -> Vec<String> {
+    Ktx2Texture::parse("t.ktx2", bytes)
+        .must_err()
+        .into_iter()
+        .map(|e| e.code)
+        .collect()
+}
+
+#[test]
+fn ramos_de_erro_do_parser_e_alvos_do_plano() {
+    let bc7 = || build_ktx2(146, 0, 0, true, &[5u8; 64]);
+    // Truncado antes do header+índice.
+    assert!(codes(&bc7()[..50]).contains(&"ASSET_KTX2_TRUNCATED".to_string()));
+    let mut cases: Vec<(Vec<u8>, &str)> = Vec::new();
+    let mut b = bc7();
+    put32(&mut b, 20, 0);
+    cases.push((b, "ASSET_KTX2_INVALID_DIMENSIONS")); // width 0
+    let mut b = bc7();
+    put32(&mut b, 36, 3);
+    cases.push((b, "ASSET_KTX2_INVALID_DIMENSIONS")); // faces 3
+    let mut b = bc7();
+    put32(&mut b, 36, 6);
+    put32(&mut b, 24, 4);
+    cases.push((b, "ASSET_KTX2_INVALID_DIMENSIONS")); // cubemap w!=h
+    let mut b = bc7();
+    put32(&mut b, 40, 99);
+    cases.push((b, "ASSET_KTX2_INVALID_DIMENSIONS")); // levels > máximo
+    let mut b = bc7();
+    put32(&mut b, 40, 0);
+    cases.push((b, "ASSET_KTX2_INVALID_DIMENSIONS")); // levelCount 0 block
+    let mut b = bc7();
+    put32(&mut b, 52, 10);
+    cases.push((b, "ASSET_KTX2_INVALID_DFD")); // DFD curto
+    let mut b = bc7();
+    put32(&mut b, 104, 999);
+    cases.push((b, "ASSET_KTX2_INVALID_DFD")); // DFD total incoerente
+    let mut b = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+    put32(&mut b, 16, 2);
+    cases.push((b, "ASSET_KTX2_INVALID_HEADER")); // typeSize != 1 em Basis
+    let b = build_ktx2(0, 1, 0, true, &[3u8; 64]);
+    cases.push((b, "ASSET_KTX2_INVALID_DFD")); // vkFormat 0 sem modelo Basis
+    let b = build_ktx2(0, 3, 166, false, &[9u8; 40]);
+    cases.push((b, "ASSET_KTX2_SCHEME_MISMATCH")); // UASTC com ZLIB
+    let b = build_ktx2_full(146, 1, 0, true, &[5u8; 64], true);
+    cases.push((b, "ASSET_KTX2_SCHEME_MISMATCH")); // BasisLZ com VkFormat
+    let b = build_ktx2_full(146, 0, 0, true, &[5u8; 64], true);
+    cases.push((b, "ASSET_KTX2_INVALID_GLOBAL_DATA")); // SGD fora de BasisLZ
+    let mut b = bc7();
+    put32(&mut b, 56, 10);
+    cases.push((b, "ASSET_KTX2_INVALID_METADATA")); // KVD incoerente
+    let mut b = bc7();
+    put32(&mut b, 40, 10);
+    cases.push((b, "ASSET_KTX2_TRUNCATED")); // índice além do arquivo
+    let mut b = bc7();
+    put64(&mut b, 88, 0);
+    cases.push((b, "ASSET_KTX2_INVALID_LEVEL")); // nível vazio
+    let mut b = bc7();
+    put64(&mut b, 96, 1);
+    cases.push((b, "ASSET_KTX2_INVALID_LEVEL")); // tamanhos divergentes
+    let mut b = build_ktx2(0, 1, 163, true, &[3u8; 64]);
+    put64(&mut b, 96, 1);
+    cases.push((b, "ASSET_KTX2_INVALID_LEVEL")); // BasisLZ uncompressed != 0
+    let mut b = build_ktx2(0, 2, 166, false, &[9u8; 40]);
+    put64(&mut b, 96, 0);
+    cases.push((b, "ASSET_KTX2_INVALID_LEVEL")); // supercomprimido sem original
+    let mut b = bc7();
+    put64(&mut b, 80, 104);
+    cases.push((b, "ASSET_KTX2_OVERLAPPING_RANGES")); // nível sobre o DFD
+    for (bytes, code) in cases {
+        assert!(
+            codes(&bytes).contains(&code.to_string()),
+            "esperado {code}, veio {:?}",
+            codes(&bytes)
+        );
+    }
+
+    // Formatos conhecidos e dimensões especiais válidos.
+    for (format, level) in [(137u32, 64usize), (131, 32), (44, 256)] {
+        let bytes = build_ktx2(format, 0, 0, false, &vec![1u8; level]);
+        Ktx2Texture::parse("t.ktx2", &bytes).must();
+    }
+    let mut b = build_ktx2(146, 0, 0, false, &[5u8; 32]);
+    put32(&mut b, 24, 0); // 1D
+    Ktx2Texture::parse("t.ktx2", &b).must();
+    let mut b = build_ktx2(146, 0, 0, false, &[5u8; 128]);
+    put32(&mut b, 28, 2); // depth 2
+    Ktx2Texture::parse("t.ktx2", &b).must();
+    // ZLIB sobre VkFormat concreto é válido.
+    let b = build_ktx2(146, 3, 0, true, &[5u8; 40]);
+    let texture = Ktx2Texture::parse("t.ktx2", &b).must();
+    assert_eq!(texture.supercompression, Supercompression::Zlib);
+    // KVD válido ao fim do arquivo.
+    let mut b = bc7();
+    let end = b.len() as u32;
+    b.extend_from_slice(&[0u8; 8]);
+    put32(&mut b, 56, end);
+    put32(&mut b, 60, 8);
+    Ktx2Texture::parse("t.ktx2", &b).must();
+
+    // Alvos do plano em todas as variantes sRGB/UNORM.
+    let etc1s =
+        |srgb| Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, srgb, &[3u8; 64])).must();
+    let support = |bc7, astc, etc2, rgba| DeviceTextureSupport {
+        bc7,
+        astc_4x4: astc,
+        etc2_rgba: etc2,
+        allow_rgba8_fallback: rgba,
+    };
+    assert_eq!(
+        etc1s(false)
+            .plan("t", support(true, false, false, false))
+            .must()
+            .target_vk_format(),
+        145
+    );
+    assert_eq!(
+        etc1s(false)
+            .plan("t", support(false, true, false, false))
+            .must()
+            .target_vk_format(),
+        157
+    );
+    assert_eq!(
+        etc1s(true)
+            .plan("t", support(false, true, false, false))
+            .must()
+            .target_vk_format(),
+        158
+    );
+    assert_eq!(
+        etc1s(false)
+            .plan("t", support(false, false, true, false))
+            .must()
+            .target_vk_format(),
+        151
+    );
+    assert_eq!(
+        etc1s(true)
+            .plan("t", support(false, false, true, false))
+            .must()
+            .target_vk_format(),
+        152
+    );
+    assert_eq!(
+        etc1s(false)
+            .plan("t", support(false, false, false, true))
+            .must()
+            .target_vk_format(),
+        44
+    );
+    // VkFormat armazenado direto (ASTC/ETC2/RGBA8) e fallback de BC7.
+    for (format, sup) in [
+        (158u32, support(false, true, false, false)),
+        (152, support(false, false, true, false)),
+        (50, support(false, false, false, false)),
+    ] {
+        let level = if format == 50 { 256 } else { 64 };
+        let texture =
+            Ktx2Texture::parse("t.ktx2", &build_ktx2(format, 0, 0, true, &vec![1u8; level])).must();
+        let plan = texture.plan("t", sup).must();
+        assert_eq!(plan.target, TranscodeTarget::DirectVulkan(format));
+        assert_eq!(plan.target_vk_format(), format);
+    }
+    let texture = Ktx2Texture::parse("t.ktx2", &bc7()).must();
+    let plan = texture.plan("t", support(false, true, false, true)).must();
+    assert_eq!(plan.target, TranscodeTarget::Rgba8);
+    assert!(plan.requires_transcode);
+}
