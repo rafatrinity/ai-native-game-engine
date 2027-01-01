@@ -172,3 +172,38 @@ fn missing_or_invalid_mesh_fails_structured() {
         Some("EXPORT_PLAYER_ASSET_HASH_MISMATCH")
     );
 }
+
+#[test]
+fn camera_perspectiva_luz_e_pai_geram_warnings() {
+    let bin = quad_bin();
+    let scene = SCENE
+        .replace(r#""projection":"orthographic","ortho_size":4.0,"#, r#""projection":"perspective","fov_deg":60.0,"#)
+        .replace(
+            r#"{"id":"hero","transform""#,
+            r#"{"id":"sun","components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"hero","parent":"main_camera","transform""#,
+        );
+    let pak = manual_pak(
+        &scene,
+        vec![
+            ("assets/hero.gltf", quad_gltf(bin.len()).into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    );
+    let report = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(report.rendered_meshes, 1);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("perspectiva")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("luzes")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("pai")),
+        "{:?}",
+        report.warnings
+    );
+}

@@ -2570,6 +2570,36 @@ mod tests {
     }
 
     #[test]
+    fn declared_dependency_paths_resolve_relative_and_reject_escape() {
+        // Fatia 1 da #127: dependências relativas ao mesh, normalizadas.
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 4, "uri": "hero.bin"}],
+            "images": [{"uri": "../textures/hero.png"}]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+        let paths = declared_dependency_paths("assets/hero.gltf", &bytes);
+        assert_eq!(
+            paths,
+            Ok(BTreeSet::from([
+                "assets/hero.bin".to_owned(),
+                "textures/hero.png".to_owned()
+            ]))
+        );
+        // Escapar da raiz reprova com código estável.
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 4, "uri": "../../fora.bin"}]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+        let err = declared_dependency_paths("assets/hero.gltf", &bytes);
+        assert_eq!(
+            err.err().and_then(|d| d.into_iter().next()).map(|d| d.code),
+            Some("ASSET_DEPENDENCY_ESCAPES_PROJECT".to_owned())
+        );
+    }
+
+    #[test]
     fn dependency_budget_is_incremental_across_buffers_and_images() {
         // Teto de 10: buffer de 6 resolve, imagem de 6 estoura o
         // combinado (6+6 > 10) e a imagem seguinte nem é resolvida.

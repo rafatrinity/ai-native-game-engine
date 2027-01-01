@@ -271,3 +271,63 @@ fn transform_move_e_escala_o_quad() {
     let i = ((16 * 32) + 28) * 4;
     assert!(out.frame.pixels[i] > 100);
 }
+
+#[test]
+fn metalico_emissivo_sem_normais_e_rotacao() {
+    let mut m = material([0.8, 0.8, 0.8, 1.0]);
+    m.metallic_factor = 1.0;
+    m.roughness_factor = 0.2;
+    m.emissive_factor = [0.1, 0.0, 0.0];
+    let mut asset = quad_asset(m);
+    asset.meshes[0].primitives[0].normals = None;
+    let rotated = Transform {
+        rotation: [
+            0.0,
+            0.0,
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ],
+        ..Transform::default()
+    };
+    let out = render_meshes_ortho(
+        &[MeshDraw {
+            asset: &asset,
+            transform: rotated,
+        }],
+        view(),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 2);
+    let px = center_pixel(&out.frame);
+    assert!(px[0] > 16, "metal/emissivo pinta o centro: {px:?}");
+}
+
+#[test]
+fn teto_de_triangulos_e_material_invalido() {
+    let mut asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    asset.meshes[0].primitives[0].indices =
+        vec![0, 1, 2].repeat(engine_render::MAX_MESH_TRIANGLES + 1);
+    assert!(matches!(
+        render_meshes_ortho(
+            &[MeshDraw {
+                asset: &asset,
+                transform: Transform::default()
+            }],
+            view()
+        ),
+        Err(MeshRenderError::TooManyTriangles { .. })
+    ));
+    let mut bad = material([f32::NAN, 0.0, 0.0, 1.0]);
+    bad.metallic_factor = f32::INFINITY;
+    let asset = quad_asset(bad);
+    assert!(matches!(
+        render_meshes_ortho(
+            &[MeshDraw {
+                asset: &asset,
+                transform: Transform::default()
+            }],
+            view()
+        ),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+}

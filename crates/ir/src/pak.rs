@@ -638,6 +638,26 @@ mod tests {
     }
 
     #[test]
+    fn referenced_assets_includes_collision_mesh() {
+        // Fatia 1 da #127: mesh de colisão também entra no pacote.
+        let project = ProjectDocuments {
+            manifest_path: "project.toml".to_owned(),
+            manifest: json!({"entry_scene": "main", "scenes": []}),
+            documents: BTreeMap::from([(
+                "scenes/main.scene.json".to_owned(),
+                json!({"entities": [{
+                    "id": "ghost",
+                    "components": [
+                        {"type": "rigid_body", "body_type": "kinematic",
+                         "shape": {"kind": "mesh", "mesh": {"path": "assets/ghost.glb"}}}
+                    ]
+                }]}),
+            )]),
+        };
+        assert!(referenced_assets(&project).contains("assets/ghost.glb"));
+    }
+
+    #[test]
     fn writer_and_reader_enforce_limits() {
         // Quantidade de arquivos acima do teto.
         let many: Vec<(String, Vec<u8>)> = (0..=MAX_PAK_FILES)
