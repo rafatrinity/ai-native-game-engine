@@ -36,6 +36,11 @@
 //! perspectiva. Fatia 3: passes de debug sobre o graph (MRT
 //! color/albedo/normal + depth, heatmap derivado na CPU do depth lido).
 //! Sem a feature, nada muda no gate CPU.
+//!
+//! Fatia da #48: produtor CPU dos passes de debug
+//! ([`rasterize_debug_ortho`], color/albedo/normal/depth com depth
+//! test pela face frontal) para o tier CPU diagnosticar sem Vulkan.
+//! LPIPS segue fora até haver modelo pinado neste repo.
 
 pub mod png;
 pub mod raster;
@@ -45,8 +50,10 @@ pub mod vulkan;
 
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
-    rasterize_ortho, rasterize_ortho_cancellable, OrthoView, RasterError, SnapshotBody,
-    SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
+    rasterize_debug_ortho, rasterize_debug_ortho_cancellable, rasterize_ortho,
+    rasterize_ortho_cancellable, CpuDebugFrames, CpuDebugView, OrthoView, RasterError,
+    SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA, DEBUG_BACKGROUND_RGBA, DYNAMIC_RGBA,
+    FRONT_NORMAL_RGBA, STATIC_RGBA,
 };
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
