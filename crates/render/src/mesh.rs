@@ -30,7 +30,7 @@ use engine_assets::{
     AlphaMode, DecodedImage, FilterMode, ImportedAsset, PbrMaterial, Sampler, TextureImage,
     TextureRef, WrapMode,
 };
-use engine_scene::Transform;
+use engine_scene::AffineTransform;
 
 use crate::png::MAX_PNG_DIMENSION;
 use crate::raster::{OrthoView, BACKGROUND_RGBA};
@@ -89,8 +89,8 @@ pub struct MeshPerspectiveView {
 pub struct MeshDraw<'a> {
     /// Asset importado (todas as malhas/primitivas são desenhadas).
     pub asset: &'a ImportedAsset,
-    /// Transform local da entidade (`mesh_renderer`).
-    pub transform: Transform,
+    /// Transform afim de mundo da entidade (hierarquia composta).
+    pub transform: AffineTransform,
 }
 
 /// Frame produzido + contagem e warnings explícitos.
@@ -186,24 +186,11 @@ fn rotate(q: [f64; 4], v: V3) -> V3 {
     add(v, scale(cross(u, add(cross(u, v), scale(v, w))), 2.0))
 }
 
-fn transform_point(t: &Transform, p: [f32; 3]) -> V3 {
-    let scaled = [
-        f64::from(p[0]) * t.scale[0],
-        f64::from(p[1]) * t.scale[1],
-        f64::from(p[2]) * t.scale[2],
-    ];
-    add(rotate(t.rotation, scaled), t.position)
+fn transform_point(t: &AffineTransform, p: [f32; 3]) -> V3 {
+    t.transform_point(p.map(f64::from))
 }
-
-fn transform_normal(t: &Transform, n: [f32; 3]) -> V3 {
-    // Inversa-transposta de R·S é R·S⁻¹: divide pela escala antes de
-    // rotacionar (escala > 0 validada), renormaliza no fim.
-    let unscaled = [
-        f64::from(n[0]) / t.scale[0],
-        f64::from(n[1]) / t.scale[1],
-        f64::from(n[2]) / t.scale[2],
-    ];
-    normalize(rotate(t.rotation, unscaled)).unwrap_or([0.0, 0.0, 1.0])
+fn transform_normal(t: &AffineTransform, n: [f32; 3]) -> V3 {
+    normalize(t.transform_normal(n.map(f64::from))).unwrap_or([0.0, 0.0, 1.0])
 }
 
 /// Mundo -> espaço de câmera: `R⁻¹·(p − posição)` (quaternion unitário).
@@ -217,15 +204,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
         reason: reason.to_owned(),
     };
     let t = &draw.transform;
-    if !t.position.iter().all(|v| v.is_finite())
-        || !t.rotation.iter().all(|v| v.is_finite())
-        || !t.scale.iter().all(|v| v.is_finite() && *v > 0.0)
-    {
-        return Err(invalid("transform não-finito ou escala <= 0"));
-    }
-    let qlen = t.rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !(qlen.is_finite() && qlen > 0.0) {
-        return Err(invalid("quaternion nulo/não-finito"));
+    if !t.is_valid() {
+        return Err(invalid("transform afim não-finito ou determinante <= 0"));
     }
     let mut triangles = 0usize;
     for mesh in &draw.asset.meshes {
@@ -822,16 +802,7 @@ fn render_meshes(
     let mut opaque: Vec<Triangle> = Vec::new();
     let mut blended: Vec<Triangle> = Vec::new();
     for draw in draws {
-        // Quaternion normalizado uma vez por draw.
-        let qlen = draw
-            .transform
-            .rotation
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt();
-        let mut transform = draw.transform;
-        transform.rotation = transform.rotation.map(|v| v / qlen);
+        let transform = draw.transform;
         let resolved_materials: Vec<Rc<ResolvedMaterial>> = draw
             .asset
             .materials
@@ -896,15 +867,11 @@ fn render_meshes(
                     let tangents = prim.tangents.as_ref().map(|tangents| {
                         idx.map(|i| {
                             let t = tangents[i];
-                            // Tangente é direção da superfície: R*S, depois câmera.
-                            let world = rotate(
-                                transform.rotation,
-                                [
-                                    f64::from(t[0]) * transform.scale[0],
-                                    f64::from(t[1]) * transform.scale[1],
-                                    f64::from(t[2]) * transform.scale[2],
-                                ],
-                            );
+                            let world = transform.transform_direction([
+                                f64::from(t[0]),
+                                f64::from(t[1]),
+                                f64::from(t[2]),
+                            ]);
                             let cam = rotate(inv_rotation, world);
                             // Backface: normal invertida já inverte a
                             // bitangente via cross(N,T); handedness

@@ -27,7 +27,7 @@ use engine_render::{
     MeshView, OrthoView,
 };
 use engine_runtime::{Runtime, RuntimeError};
-use engine_scene::{Component, Entity, Projection, Scene};
+use engine_scene::{AffineTransform, Component, Entity, Projection, Scene};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -270,6 +270,19 @@ fn render_scene_frame(
     entities: &[Entity],
 ) -> Result<(String, usize, Vec<u8>, Vec<String>), PlayerError> {
     let mut warnings = Vec::new();
+    let scene_model = Scene::from_entities(entities.to_vec());
+    let worlds = scene_model.world_transforms().ok_or_else(|| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_HIERARCHY_INVALID",
+            "Hierarquia de pais inválida (ciclo, pai ausente ou transform inválido).",
+        )
+    })?;
+    let rotations = scene_model.world_rotations().ok_or_else(|| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_HIERARCHY_INVALID",
+            "Hierarquia de pais inválida.",
+        )
+    })?;
     // Vista a partir da câmera principal (ou primeira câmera).
     let mut camera_position = [0.0, 0.0, 0.0];
     let mut camera_rotation = [0.0, 0.0, 0.0, 1.0];
@@ -312,8 +325,8 @@ fn render_scene_frame(
                 ..
             },
         )) => {
-            camera_position = entity.transform.position;
-            camera_rotation = entity.transform.rotation;
+            camera_position = worlds[entity.id.as_str()].transform_point([0.0, 0.0, 0.0]);
+            camera_rotation = rotations[entity.id.as_str()];
             match projection {
                 Projection::Orthographic => {
                     if let Some(size) = ortho_size.filter(|s| s.is_finite() && *s > 0.0) {
@@ -344,7 +357,7 @@ fn render_scene_frame(
     // Importa cada mesh distinto uma vez, contido no pacote.
     let importer = GltfImporter::new(importer_toolchain()?, "standalone-player");
     let mut imported: BTreeMap<String, ImportedAsset> = BTreeMap::new();
-    let mut draws: Vec<(String, engine_scene::Transform)> = Vec::new();
+    let mut draws: Vec<(String, AffineTransform)> = Vec::new();
     for entity in entities {
         for component in &entity.components {
             let Component::MeshRenderer { mesh, material, .. } = component else {
@@ -354,12 +367,6 @@ fn render_scene_frame(
                 return Err(PlayerError::invalid(
                     "EXPORT_PLAYER_ASSET_MISSING",
                     format!("Material '{material}' referenciado pela cena ausente no .pak."),
-                ));
-            }
-            if entity.parent.is_some() {
-                warnings.push(format!(
-                    "entidade '{}' tem pai; frame usa só o transform local nesta fatia",
-                    entity.id.as_str()
                 ));
             }
             if !imported.contains_key(&mesh.path) {
@@ -410,7 +417,7 @@ fn render_scene_frame(
                         })?;
                 imported.insert(mesh.path.clone(), asset);
             }
-            draws.push((mesh.path.clone(), entity.transform));
+            draws.push((mesh.path.clone(), worlds[entity.id.as_str()]));
         }
     }
     let mesh_draws: Vec<MeshDraw<'_>> = draws
