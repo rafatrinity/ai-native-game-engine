@@ -5,7 +5,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-    labels: ["layer:ci", "type:task"]
     commit-message:
       prefix: "ci"
   - package-ecosystem: "cargo"
@@ -13,7 +12,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-    labels: ["layer:core", "type:task"]
     commit-message:
       prefix: "chore(deps)"
   - package-ecosystem: "pip"
@@ -21,6 +19,5 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 3
-    labels: ["layer:ci", "type:task"]
     commit-message:
       prefix: "chore(deps)"
