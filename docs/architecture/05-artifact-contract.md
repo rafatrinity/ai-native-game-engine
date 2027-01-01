@@ -1,6 +1,6 @@
 # Contrato de identidade e proveniência de artefatos
 
-Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. A fatia 1 da #12 (`engine-assets`) é o primeiro consumidor: a identidade completa é a chave do cache de importação glTF e cada resultado carrega o manifesto de proveniência (ver [08-assets-gltf.md](08-assets-gltf.md)). Shaders (#10) e builds (#13) ainda não adotaram.
+Status: contrato v1 (issue #49, fatia 1). Este documento define a identidade consumida futuramente pelos produtores e caches de shaders, assets e builds. A fatia 1 da #12 (`engine-assets`) é o primeiro consumidor: a identidade completa é a chave do cache de importação glTF e cada resultado carrega o manifesto de proveniência (ver [08-assets-gltf.md](08-assets-gltf.md)). Builds adotaram na fatia 2 da #49: o export standalone (`engine-export`) carrega a proveniência no `ExportReport` (ver "Adoção por builds" abaixo). Shaders (#10) ainda não adotaram — a aresta `shaders -> core` é proibida pela política de fronteiras, então a adoção de shaders exige antes resolver onde o contrato mora para eles.
 
 ## Identidade
 
@@ -69,6 +69,31 @@ Códigos de erro estáveis incluem `ARTIFACT_INCOMPLETE_PROVENANCE`, `ARTIFACT_I
 - round-trip de serialização do manifesto;
 - rejeição de checksum ausente, digest malformado, caminho inseguro e hash adulterado.
 
+## Adoção por builds (fatia 2 da #49)
+
+O export standalone (`crates/export/src/build.rs`, aresta `export -> core` permitida) monta a proveniência do par executável + `game.pak` a partir do conjunto empacotado exato (sem reler o disco) e a expõe em `ExportReport::provenance`, validável por `ArtifactProvenance::validate()`. Identidade adotada:
+
+| Campo | Valor no build |
+|---|---|
+| `source` | `project.toml` + SHA-256 do manifesto empacotado |
+| `includes` | demais arquivos empacotados (cenas, materiais, física, assets referenciados), path + SHA-256 do conteúdo empacotado |
+| `defines` | vazio — o export não tem pré-processador nem defines efetivos |
+| `toolchain` | o próprio exporter: nome/versão do crate `engine-export` e checksum SHA-256 do executável do processo que exportou |
+| `target` | `standalone-player` (identificador estável equivalente) |
+| `options` | `pak_format=engine-pak`, `pak_version` (versão do formato `.pak`) e `pak_name=game.pak` |
+| `dependencies` | uma só: `engine-player`, com `artifact_hash` = SHA-256 dos bytes do player copiados verbatim |
+
+Decisões de honestidade (nada inventado):
+
+- O player é copiado verbatim, não produzido pelo exporter, e a versão dele é desconhecida — por isso ele é dependência endereçada pelo hash do conteúdo, nunca toolchain com versão declarada. Trocar o binário do player (inclusive de plataforma) muda o `artifact_hash`.
+- O triple real do player também é desconhecido (o binário é opaco para o exporter), então `target` é o identificador estável do modo de export, não um triple presumido do host.
+- Build diferente do exporter, mesmo com a mesma versão do crate, muda o checksum da toolchain e, portanto, o `artifact_hash`. Executável do exporter ilegível ou identidade inválida recusa o export antes de qualquer escrita (`EXPORT_PROVENANCE_INVALID`/I/O estruturado) — artefato sem proveniência completa não é publicado.
+- Caminho/nome de saída não entra na identidade: não altera os bytes nem a semântica do par.
+
+O `export_build` do MCP não consome esta adoção: a aresta `mcp -> export` é proibida pela política de fronteiras e o MCP empacota pelo formato compartilhado de `engine-ir::pak`; dar proveniência ao caminho do MCP é fatia própria, se/quando decidida.
+
+Verificação: `cargo test -p engine-export` cobre proveniência validável cobrindo cada input (inclusive checksum conferido contra os bytes do executável do processo), mudança de manifesto/documento/asset/player mudando o `artifact_hash`, renomear a saída não mudando, e falhas estruturadas sem proveniência inventada.
+
 ## Limites desta fatia
 
-Esta fatia estabelece apenas o contrato de identidade, manifesto, validação e seus testes. A adoção começou na fatia 1 da #12 (cache de assets); #10/#13 seguem sem consumir.
+A fatia 1 estabelece o contrato de identidade, manifesto, validação e seus testes. A adoção começou na fatia 1 da #12 (cache de assets) e avançou para builds na fatia 2 da #49; shaders (#10) seguem sem consumir.

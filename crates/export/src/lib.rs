@@ -12,7 +12,10 @@
 //! - [`build`]: empacota um projeto do disco (`project.toml`,
 //!   `*.scene.json`, `*.physics.json`, `*.material.json` e `.wasm`
 //!   referenciados) em `game.pak` e copia o player como binário do
-//!   jogo. Asset referenciado ausente é falha, nunca omissão.
+//!   jogo. Asset referenciado ausente é falha, nunca omissão. O
+//!   relatório carrega a proveniência do contrato de artefatos
+//!   (issue #49, adoção por builds): identidade completa dos inputs
+//!   com `artifact_hash` validável.
 //! - [`player`]: núcleo do binário `engine-player` — lê o `game.pak`
 //!   ao lado do executável, verifica hashes, carrega a cena de entrada
 //!   e roda ticks do runtime (com script WASM empacotado), sem rede,
@@ -32,6 +35,13 @@ pub mod player;
 pub use engine_ir::pak;
 
 pub use build::{export_project, pack_project, ExportError, ExportReport, GAME_PAK_NAME};
+/// Tipos do contrato de artefatos (#49, `engine-core`) que compõem
+/// a proveniência exposta em [`ExportReport::provenance`],
+/// reexportados para o consumidor nomear/validar o manifesto sem
+/// depender diretamente de `engine-core`.
+pub use engine_core::{
+    ArtifactDependency, ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain,
+};
 pub use generated_crate::{
     validate_generated_crate, GeneratedCrateTemplate, TemplateError, TemplateViolation,
 };

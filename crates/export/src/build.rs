@@ -18,16 +18,35 @@
 //! por identidade e está fora do modelo single-writer do projeto
 //! (sem lock inter-processo); a janela residual entre revalidar e
 //! renomear também só fecharia com lock/`openat2`.
+//!
+//! O relatório carrega a proveniência do contrato de artefatos
+//! (issue #49, fatia 2 — adoção por builds;
+//! `docs/architecture/05-artifact-contract.md`): `source` é o
+//! `project.toml`, `includes` são os demais arquivos empacotados
+//! (path + SHA-256 do conteúdo efetivamente empacotado), a
+//! toolchain é o próprio exporter (nome/versão do crate e checksum
+//! do executável do processo que exportou) e o player — copiado
+//! verbatim, não produzido aqui e de versão desconhecida — entra
+//! como dependência endereçada pelo hash do conteúdo. Nada é
+//! inventado: sem proveniência completa e validável o export falha
+//! antes de qualquer escrita.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use engine_ir::pak::{is_valid_pak_path, referenced_assets, sha256_prefixed, write_pak, PakError};
+use engine_core::{
+    ArtifactContractError, ArtifactDependency, ArtifactIdentity, ArtifactInputFile,
+    ArtifactProvenance, ArtifactToolchain,
+};
+use engine_ir::pak::{
+    is_valid_pak_path, referenced_assets, sha256_prefixed, write_pak, PakError, PAK_VERSION,
+};
 use engine_ir::{
     parse_document, validate_project, Diagnostic, DocumentKind, ProjectDocuments, Severity,
 };
+use sha2::{Digest, Sha256};
 
 /// Nome fixo do pacote ao lado do executável do jogo.
 pub const GAME_PAK_NAME: &str = "game.pak";
@@ -53,6 +72,14 @@ pub struct ExportReport {
     pub pak_size_bytes: u64,
     /// Arquivos empacotados, ordenados por path.
     pub packed_files: Vec<String>,
+    /// Proveniência do artefato (contrato #49): identidade completa
+    /// dos inputs — manifesto, arquivos empacotados, toolchain do
+    /// exporter, formato do pacote e player como dependência — com
+    /// `artifact_hash` validável por
+    /// [`ArtifactProvenance::validate`]. Mudar qualquer input muda
+    /// o `artifact_hash`; o caminho/nome de saída não entra na
+    /// identidade (não altera os bytes nem a semântica do par).
+    pub provenance: ArtifactProvenance,
     /// Diagnósticos não-erro da validação do projeto.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -100,6 +127,10 @@ pub enum ExportError {
         /// relativo do arquivo empacotado).
         collides_with: String,
     },
+    /// Proveniência do artefato (contrato #49) incompleta ou
+    /// inválida: o export é recusado antes de qualquer escrita em
+    /// vez de publicar artefato sem proveniência validável.
+    Provenance(ArtifactContractError),
 }
 
 impl ExportError {
@@ -114,6 +145,7 @@ impl ExportError {
             Self::Pak(error) => error.code(),
             Self::ProjectTooLarge { .. } => "EXPORT_PROJECT_TOO_LARGE",
             Self::OutputPathUnsafe { .. } => "EXPORT_OUTPUT_PATH_UNSAFE",
+            Self::Provenance(_) => "EXPORT_PROVENANCE_INVALID",
         }
     }
 
@@ -144,6 +176,10 @@ impl ExportError {
             } => format!(
                 "Caminho de saída '{}' colide com '{collides_with}'; use um caminho de saída fora dos arquivos empacotados do projeto e um nome de executável diferente de {GAME_PAK_NAME}.",
                 path.display()
+            ),
+            Self::Provenance(error) => format!(
+                "Proveniência do artefato inválida ({} em {}): {}",
+                error.code, error.field, error.message
             ),
         }
     }
@@ -253,16 +289,18 @@ fn read_referenced_asset(root: &Path, relative: &str) -> Result<Vec<u8>, ExportE
     fs::read(&canonical).map_err(io)
 }
 
-/// Monta os bytes do `game.pak` de um projeto já carregado: documentos
-/// empacotáveis de `raw` + assets referenciados lidos por `read_asset`
-/// (que deve falhar com [`ExportError::AssetMissing`] se ausente).
-/// Compartilhado entre o export standalone e testes; o MCP usa o mesmo
-/// formato/referências a partir do seu projeto carregado.
-pub fn pack_project(
+/// Coleta o conjunto empacotado com conteúdo: documentos
+/// empacotáveis de `raw` + assets referenciados lidos por
+/// `read_asset` (que deve falhar com [`ExportError::AssetMissing`]
+/// se ausente), ordenado por path. É o conjunto exato que entra no
+/// `game.pak` e na proveniência (#49) — hashear daqui, e não reler
+/// do disco, garante que a identidade descreve os bytes
+/// efetivamente empacotados.
+fn collect_packed_files(
     project: &ProjectDocuments,
     raw: &BTreeMap<String, Vec<u8>>,
     read_asset: impl Fn(&str) -> Result<Vec<u8>, ExportError>,
-) -> Result<(Vec<u8>, Vec<String>), ExportError> {
+) -> Result<BTreeMap<String, Vec<u8>>, ExportError> {
     let mut files: BTreeMap<String, Vec<u8>> = raw
         .iter()
         .filter(|(path, _)| is_packed_document(path))
@@ -274,9 +312,117 @@ pub fn pack_project(
             entry.insert(content);
         }
     }
+    Ok(files)
+}
+
+/// Monta os bytes do `game.pak` de um projeto já carregado: documentos
+/// empacotáveis de `raw` + assets referenciados lidos por `read_asset`
+/// (que deve falhar com [`ExportError::AssetMissing`] se ausente).
+/// Compartilhado entre o export standalone e testes; o MCP usa o mesmo
+/// formato/referências a partir do seu projeto carregado.
+pub fn pack_project(
+    project: &ProjectDocuments,
+    raw: &BTreeMap<String, Vec<u8>>,
+    read_asset: impl Fn(&str) -> Result<Vec<u8>, ExportError>,
+) -> Result<(Vec<u8>, Vec<String>), ExportError> {
+    let files = collect_packed_files(project, raw, read_asset)?;
     let packed_files: Vec<String> = files.keys().cloned().collect();
     let entries: Vec<(String, Vec<u8>)> = files.into_iter().collect();
     Ok((write_pak(&entries)?, packed_files))
+}
+
+/// Identificador estável do target do export standalone. O
+/// `player_bin` é opaco para o exporter (bytes copiados verbatim):
+/// o triple real dele não é conhecido sem inspecionar o formato do
+/// executável, e a identidade não inventa proveniência — a
+/// plataforma efetiva entra pelo hash do player em `dependencies`,
+/// que muda com qualquer troca de binário.
+const EXPORT_TARGET: &str = "standalone-player";
+/// Nome estável da dependência do player na proveniência: é o
+/// papel dele no artefato, não uma versão declarada.
+const PLAYER_DEPENDENCY_NAME: &str = "engine-player";
+
+/// Toolchain do exporter a partir do executável do processo que
+/// exporta: nome e versão são os do crate `engine-export`
+/// embutido nesse executável e o checksum é o SHA-256 (em fluxo,
+/// sem carregar o binário inteiro) dos bytes dele. Build diferente
+/// do exporter — mesmo com a mesma versão — produz checksum e,
+/// portanto, `artifact_hash` diferentes, como manda o contrato.
+fn toolchain_from_exe(exe_path: &Path) -> Result<ArtifactToolchain, ExportError> {
+    let mut file = fs::File::open(exe_path).map_err(io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(io)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let mut checksum = String::with_capacity(7 + 64);
+    checksum.push_str("sha256:");
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(checksum, "{byte:02x}");
+    }
+    Ok(ArtifactToolchain {
+        name: env!("CARGO_PKG_NAME").to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        checksum,
+    })
+}
+
+/// Toolchain do processo atual. Executável ilegível é falha
+/// estruturada antes de qualquer escrita: sem checksum honesto
+/// não há proveniência completa, e artefato sem ela é recusado
+/// (#49), nunca publicado com checksum inventado.
+fn exporter_toolchain() -> Result<ArtifactToolchain, ExportError> {
+    let exe = std::env::current_exe().map_err(io)?;
+    toolchain_from_exe(&exe)
+}
+
+/// Monta a proveniência (#49) do par executável+`game.pak` a
+/// partir do conjunto empacotado exato e dos bytes do player:
+/// `source` é o `project.toml`, `includes` são os demais arquivos
+/// empacotados, `defines` é vazio (o export não tem pré-processador
+/// nem defines efetivos), `options` materializa o formato do
+/// pacote e o player entra como única dependência, endereçado
+/// pelo hash do conteúdo copiado verbatim.
+fn build_provenance(
+    packed: &BTreeMap<String, Vec<u8>>,
+    player_bytes: &[u8],
+    toolchain: ArtifactToolchain,
+) -> Result<ArtifactProvenance, ExportError> {
+    let manifest = packed
+        .get("project.toml")
+        .ok_or(ExportError::ManifestMissing)?;
+    let identity = ArtifactIdentity {
+        source: ArtifactInputFile {
+            path: "project.toml".to_owned(),
+            sha256: sha256_prefixed(manifest),
+        },
+        includes: packed
+            .iter()
+            .filter(|(path, _)| path.as_str() != "project.toml")
+            .map(|(path, content)| ArtifactInputFile {
+                path: path.clone(),
+                sha256: sha256_prefixed(content),
+            })
+            .collect(),
+        defines: BTreeMap::new(),
+        toolchain,
+        target: EXPORT_TARGET.to_owned(),
+        options: BTreeMap::from([
+            ("pak_format".to_owned(), "engine-pak".to_owned()),
+            ("pak_name".to_owned(), GAME_PAK_NAME.to_owned()),
+            ("pak_version".to_owned(), PAK_VERSION.to_string()),
+        ]),
+        dependencies: vec![ArtifactDependency {
+            name: PLAYER_DEPENDENCY_NAME.to_owned(),
+            artifact_hash: sha256_prefixed(player_bytes),
+        }],
+    };
+    ArtifactProvenance::new(identity).map_err(ExportError::Provenance)
 }
 
 /// Cria o temporário da escrita atômica sem nunca truncar arquivo
@@ -832,8 +978,10 @@ fn reject_packed_collision(
 /// jogo, cópia de `player_bin`) com `game.pak` ao lado.
 ///
 /// Valida o projeto pelo IR antes de empacotar; qualquer falha
-/// (manifesto/asset/player ausente, projeto inválido, teto) acontece
-/// antes da primeira escrita. Executável com o mesmo caminho
+/// (manifesto/asset/player ausente, projeto inválido, teto,
+/// proveniência #49 incompleta) acontece antes da primeira
+/// escrita, e o relatório carrega a proveniência validável do
+/// artefato. Executável com o mesmo caminho
 /// normalizado do `game.pak` ao lado (raiz ou subdir) é
 /// `EXPORT_OUTPUT_PATH_UNSAFE` antes de qualquer leitura/escrita —
 /// sem isso a cópia do player sobrescreveria o pacote retornando
@@ -899,8 +1047,15 @@ pub fn export_project(
     reject_packed_collision(&root, output_exe, &pak_path, &packed_paths)?;
     // Asset referenciado ausente falha com código próprio antes da
     // validação genérica (que também o apontaria, sem o path do script).
-    let (pak_bytes, packed_files) =
-        pack_project(&project, &raw, |path| read_referenced_asset(&root, path))?;
+    // O conjunto com conteúdo é retido: é ele que a proveniência
+    // (#49) hasheia, sem reler o disco.
+    let packed = collect_packed_files(&project, &raw, |path| read_referenced_asset(&root, path))?;
+    let packed_files: Vec<String> = packed.keys().cloned().collect();
+    let entries: Vec<(String, Vec<u8>)> = packed
+        .iter()
+        .map(|(path, content)| (path.clone(), content.clone()))
+        .collect();
+    let pak_bytes = write_pak(&entries)?;
     let diagnostics = validate_project(&project);
     let errors: Vec<Diagnostic> = diagnostics
         .iter()
@@ -920,6 +1075,10 @@ pub fn export_project(
             path: player_bin.to_path_buf(),
         });
     }
+    // Proveniência completa e validável antes da primeira escrita
+    // (#49): toolchain ilegível ou identidade inválida recusa o
+    // export sem publicar nada.
+    let provenance = build_provenance(&packed, &player_bytes, exporter_toolchain()?)?;
     write_pair_atomic(&pak_path, &pak_bytes, output_exe, &player_bytes)?;
     Ok(ExportReport {
         artifact_path: output_exe.to_path_buf(),
@@ -929,6 +1088,7 @@ pub fn export_project(
         pak_sha256: sha256_prefixed(&pak_bytes),
         pak_size_bytes: pak_bytes.len() as u64,
         packed_files,
+        provenance,
         diagnostics: diagnostics
             .into_iter()
             .filter(|d| d.severity != Severity::Error)
@@ -942,6 +1102,30 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NONCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Proveniência mínima só para o fallback inalcançável dos
+    /// `unwrap_or_else` (o `assert!(is_ok)` anterior já reprova):
+    /// identidade sintética válida, nunca um relatório real.
+    fn fallback_provenance() -> ArtifactProvenance {
+        let digest = format!("sha256:{}", "0".repeat(64));
+        ArtifactProvenance::new(ArtifactIdentity {
+            source: ArtifactInputFile {
+                path: "project.toml".to_owned(),
+                sha256: digest.clone(),
+            },
+            includes: Vec::new(),
+            defines: BTreeMap::new(),
+            toolchain: ArtifactToolchain {
+                name: "engine-export".to_owned(),
+                version: "0.0.0".to_owned(),
+                checksum: digest,
+            },
+            target: EXPORT_TARGET.to_owned(),
+            options: BTreeMap::new(),
+            dependencies: Vec::new(),
+        })
+        .unwrap_or_else(|_| std::process::abort())
+    }
 
     const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\ndefault_seed = 42\n";
     const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,2.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"},{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}},{"type":"script","module":"logic/hero.wasm","entry":"on_tick"}]}]}"#;
@@ -996,6 +1180,7 @@ mod tests {
             pak_sha256: String::new(),
             pak_size_bytes: 0,
             packed_files: Vec::new(),
+            provenance: fallback_provenance(),
             diagnostics: Vec::new(),
         });
         assert_eq!(
@@ -1017,6 +1202,192 @@ mod tests {
         // Determinístico: exportar de novo produz o mesmo .pak.
         let again = export_project(&fixture.root, &player, &fixture.root.join("dist2/demo"));
         assert_eq!(again.map(|r| r.pak_sha256), Ok(report.pak_sha256));
+    }
+
+    #[test]
+    fn provenance_is_valid_and_covers_every_input() {
+        // Fatia 2 da #49 (builds): o relatório carrega proveniência
+        // validável cuja identidade cobre manifesto, todos os demais
+        // arquivos empacotados, toolchain honesta do exporter,
+        // formato do pacote e o player como dependência.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let output = fixture.root.join("dist/demo");
+        let report = export_project(&fixture.root, &player, &output);
+        assert!(report.is_ok(), "{report:?}");
+        let report = report.unwrap_or_else(|_| ExportReport {
+            artifact_path: PathBuf::new(),
+            artifact_sha256: String::new(),
+            artifact_size_bytes: 0,
+            pak_path: PathBuf::new(),
+            pak_sha256: String::new(),
+            pak_size_bytes: 0,
+            packed_files: Vec::new(),
+            provenance: fallback_provenance(),
+            diagnostics: Vec::new(),
+        });
+        let provenance = &report.provenance;
+        assert!(provenance.validate().is_ok(), "{provenance:?}");
+        assert_eq!(
+            provenance.artifact_hash,
+            provenance.identity.hash().unwrap_or_default()
+        );
+        let identity = &provenance.identity;
+        assert_eq!(identity.source.path, "project.toml");
+        assert_eq!(identity.source.sha256, sha256_prefixed(MANIFEST.as_bytes()));
+        // Includes = demais empacotados, path + hash do conteúdo real.
+        let include_paths: Vec<&str> = identity
+            .includes
+            .iter()
+            .map(|include| include.path.as_str())
+            .collect();
+        assert_eq!(
+            include_paths,
+            [
+                "logic/hero.wasm",
+                "materials/hero.material.json",
+                "scenes/main.scene.json",
+                "world.physics.json"
+            ]
+        );
+        for include in &identity.includes {
+            let content = fs::read(fixture.root.join(&include.path)).unwrap_or_default();
+            assert_eq!(
+                include.sha256,
+                sha256_prefixed(&content),
+                "{}",
+                include.path
+            );
+        }
+        // Toolchain honesta: nome/versão do crate e checksum dos
+        // bytes do executável deste processo (nada inventado).
+        assert_eq!(identity.toolchain.name, env!("CARGO_PKG_NAME"));
+        assert_eq!(identity.toolchain.version, env!("CARGO_PKG_VERSION"));
+        let exe_bytes = std::env::current_exe()
+            .and_then(fs::read)
+            .unwrap_or_default();
+        assert_eq!(identity.toolchain.checksum, sha256_prefixed(&exe_bytes));
+        assert_eq!(identity.target, EXPORT_TARGET);
+        assert!(identity.defines.is_empty());
+        assert_eq!(
+            identity.options.get("pak_format").map(String::as_str),
+            Some("engine-pak")
+        );
+        assert_eq!(
+            identity.options.get("pak_version").map(String::as_str),
+            Some(PAK_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            identity.options.get("pak_name").map(String::as_str),
+            Some(GAME_PAK_NAME)
+        );
+        // Player copiado verbatim: dependência pelo hash do conteúdo,
+        // sem versão declarada que o exporter não conhece.
+        assert_eq!(
+            identity.dependencies,
+            [ArtifactDependency {
+                name: PLAYER_DEPENDENCY_NAME.to_owned(),
+                artifact_hash: sha256_prefixed(b"PLAYER-BYTES"),
+            }]
+        );
+        assert_eq!(
+            identity.dependencies[0].artifact_hash,
+            report.artifact_sha256
+        );
+    }
+
+    #[test]
+    fn provenance_hash_changes_with_any_input() {
+        // Critério da #49: mudar qualquer input (manifesto, documento
+        // empacotado, asset referenciado ou player) muda o
+        // artifact_hash; mudar só o nome de saída, não.
+        let fixture = Fixture::new(true);
+        let player = fixture.root.join("fake-player");
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        let hash_of = |output: &Path| {
+            export_project(&fixture.root, &player, output)
+                .map(|report| report.provenance.artifact_hash)
+                .unwrap_or_default()
+        };
+        let baseline = hash_of(&fixture.root.join("dist/demo"));
+        assert!(baseline.starts_with("sha256:"), "{baseline}");
+        // Mesmo input, outro nome de saída: mesma identidade.
+        assert_eq!(hash_of(&fixture.root.join("dist/renamed")), baseline);
+        // Asset referenciado muda.
+        assert!(fs::write(fixture.root.join("logic/hero.wasm"), [0, 97, 115, 110]).is_ok());
+        assert_ne!(hash_of(&fixture.root.join("dist/demo")), baseline);
+        assert!(fs::write(fixture.root.join("logic/hero.wasm"), [0, 97, 115, 109]).is_ok());
+        // Documento empacotado (cena) muda, ainda válido.
+        let scene = SCENE.replace("[0.0,2.0,0.0]", "[0.0,3.0,0.0]");
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), &scene).is_ok());
+        assert_ne!(hash_of(&fixture.root.join("dist/demo")), baseline);
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), SCENE).is_ok());
+        // Manifesto (source) muda, ainda válido.
+        let manifest = MANIFEST.replace("name = \"Demo\"", "name = \"Demo2\"");
+        assert!(fs::write(fixture.root.join("project.toml"), &manifest).is_ok());
+        assert_ne!(hash_of(&fixture.root.join("dist/demo")), baseline);
+        assert!(fs::write(fixture.root.join("project.toml"), MANIFEST).is_ok());
+        // Player (dependência) muda.
+        assert!(fs::write(&player, b"PLAYER-BYTES-V2").is_ok());
+        assert_ne!(hash_of(&fixture.root.join("dist/demo")), baseline);
+        assert!(fs::write(&player, b"PLAYER-BYTES").is_ok());
+        // Restaurados todos os inputs, a identidade volta à baseline.
+        assert_eq!(hash_of(&fixture.root.join("dist/demo")), baseline);
+    }
+
+    #[test]
+    fn provenance_helpers_fail_structured_without_inventing() {
+        // Sem manifesto no conjunto empacotado: ManifestMissing,
+        // nunca source inventado.
+        let packed = BTreeMap::from([("scenes/main.scene.json".to_owned(), SCENE.into())]);
+        let error = build_provenance(&packed, b"PLAYER", fallback_toolchain()).err();
+        assert_eq!(
+            error.as_ref().map(ExportError::code),
+            Some("EXPORT_MANIFEST_MISSING")
+        );
+        // Path empacotado fora do contrato #49: erro estruturado com
+        // o código do contrato na mensagem.
+        let packed = BTreeMap::from([
+            ("project.toml".to_owned(), MANIFEST.into()),
+            ("../escape.wasm".to_owned(), vec![0, 97, 115, 109]),
+        ]);
+        let error = build_provenance(&packed, b"PLAYER", fallback_toolchain()).err();
+        assert_eq!(
+            error.as_ref().map(ExportError::code),
+            Some("EXPORT_PROVENANCE_INVALID")
+        );
+        assert!(
+            error
+                .map(|e| e.message())
+                .is_some_and(|m| m.contains("ARTIFACT_INVALID_PATH")),
+            "mensagem carrega o código do contrato"
+        );
+        // Toolchain de executável ilegível: Io estruturado, sem
+        // checksum inventado; de arquivo real, checksum do conteúdo.
+        let fixture = Fixture::new(true);
+        let missing = fixture.root.join("no-such-exe");
+        assert_eq!(
+            toolchain_from_exe(&missing).err().map(|e| e.code()),
+            Some("EXPORT_IO_ERROR")
+        );
+        let fake_exe = fixture.root.join("fake-exe");
+        assert!(fs::write(&fake_exe, b"EXE-BYTES").is_ok());
+        let toolchain = toolchain_from_exe(&fake_exe);
+        assert!(toolchain.is_ok(), "{toolchain:?}");
+        let toolchain = toolchain.unwrap_or_else(|_| fallback_toolchain());
+        assert_eq!(toolchain.name, env!("CARGO_PKG_NAME"));
+        assert_eq!(toolchain.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(toolchain.checksum, sha256_prefixed(b"EXE-BYTES"));
+    }
+
+    /// Toolchain sintética válida só para os testes de helper.
+    fn fallback_toolchain() -> ArtifactToolchain {
+        ArtifactToolchain {
+            name: "engine-export".to_owned(),
+            version: "0.0.0".to_owned(),
+            checksum: format!("sha256:{}", "0".repeat(64)),
+        }
     }
 
     #[test]

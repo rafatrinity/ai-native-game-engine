@@ -511,11 +511,13 @@ dependencies = [
 name = "engine-export"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "engine-ir",
  "engine-physics",
  "engine-runtime",
  "engine-scene",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
