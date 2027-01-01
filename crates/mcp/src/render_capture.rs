@@ -2351,6 +2351,59 @@ mod tests {
     }
 
     #[test]
+    fn mesh_parent_light_and_containment_helpers() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","transform":{"position":[0.0,4.0,4.0]},"components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":1.0}]},{"id":"hero","parent":"sun","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(
+            codes(&value).contains(&"RENDER_MESH_PARENT_IGNORED"),
+            "{value}"
+        );
+        assert!(
+            codes(&value).contains(&"RENDER_MESH_LIGHTS_IGNORED"),
+            "{value}"
+        );
+
+        assert_eq!(
+            join_project_path("assets", "../x.bin").as_deref(),
+            Some("x.bin")
+        );
+        assert_eq!(join_project_path("", "../x.bin"), None);
+        assert_eq!(
+            join_project_path("assets", "./hero.bin").as_deref(),
+            Some("assets/hero.bin")
+        );
+        let root = fixture.root.canonicalize().unwrap_or_default();
+        assert_eq!(
+            read_contained_asset(&root, "../escape.gltf", 10)
+                .err()
+                .map(|e| e.code.to_string()),
+            Some("RENDER_MESH_PATH_UNSAFE".to_owned())
+        );
+        assert_eq!(
+            read_contained_asset(&root, "assets/hero.gltf", 1)
+                .err()
+                .map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_TOO_LARGE".to_owned())
+        );
+        assert_eq!(
+            read_contained_asset(&root, "assets", 10)
+                .err()
+                .map(|e| e.code.to_string()),
+            Some("RENDER_MESH_ASSET_MISSING".to_owned())
+        );
+        // Rotação inválida da câmera/mesh é erro estruturado.
+        let bad = scene.replace(
+            r#""position":[0.0,0.0,8.0]"#,
+            r#""position":[0.0,0.0,8.0],"rotation":[0.0,0.0,0.0,0.0]"#,
+        );
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), bad).is_ok());
+        assert!(fixture.capture(json!({})).is_err());
+    }
+
+    #[test]
     fn missing_mesh_fails_closed_without_publishing() {
         // Antes (fatia anterior) mesh ausente era warning e captura
         // sucedia sem desenhar; agora color exige a malha real.
