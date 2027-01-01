@@ -2,8 +2,11 @@
 
 Runtime WASM sandboxed para scripts de gameplay (ADR 0009): sandbox,
 hot-reload com preservação de estado e medição de reload, binding mínimo
-`engine_v1` (tick/posição/impulso) integrado ao runtime e bateria golden de
-determinismo. Ainda sem exposição no MCP ou `project.toml`. O ADR cita
+`engine_v1` (tick/posição/impulso) integrado ao runtime, bateria golden de
+determinismo e exposição no MCP: cena com componente `script` executa no
+`physics_step` pelo mesmo motor de passo do runtime (hash
+`simulation-result-v2`, ADR 0010). Hot-reload como experiência do agente
+ainda não existe. O ADR cita
 `crates/engine-script`; o diretório é `crates/script`, pela convenção do
 workspace.
 
@@ -80,15 +83,40 @@ Se uma execução perto do limite é abortada depende da máquina e da carga.
 Testes e replays determinísticos devem usar prazo folgado e depender do fuel.
 A precisão é de cerca de 1 ms, mais o atraso do escalonador.
 
-## Custo de build
+## Custo de CI medido
 
-`wasmtime` e `cranelift` são, de longe, as maiores dependências do workspace.
-Estimativa **não medida**: alguns minutos a mais num build limpo de CI e
-centenas de MiB em `target/`. Os workflows atuais não usam cache de build, e a
-cobertura ainda instala ferramentas e recompila do zero.
+`wasmtime` e `cranelift` são, de longe, as maiores dependências do workspace:
+14 dos 240 pacotes do `Cargo.lock` (`wasmtime 48.0.12` + 13 `cranelift*
+0.135.12`). Medição de 2027-01-01, reproduzível com:
+
+```sh
+python3 crates/script/bench/measure_ci_cost.py --actions --build
+```
+
+GitHub Actions (`ubuntu-latest`, sem cache de build — só o binário
+`cargo-llvm-cov` é cacheado), n=5 runs verdes recentes por workflow
+(heads `0dee482`, `1d1cd4c`, `e16d75f`, `fd1588f`, `6e0ab65`; cobertura troca
+`6e0ab65` por `f206760`), duração de job mediana (mín–máx):
+
+| Job | Mediana | Mín–máx | Step dominante (mediana) |
+| --- | --- | --- | --- |
+| `rust-checks` (fmt + clippy + test do workspace) | 167 s | 152–224 s | `Check Rust workspace` 160 s |
+| `coverage` (llvm-cov do workspace) | 149 s | 142–196 s | `Generate coverage JSON` 135 s |
+| `cargo-deny` (licenças/advisories do lock) | 41 s | 34–49 s | execução da action 22 s |
+
+`rust-checks` e `coverage` compilam o workspace inteiro: o número é o custo
+do job que carrega wasmtime/cranelift, não atribuição exclusiva a esta crate.
+A atribuição isolada, local (AMD EPYC 9D25, 4 CPUs, Linux x86_64, fontes das
+dependências já no cache do cargo, compilação do zero em diretório
+temporário): build limpo só de `engine-script` em perfil dev levou
+**154 s** e gerou **932 MiB** de artefatos. A variância entre runs do
+Actions (até ~1,5× na mediana) é do runner compartilhado; por isso nenhum
+threshold de parede é verificado no CI — re-meça pelo script quando o pin, o
+hardware ou os workflows mudarem.
 
 ## Impacto no cargo-deny
 
-`deny.toml` passa a permitir `Apache-2.0 WITH LLVM-exception`. A versão é
-exata (`=48.0.12`, LTS), então correções de segurança exigem um PR que mude o
-pin.
+`deny.toml` passa a permitir `Apache-2.0 WITH LLVM-exception` (licença de
+wasmtime/cranelift). A versão é exata (`=48.0.12`, LTS), então correções de
+segurança exigem um PR que mude o pin. O job `cargo-deny` custa a mediana de
+41 s acima, dos quais ~15 s são o build da própria action.
