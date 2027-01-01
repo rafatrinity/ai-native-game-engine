@@ -1,9 +1,11 @@
 # engine-script
 
-Runtime WASM sandboxed para scripts de gameplay (ADR 0009). Fatias 1 e 2:
-sandbox, hot-reload com preservação de estado e medição de reload. Ainda sem ABI
-de cena, integração com o runtime (fatia 3) ou `project.toml`. O ADR cita `crates/engine-script`; o diretório é
-`crates/script`, pela convenção do workspace.
+Runtime WASM sandboxed para scripts de gameplay (ADR 0009): sandbox,
+hot-reload com preservação de estado e medição de reload, binding mínimo
+`engine_v1` (tick/posição/impulso) integrado ao runtime e bateria golden de
+determinismo. Ainda sem exposição no MCP ou `project.toml`. O ADR cita
+`crates/engine-script`; o diretório é `crates/script`, pela convenção do
+workspace.
 
 ## Contrato do sandbox
 
@@ -13,10 +15,14 @@ de cena, integração com o runtime (fatia 3) ou `project.toml`. O ADR cita `cra
 | Tabela | uma, até 10 000 elementos |
 | Fuel | 10 000 000 por instanciação e por chamada |
 | Tempo de parede | 4 ms por instanciação e por chamada |
-| Imports | somente `engine_v1.abi_version: () -> i32`; sem WASI |
+| Imports | somente a allowlist `engine_v1` (`abi_version`, `tick`, `entity_count`, `position`, `apply_impulse`); sem WASI |
 
 Entrada apenas em `.wasm` binário. Threads, memory64, multi-memory, relaxed
-SIMD, GC e component model ficam desligados; NaN é canonicalizado.
+SIMD, GC e component model ficam desligados; NaN de aritmética é
+canonicalizado. A prova golden bit-a-bit (aritmética/conversões `f64`, NaN,
+`-0.0`, estado entre ticks e hot-reload) vive em
+`tests/golden_determinism.rs`, conforme
+`docs/architecture/04-determinism-policy.md`.
 
 `reload` troca a instância só após carregar o candidato por inteiro e restaurar
 o estado nele. Um trap durante uma chamada **não desfaz** escritas já feitas
