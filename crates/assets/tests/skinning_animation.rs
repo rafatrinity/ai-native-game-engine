@@ -185,7 +185,8 @@ fn skin_e_animacao_importados() {
 
 #[test]
 fn skin_animacao_invalidos_reprovam() {
-    // Canal morph weights: explícito, nunca ignorado.
+    // Canal morph weights (fatia 14 da #159) para nó sem mesh morph
+    // reprova; o suporte válido está em tests/morph_targets.rs.
     let mut doc = document();
     doc["animations"][0]["channels"][0]["target"]["path"] = json!("weights");
     assert!(import(&doc).is_err());

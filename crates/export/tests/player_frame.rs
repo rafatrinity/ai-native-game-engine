@@ -557,3 +557,72 @@ fn invalid_animation_extension_fails_structured_in_player() {
         Some("EXPORT_PLAYER_INVALID_ANIMATION")
     );
 }
+
+/// Quad morph + animação 0 `weights`: peso 0 (t=0) → 1 (t=1),
+/// delta +0.75 em x; peso default da mesh é 0 (fatia 14 da #159).
+fn morph_quad() -> (Vec<u8>, String) {
+    let mut bin = quad_bin();
+    for _ in 0..4 {
+        for component in [0.75f32, 0.0, 0.0] {
+            bin.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    for component in [0.0f32, 1.0] {
+        bin.extend_from_slice(&component.to_le_bytes());
+    }
+    for component in [0.0f32, 1.0] {
+        bin.extend_from_slice(&component.to_le_bytes());
+    }
+    let gltf = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"weights":[0.0],"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0,"targets":[{{"POSITION":3}}]}}]}}],"animations":[{{"channels":[{{"sampler":0,"target":{{"node":0,"path":"weights"}}}}],"samplers":[{{"input":4,"output":5,"interpolation":"LINEAR"}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.0,0.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":12}},{{"buffer":0,"byteOffset":108,"byteLength":48}},{{"buffer":0,"byteOffset":156,"byteLength":8}},{{"buffer":0,"byteOffset":164,"byteLength":8}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}},{{"bufferView":3,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":4,"componentType":5126,"count":2,"type":"SCALAR"}},{{"bufferView":5,"componentType":5126,"count":2,"type":"SCALAR"}}]}}"#,
+        bin.len()
+    );
+    (bin, gltf)
+}
+
+fn morph_pak(extensions: &str) -> Vec<u8> {
+    let (bin, gltf) = morph_quad();
+    let scene = SCENE.replace(
+        r#"{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}"#,
+        &format!(
+            r#"{{"id":"hero","transform":{{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf"}},"material":"materials/hero.material.json"}}]{extensions}}}"#
+        ),
+    );
+    manual_pak(
+        &scene,
+        vec![
+            ("assets/hero.gltf", gltf.into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    )
+}
+
+#[test]
+fn morph_weights_amostrados_no_player_com_hash_deterministico() {
+    // Sem seleção: peso default 0, quad no centro.
+    let legacy = run_pak(&morph_pak(""), 60, None).unwrap_or_else(|_| std::process::abort());
+    let frame =
+        engine_render::decode_png(&legacy.frame_png).unwrap_or_else(|_| std::process::abort());
+    let center = ((90 * 320) + 160) * 4;
+    assert!(frame.pixels[center] > 100, "quad no centro sem morph");
+
+    // 60 ticks = 1 s: peso 1 desloca o quad para a direita
+    // (delta 0.75 × escala 2 da entidade); hash repetível.
+    let pak = morph_pak(r#","extensions":{"engine:animation":{"index":0}}"#);
+    let full = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    let repeated = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(full.frame_hash, legacy.frame_hash);
+    assert_eq!(full.frame_hash, repeated.frame_hash);
+    assert_eq!(full.frame_png, repeated.frame_png);
+    let frame =
+        engine_render::decode_png(&full.frame_png).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(&frame.pixels[center..center + 4], &[16, 24, 40, 255]);
+    let right = ((90 * 320) + 227) * 4;
+    let px = &frame.pixels[right..right + 4];
+    assert!(px[0] > 100 && px[0] > px[1], "quad morph à direita: {px:?}");
+
+    // 30 ticks = 0.5 s: peso 0.5, pose distinta das duas pontas.
+    let half = run_pak(&pak, 30, None).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(half.frame_hash, full.frame_hash);
+    assert_ne!(half.frame_hash, legacy.frame_hash);
+}
