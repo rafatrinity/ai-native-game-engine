@@ -9,8 +9,8 @@ use engine_assets::{
     Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
-    asset_camera_view, asset_lights, render_meshes_camera_view, render_meshes_ortho,
-    render_meshes_ortho_with_lights, render_meshes_perspective,
+    asset_camera_view, asset_lights, build_mesh_vertices_perspective, render_meshes_camera_view,
+    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
     render_meshes_perspective_with_lights, MeshAnimation, MeshCameraView, MeshDraw, MeshLight,
     MeshLightKind, MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
 };
@@ -3543,4 +3543,61 @@ fn luz_gltf_direta_invalida_reprova_sem_panic() {
             assert!(render_meshes_ortho(&[draw], view()).is_err(), "caso {case}");
         }
     }
+}
+
+#[test]
+fn vertices_vulkan_resolvidos_sem_driver() {
+    // Fatia 17 da #165: fronteira compartilhada CPU/Vulkan testável
+    // sem driver (e sem a feature vulkan).
+    let asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = MeshPerspectiveView {
+        width: 64,
+        height: 64,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let (vertices, warnings, triangles) = build_mesh_vertices_perspective(&[draw], view, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(triangles, 2);
+    assert_eq!(vertices.len(), 6);
+    assert!(warnings.is_empty());
+    assert!(vertices
+        .iter()
+        .all(|v| !v.blended && v.color[0] > v.color[1]));
+    assert!(vertices
+        .iter()
+        .all(|v| (0.0..=1.0).contains(&v.position_ndc[2])));
+    // Blend ordenado depois dos opacos, com alpha preservado.
+    let mut blend = quad_asset(material([0.0, 0.0, 1.0, 0.5]));
+    blend.materials[0].alpha_mode = AlphaMode::Blend;
+    let draws = [
+        MeshDraw {
+            asset: &blend,
+            transform: Transform::default().into(),
+            animation: None,
+        },
+        draw,
+    ];
+    let (vertices, _, triangles) = build_mesh_vertices_perspective(&draws, view, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(triangles, 4);
+    assert!(vertices[..6].iter().all(|v| !v.blended));
+    assert!(vertices[6..]
+        .iter()
+        .all(|v| v.blended && (v.color[3] - 0.5).abs() < 1e-6));
+    // Vista inválida reprova estruturado.
+    let mut bad = view;
+    bad.near = 0.0;
+    assert_eq!(
+        build_mesh_vertices_perspective(&[draw], bad, &[]),
+        Err(MeshRenderError::InvalidView)
+    );
 }
