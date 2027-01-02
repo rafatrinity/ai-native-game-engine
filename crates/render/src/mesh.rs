@@ -929,11 +929,7 @@ fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4])> {
         ]
     };
     let quaternion = normalize_quaternion(quaternion)?;
-    Some((
-        transform.transform_point([0.0, 0.0, 0.0]),
-        quaternion,
-        scale,
-    ))
+    Some((transform.transform_point([0.0, 0.0, 0.0]), quaternion))
 }
 
 fn scale_vec(v: V3, factor: f64) -> V3 {
@@ -989,7 +985,7 @@ pub fn asset_camera_view(
                 let transform =
                     world[node_index].ok_or_else(|| invalid("nó de câmera sem mundo resolvido"))?;
                 let (camera_position, camera_rotation) = camera_pose(transform)
-                    .ok_or_else(|| invalid("pose de câmera com shear/escala não-uniforme"))?;
+                    .ok_or_else(|| invalid("pose de câmera com shear"))?;
                 let view = match camera.projection {
                     CameraProjection::Perspective {
                         aspect_ratio,
@@ -1001,8 +997,8 @@ pub fn asset_camera_view(
                         height,
                         yfov_rad: yfov,
                         aspect_ratio,
-                        near: znear * scale,
-                        far: zfar.map(|far| far * scale),
+                        near: znear,
+                        far: zfar,
                         camera_position,
                         camera_rotation,
                     },
@@ -1014,15 +1010,14 @@ pub fn asset_camera_view(
                     } => MeshCameraView::Orthographic {
                         width,
                         height,
-                        xmag: xmag * scale,
-                        ymag: ymag * scale,
-                        near: znear * scale,
-                        far: zfar * scale,
+                        xmag,
+                        ymag,
+                        near: znear,
+                        far: zfar,
                         camera_position,
                         camera_rotation,
                     },
                 };
-                // Escala extrema pode estourar os planos: reprova.
                 let finite = match view {
                     MeshCameraView::Perspective { near, far, .. } => {
                         near.is_finite() && far.is_none_or(|far| far.is_finite() && far > near)
