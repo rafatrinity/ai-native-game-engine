@@ -3317,6 +3317,24 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     }
                 }
             }
+            // KHR_materials_dispersion enhances KHR_materials_volume;
+            // the dependency applies to extension presence, even at dispersion=0.
+            if material
+                .get("extensions")
+                .is_some_and(|e| e.get("KHR_materials_dispersion").is_some())
+                && !material
+                    .get("extensions")
+                    .is_some_and(|e| e.get("KHR_materials_volume").is_some())
+            {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_MATERIAL",
+                    format!("{pointer}/extensions/KHR_materials_dispersion"),
+                    "KHR_materials_dispersion exige KHR_materials_volume no mesmo material".into(),
+                    Some("Adicione KHR_materials_volume ao mesmo material.".into()),
+                );
+            }
             for ext_name in [
                 "KHR_materials_specular",
                 "KHR_materials_ior",
