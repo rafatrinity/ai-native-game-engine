@@ -3016,3 +3016,153 @@ fn camera_gltf_direta_invalida_reprova_sem_panic() {
         assert!(render_meshes_camera_view(&[draw], view, &[]).is_err());
     }
 }
+
+#[test]
+fn camera_gltf_clipping_far_e_vistas_invalidas() {
+    // Perspectiva com far menor que a distância: nada desenha.
+    let asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: Some(4.0),
+        znear: 0.1,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    // Ortográfica com far menor que a distância idem; sem nós, None.
+    let asset = camera_asset(CameraProjection::Orthographic {
+        xmag: 1.0,
+        ymag: -1.0,
+        zfar: 4.0,
+        znear: 0.0,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    let mut no_nodes = camera_asset(CameraProjection::Orthographic {
+        xmag: 1.0,
+        ymag: 1.0,
+        zfar: 100.0,
+        znear: 0.0,
+    });
+    no_nodes.nodes = vec![];
+    no_nodes.scene_roots = vec![];
+    let draw = MeshDraw {
+        asset: &no_nodes,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert_eq!(
+        asset_camera_view(0, &draw, 32, 32).unwrap_or_else(|_| std::process::abort()),
+        None
+    );
+    assert!(asset_camera_view(0, &draw, 0, 32).is_err());
+    // Vistas diretas inválidas: dimensões, pose e projeção.
+    let asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: None,
+        znear: 0.1,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let perspective =
+        |width, yfov_rad, aspect_ratio, near, far, pos, rot| MeshCameraView::Perspective {
+            width,
+            height: 32,
+            yfov_rad,
+            aspect_ratio,
+            near,
+            far,
+            camera_position: pos,
+            camera_rotation: rot,
+        };
+    let pos = [0.0, 0.0, 8.0];
+    let rot = [0.0, 0.0, 0.0, 1.0];
+    for view in [
+        perspective(0, 1.0, None, 0.1, None, pos, rot),
+        perspective(32, f64::NAN, None, 0.1, None, pos, rot),
+        perspective(32, 1.0, Some(-1.0), 0.1, None, pos, rot),
+        perspective(32, 1.0, None, 0.0, None, pos, rot),
+        perspective(32, 1.0, None, 0.1, Some(0.05), pos, rot),
+        perspective(32, 1.0, None, 0.1, None, [f64::INFINITY, 0.0, 0.0], rot),
+        perspective(32, 1.0, None, 0.1, None, pos, [0.0; 4]),
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 0,
+            xmag: 1.0,
+            ymag: 1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: f64::NAN,
+            ymag: 1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: 1.0,
+            ymag: 1.0,
+            near: -1.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+    ] {
+        assert!(render_meshes_camera_view(&[draw], view, &[]).is_err());
+    }
+    // Câmera filha via DFS e pose rotacionada 180° em Y (olha +z):
+    // quad atrás da câmera não desenha.
+    let mut asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: None,
+        znear: 0.1,
+    });
+    asset.nodes[1].transform = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 8.0],
+    ];
+    asset.nodes[0].children = vec![1];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+}

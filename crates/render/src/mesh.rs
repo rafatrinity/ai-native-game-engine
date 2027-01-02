@@ -957,6 +957,9 @@ pub fn asset_camera_view(
         index,
         reason: reason.to_owned(),
     };
+    if width == 0 || height == 0 {
+        return Err(invalid("dimensões do frame devem ser positivas"));
+    }
     if draw
         .asset
         .cameras
