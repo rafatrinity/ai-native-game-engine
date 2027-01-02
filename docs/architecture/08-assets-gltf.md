@@ -54,8 +54,23 @@ rede de autoria). O crate nunca toca disco ou rede.
   fatia 12 da #155 (`IMPORTER_VERSION` 7): `JOINTS_0`/`WEIGHTS_0`,
   `skins[]` com inverse bind (finita, não-singular, determinante > 0)
   e `animations[]` STEP/LINEAR/CUBICSPLINE
-  (translation/rotation/scale); canal morph `weights` reprova
-  explicitamente.
+  (translation/rotation/scale). Morph targets na fatia 14 da #159
+  (`IMPORTER_VERSION` 8): `primitives[].targets[]` com deltas
+  `POSITION`/`NORMAL`/`TANGENT` VEC3 float (tangente morph é delta
+  xyz; handedness vem da base), mesma contagem de vértices, finitos,
+  mesmo conjunto de atributos em todos os targets da primitiva,
+  `NORMAL`/`TANGENT` morph exigindo o atributo base, mesmo número de
+  targets em todas as primitivas da mesh e teto explícito
+  `MAX_MORPH_TARGETS` = 64 por primitiva — atributo desconhecido
+  (UV/cor inclusos), divergência ou excesso reprovam fail-closed.
+  Pesos default `meshes[].weights` (zeros sem declaração,
+  materializados) e override `nodes[].weights`, finitos e na
+  contagem de targets; nó com `weights` sem mesh morph reprova.
+  Canal `weights`: sampler SCALAR float com targets × keyframes
+  valores (3× em CUBICSPLINE), STEP/LINEAR/CUBICSPLINE, alvo é nó com
+  mesh morph (nó com `matrix` pode animar pesos; só TRS bloqueia),
+  duplicidade `(node, path)` proibida e sampler compartilhado só
+  entre canais do mesmo tipo/contagem.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
@@ -216,8 +231,21 @@ consumidor executa com o decodificador da plataforma.
   sem PNG/frame parcial nem fallback silencioso. `engine-scene`
   preserva as `extensions` da entidade e as inclui no
   `revision_hash` canônico (ordem de chaves não altera o hash;
-  vazia equivale a ausente, hash legado intacto). Fora da fatia:
-  blend, loop/playback state, morph, `JOINTS_1`, IK, frame MCP > 0.
+  vazia equivale a ausente, hash legado intacto). Morph: fatia 14 da
+  #159 — render CPU aplica `base + Σ peso_i × delta_i` em
+  posição/normal/tangente em espaço local, antes de
+  skinning/transform, com normal/tangente renormalizadas e
+  handedness base preservada; sombras herdam dos triângulos
+  deformados. Sem animação valem os pesos default (override do nó
+  sobre o default da mesh; legado sem nós usa o default da mesh);
+  com animação selecionada, o canal `weights` amostrado substitui
+  os dois — player e MCP herdam pela seleção `engine:animation`
+  existente, sem mudança de schema IR/MCP v1. Sem morph ou com
+  pesos todos zero, frame legado byte a byte. Asset construído
+  direto inválido (targets/pesos divergentes, não-finitos, acima do
+  teto, canal `weights` incompatível ou duplicado) reprova no
+  render sem panic. Fora da fatia: blend, loop/playback state,
+  morph de UV/cor, `JOINTS_1`, IK, frame MCP > 0.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

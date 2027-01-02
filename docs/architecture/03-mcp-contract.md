@@ -254,8 +254,10 @@ ele não expressa são estas:
   asset é erro de ferramenta `RENDER_INVALID_ANIMATION` com pointer
   `/entities/<i>/extensions/engine:animation`, antes de publicar
   qualquer PNG — inclusive em pedido só de passes de debug, que
-  importa o asset para conferir o índice. Blend/loop/morph/IK e
-  frame > 0 ficam fora.
+  importa o asset para conferir o índice. A animação amostrada pode
+  conter canal morph `weights` (fatia 14 da #159), deformado no
+  render CPU sem mudança de schema. Blend/loop/IK e frame > 0
+  ficam fora.
 - **Artefato:** um PNG por pass produzido em
   `artifacts/render/<scene_id>-<pass>-<hash16>.png`, onde `hash16` são
   os 16 primeiros hex do sha256 dos bytes do PNG — caminho

@@ -24,11 +24,12 @@
 //! decodificados para RGBA8 com tetos de pixels conferidos no header
 //! antes de alocar (fatia 2 da #135 e fatia 10 da #151; KTX2 segue
 //! plano de transcodificação). Skinning e animação TRS são importados
-//! na fatia 12 da #155.
+//! na fatia 12 da #155; morph targets e canal `weights` na fatia 14
+//! da #159.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
-//! em si, morph/`weights` (reprova explicitamente), primitivas não
-//! triangulares, accessors sparse e qualquer `extensionsRequired`.
+//! em si, morph de UV/cor, primitivas não triangulares, accessors
+//! sparse e qualquer `extensionsRequired`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +48,10 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 7;
+pub const IMPORTER_VERSION: u32 = 8;
+/// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
+/// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
+pub const MAX_MORPH_TARGETS: usize = 64;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -221,6 +225,25 @@ pub struct PbrMaterial {
     pub emissive_texture: Option<TextureRef>,
 }
 
+/// Morph target importado (`primitives[].targets[]`, fatia 14 da
+/// #159): deltas por vértice somados à base com peso. Só
+/// `POSITION`/`NORMAL`/`TANGENT` (VEC3 float; tangente morph é delta
+/// xyz, a handedness `w` vem da tangente base). Todos os targets de
+/// uma primitiva declaram o mesmo conjunto de atributos, e
+/// `NORMAL`/`TANGENT` morph exigem o atributo base correspondente.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MorphTarget {
+    /// Deltas `POSITION`, se declarados (contagem de `positions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions: Option<Vec<[f32; 3]>>,
+    /// Deltas `NORMAL`, se declarados (contagem de `positions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// Deltas xyz de `TANGENT`, se declarados (contagem de `positions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangents: Option<Vec<[f32; 3]>>,
+}
+
 /// Primitiva triangular importada. Índices sempre presentes (primitiva sem
 /// `indices` no glTF ganha a sequência `0..n`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +267,11 @@ pub struct Primitive {
     /// `WEIGHTS_0`: pesos correspondentes (soma ~1 por vértice).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights: Option<Vec<[f32; 4]>>,
+    /// Morph targets na ordem declarada (vazio sem morph; todas as
+    /// primitivas de uma mesh têm a mesma contagem, até
+    /// [`MAX_MORPH_TARGETS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 /// Malha importada (`meshes[]` do documento, na ordem declarada).
@@ -253,6 +281,10 @@ pub struct Mesh {
     pub name: Option<String>,
     /// Primitivas da malha (pelo menos uma).
     pub primitives: Vec<Primitive>,
+    /// Pesos morph default (`meshes[].weights`) materializados: uma
+    /// entrada por target (zeros sem declaração); vazio sem morph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub morph_weights: Vec<f32>,
 }
 
 /// Nó importado (`nodes[]`): transform local afim 3x4 (linhas),
@@ -282,6 +314,10 @@ pub struct Node {
     /// `true` se o transform veio de `matrix` (animação TRS não se aplica).
     #[serde(default)]
     pub has_matrix: bool,
+    /// Override de pesos morph (`nodes[].weights`): uma entrada por
+    /// target da mesh referenciada; `None` usa o default da mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph_weights: Option<Vec<f32>>,
 }
 
 fn default_rotation() -> [f64; 4] {
@@ -316,7 +352,7 @@ pub enum AnimationInterpolation {
     CubicSpline,
 }
 
-/// Propriedade animada de um nó (morph `weights` fora desta fatia).
+/// Propriedade animada de um nó.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnimationPath {
@@ -326,20 +362,29 @@ pub enum AnimationPath {
     Rotation,
     /// Escala do nó.
     Scale,
+    /// Pesos morph do nó (fatia 14 da #159).
+    Weights,
 }
 
 /// Sampler: tempos crescentes e valores (VEC3 ou VEC4 no 4º componente).
 /// Cubic spline guarda [in-tangent, valor, out-tangent] por keyframe.
+/// Sampler de canal `weights` guarda escalares em `scalar_values`
+/// (um por target e keyframe, 3x em cubic spline) e `values` vazio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimationSampler {
     /// Tempos em segundos, estritamente crescentes.
     pub times: Vec<f32>,
-    /// Valores por keyframe (3x em cubic spline).
+    /// Valores por keyframe (3x em cubic spline); vazio em `weights`.
     pub values: Vec<[f32; 4]>,
-    /// Componentes úteis por valor (3 ou 4).
+    /// Componentes úteis por valor (3 ou 4); em `weights`, o número
+    /// de targets (escalares por keyframe).
     pub components: usize,
     /// Interpolação declarada.
     pub interpolation: AnimationInterpolation,
+    /// Escalares do canal `weights` (targets × keyframes, 3x em
+    /// cubic spline); vazio nos canais TRS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scalar_values: Vec<f32>,
 }
 
 /// Canal: sampler aplicado a uma propriedade de um nó.
@@ -524,9 +569,9 @@ impl GltfImporter {
         let materials = decode_materials(&prepared.document);
         let textures = decode_textures(&prepared)?;
         let meshes = decode_meshes(&prepared)?;
-        let (nodes, scene_roots) = decode_nodes(&prepared.document);
+        let (nodes, scene_roots) = decode_nodes(&prepared, &meshes)?;
         let skins = decode_skins(&prepared)?;
-        let animations = decode_animations(&prepared)?;
+        let animations = decode_animations(&prepared, &meshes, &nodes)?;
         validate_skinning(&prepared, &meshes, &nodes, &skins)?;
         Ok(ImportedAsset {
             content_hash: prepared.content_hash,
@@ -1482,13 +1527,41 @@ fn node_transform(node: &Value) -> Option<[[f64; 4]; 3]> {
         .then_some(matrix)
 }
 
-fn decode_nodes(document: &Value) -> (Vec<Node>, Vec<usize>) {
+/// Número de morph targets de uma mesh (primitivas já validadas com
+/// a mesma contagem; 0 sem morph ou sem primitivas).
+fn mesh_morph_target_count(mesh: &Mesh) -> usize {
+    mesh.primitives
+        .first()
+        .map_or(0, |primitive| primitive.morph_targets.len())
+}
+
+/// Pesos morph declarados (`meshes[].weights`/`nodes[].weights`):
+/// array de números finitos (também finitos como `f32`).
+fn parse_morph_weights(value: &Value) -> Option<Vec<f32>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let weight = item.as_f64()?;
+            let weight32 = weight as f32;
+            (weight.is_finite() && weight32.is_finite()).then_some(weight32)
+        })
+        .collect()
+}
+
+fn decode_nodes(
+    prepared: &Prepared,
+    meshes: &[Mesh],
+) -> Result<(Vec<Node>, Vec<usize>), Vec<Diagnostic>> {
+    let document = &prepared.document;
     let Some(declared) = as_array(document, "nodes") else {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let nodes: Vec<Node> = declared
         .iter()
-        .map(|node| Node {
+        .enumerate()
+        .map(|(index, node)| Node {
             name: node.get("name").and_then(Value::as_str).map(str::to_string),
             mesh: node
                 .get("mesh")
@@ -1517,8 +1590,40 @@ fn decode_nodes(document: &Value) -> (Vec<Node>, Vec<usize>) {
             rotation: number_array::<4>(node.get("rotation")).unwrap_or([0.0, 0.0, 0.0, 1.0]),
             scale: number_array::<3>(node.get("scale")).unwrap_or([1.0; 3]),
             has_matrix: node.get("matrix").is_some(),
+            morph_weights: match node.get("weights") {
+                None => None,
+                Some(declared_weights) => {
+                    let target_count = node
+                        .get("mesh")
+                        .and_then(Value::as_u64)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| meshes.get(i))
+                        .map_or(0, mesh_morph_target_count);
+                    match parse_morph_weights(declared_weights) {
+                        Some(weights) if target_count > 0 && weights.len() == target_count => {
+                            Some(weights)
+                        }
+                        _ => {
+                            diagnostics.push(diag(
+                                "ASSET_INVALID_MORPH",
+                                &prepared.source_path,
+                                Some(format!("/nodes/{index}/weights")),
+                                format!(
+                                    "weights do nó exige mesh com morph targets e {target_count} pesos finitos"
+                                ),
+                                None,
+                            ));
+                            None
+                        }
+                    }
+                }
+            },
         })
         .collect();
+    if !diagnostics.is_empty() {
+        sort_diagnostics(&mut diagnostics);
+        return Err(diagnostics);
+    }
     let scene_index = document
         .get("scene")
         .and_then(Value::as_u64)
@@ -1548,7 +1653,7 @@ fn decode_nodes(document: &Value) -> (Vec<Node>, Vec<usize>) {
             (0..nodes.len()).filter(|i| !child[*i]).collect()
         }
     };
-    (nodes, roots)
+    Ok((nodes, roots))
 }
 
 /// Validação estrutural e de referências do documento inteiro.
@@ -1928,6 +2033,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 for (target_index, target) in targets.iter().enumerate() {
                                     if let Some(attributes) = target.as_object() {
                                         for (name, accessor) in attributes {
+                                            // Metadados do objeto, não atributos.
+                                            if matches!(name.as_str(), "extensions" | "extras") {
+                                                continue;
+                                            }
                                             check(
                                                 &mut out,
                                                 Some(accessor),
@@ -3034,9 +3143,45 @@ fn decode_meshes(prepared: &Prepared) -> Result<Vec<Mesh>, Vec<Diagnostic>> {
                 }
             }
         }
+        // Morph: todas as primitivas da mesh com o mesmo número de
+        // targets (os pesos são da mesh, não da primitiva).
+        let target_count = primitives
+            .first()
+            .map_or(0, |primitive| primitive.morph_targets.len());
+        if primitives
+            .iter()
+            .any(|primitive| primitive.morph_targets.len() != target_count)
+        {
+            diagnostics.push(diag(
+                "ASSET_INVALID_MORPH",
+                &prepared.source_path,
+                Some(format!("/meshes/{mesh_index}/primitives")),
+                "primitivas da mesh com números de morph targets divergentes".into(),
+                None,
+            ));
+        }
+        let morph_weights = match mesh.get("weights") {
+            None => vec![0.0; target_count],
+            Some(declared) => match parse_morph_weights(declared) {
+                Some(weights) if !weights.is_empty() && weights.len() == target_count => weights,
+                _ => {
+                    diagnostics.push(diag(
+                        "ASSET_INVALID_MORPH",
+                        &prepared.source_path,
+                        Some(format!("/meshes/{mesh_index}/weights")),
+                        format!(
+                            "weights da mesh exige {target_count} pesos finitos (um por morph target)"
+                        ),
+                        None,
+                    ));
+                    vec![0.0; target_count]
+                }
+            },
+        };
         meshes.push(Mesh {
             name: mesh.get("name").and_then(Value::as_str).map(str::to_string),
             primitives,
+            morph_weights,
         });
     }
     if diagnostics.is_empty() {
@@ -3334,6 +3479,14 @@ fn decode_primitive(
     }
 
     let (joints, weights) = decode_skin_attributes(prepared, primitive, pointer, positions.len())?;
+    let morph_targets = decode_morph_targets(
+        prepared,
+        primitive,
+        pointer,
+        positions.len(),
+        normals.is_some(),
+        tangents.is_some(),
+    )?;
     Ok(Primitive {
         positions,
         normals,
@@ -3346,7 +3499,179 @@ fn decode_primitive(
             .and_then(|i| usize::try_from(i).ok()),
         joints,
         weights,
+        morph_targets,
     })
+}
+
+/// Morph targets da primitiva (fatia 14 da #159), fail-closed:
+/// `targets` array até [`MAX_MORPH_TARGETS`], cada target objeto
+/// não-vazio só com `POSITION`/`NORMAL`/`TANGENT` (mesmo conjunto em
+/// todos), deltas VEC3 float com a contagem de vértices e finitos;
+/// `NORMAL`/`TANGENT` morph exigem o atributo base correspondente.
+fn decode_morph_targets(
+    prepared: &Prepared,
+    primitive: &Value,
+    pointer: &str,
+    vertex_count: usize,
+    has_normals: bool,
+    has_tangents: bool,
+) -> Result<Vec<MorphTarget>, Vec<Diagnostic>> {
+    let invalid = |code: &str, at: String, message: String| {
+        vec![diag(code, &prepared.source_path, Some(at), message, None)]
+    };
+    let Some(declared) = primitive.get("targets") else {
+        return Ok(Vec::new());
+    };
+    let Some(declared) = declared.as_array() else {
+        return Err(invalid(
+            "ASSET_INVALID_MORPH",
+            format!("{pointer}/targets"),
+            "targets deve ser um array de objetos de atributos".into(),
+        ));
+    };
+    if declared.is_empty() {
+        return Err(invalid(
+            "ASSET_INVALID_MORPH",
+            format!("{pointer}/targets"),
+            "targets declarado vazio".into(),
+        ));
+    }
+    if declared.len() > MAX_MORPH_TARGETS {
+        return Err(invalid(
+            "ASSET_LIMIT_EXCEEDED",
+            format!("{pointer}/targets"),
+            format!(
+                "primitiva com {} morph targets excede o teto de {MAX_MORPH_TARGETS}",
+                declared.len()
+            ),
+        ));
+    }
+    let mut targets = Vec::with_capacity(declared.len());
+    let mut attribute_set: Option<BTreeSet<&str>> = None;
+    for (target_index, target) in declared.iter().enumerate() {
+        let target_pointer = format!("{pointer}/targets/{target_index}");
+        let Some(attributes) = target.as_object() else {
+            return Err(invalid(
+                "ASSET_INVALID_MORPH",
+                target_pointer,
+                "morph target deve ser um objeto de atributos".into(),
+            ));
+        };
+        if attributes.is_empty() {
+            return Err(invalid(
+                "ASSET_INVALID_MORPH",
+                target_pointer,
+                "morph target sem atributos".into(),
+            ));
+        }
+        for name in attributes.keys() {
+            // `extensions`/`extras` são metadados do objeto glTF, não
+            // atributos (extensão requerida já reprova no documento).
+            if matches!(name.as_str(), "extensions" | "extras") {
+                continue;
+            }
+            if !matches!(name.as_str(), "POSITION" | "NORMAL" | "TANGENT") {
+                return Err(invalid(
+                    "ASSET_INVALID_MORPH",
+                    format!("{target_pointer}/{name}"),
+                    format!("atributo morph {name} não suportado; apenas POSITION/NORMAL/TANGENT"),
+                ));
+            }
+        }
+        let names: BTreeSet<&str> = attributes
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !matches!(*name, "extensions" | "extras"))
+            .collect();
+        if names.is_empty() {
+            return Err(invalid(
+                "ASSET_INVALID_MORPH",
+                target_pointer,
+                "morph target sem atributos".into(),
+            ));
+        }
+        match &attribute_set {
+            None => attribute_set = Some(names),
+            Some(expected) if *expected != names => {
+                return Err(invalid(
+                    "ASSET_INVALID_MORPH",
+                    target_pointer,
+                    "morph targets da primitiva com conjuntos de atributos divergentes".into(),
+                ));
+            }
+            _ => {}
+        }
+        if attributes.contains_key("NORMAL") && !has_normals {
+            return Err(invalid(
+                "ASSET_INVALID_MORPH",
+                format!("{target_pointer}/NORMAL"),
+                "delta NORMAL sem atributo NORMAL base na primitiva".into(),
+            ));
+        }
+        if attributes.contains_key("TANGENT") && !has_tangents {
+            return Err(invalid(
+                "ASSET_INVALID_MORPH",
+                format!("{target_pointer}/TANGENT"),
+                "delta TANGENT sem atributo TANGENT base na primitiva".into(),
+            ));
+        }
+        let decode_delta = |name: &str| -> Result<Option<Vec<[f32; 3]>>, Vec<Diagnostic>> {
+            let Some(accessor) = attributes.get(name) else {
+                return Ok(None);
+            };
+            let accessor_index = accessor
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| {
+                    invalid(
+                        "ASSET_INVALID_MORPH",
+                        format!("{target_pointer}/{name}"),
+                        "delta morph sem accessor válido".into(),
+                    )
+                })?;
+            if !matches!(
+                accessor_shape(prepared, accessor_index),
+                Some(("VEC3", 5126, false))
+            ) {
+                return Err(invalid(
+                    "ASSET_INVALID_MORPH",
+                    format!("{target_pointer}/{name}"),
+                    format!("delta {name} deve ser VEC3 float (componentType 5126)"),
+                ));
+            }
+            let raw = read_accessor_f32(
+                prepared,
+                accessor_index,
+                &format!("{target_pointer}/{name}"),
+            )?;
+            if raw.len() != vertex_count || raw.iter().any(|v| v.len() != 3) {
+                return Err(invalid(
+                    "ASSET_INVALID_MORPH",
+                    format!("{target_pointer}/{name}"),
+                    format!("delta {name} deve ter a contagem de vértices ({vertex_count})"),
+                ));
+            }
+            let mut deltas = Vec::with_capacity(raw.len());
+            for value in &raw {
+                let delta = [value[0], value[1], value[2]];
+                if !delta.iter().all(|c| c.is_finite()) {
+                    return Err(invalid(
+                        "ASSET_INVALID_MORPH",
+                        format!("{target_pointer}/{name}"),
+                        format!("delta {name} não finito (NaN/infinito)"),
+                    ));
+                }
+                deltas.push(delta);
+            }
+            Ok(Some(deltas))
+        };
+        targets.push(MorphTarget {
+            positions: decode_delta("POSITION")?,
+            normals: decode_delta("NORMAL")?,
+            tangents: decode_delta("TANGENT")?,
+        });
+    }
+    Ok(targets)
 }
 
 type SkinAttributes = (Option<Vec<[u16; 4]>>, Option<Vec<[f32; 4]>>);
@@ -3695,7 +4020,11 @@ fn validate_skinning(
     }
 }
 
-fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnostic>> {
+fn decode_animations(
+    prepared: &Prepared,
+    meshes: &[Mesh],
+    decoded_nodes: &[Node],
+) -> Result<Vec<Animation>, Vec<Diagnostic>> {
     let invalid = |at: String, message: String| {
         vec![diag(
             "ASSET_INVALID_ANIMATION",
@@ -3738,7 +4067,10 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
         let mut channels = Vec::new();
         // glTF exige no máximo um canal por par (node, path) em cada animação.
         let mut channel_targets: Vec<(usize, AnimationPath)> = Vec::new();
-        let mut sampler_components: Vec<Option<usize>> = vec![None; declared_samplers.len()];
+        // Tipo do sampler: (é weights, componentes/targets por keyframe).
+        // Compartilhar só entre canais do mesmo tipo e contagem — um
+        // sampler TRS de 3 componentes não serve a 3 targets morph.
+        let mut sampler_kinds: Vec<Option<(bool, usize)>> = vec![None; declared_samplers.len()];
         for (ci, channel) in declared_channels.iter().enumerate() {
             let cp = format!("{pointer}/channels/{ci}");
             let sampler = channel
@@ -3752,24 +4084,6 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
             let target = channel
                 .get("target")
                 .ok_or_else(|| invalid(format!("{cp}/target"), "canal sem target".into()))?;
-            let path_name = target.get("path").and_then(Value::as_str).unwrap_or("");
-            let (path, components) = match path_name {
-                "translation" => (AnimationPath::Translation, 3),
-                "rotation" => (AnimationPath::Rotation, 4),
-                "scale" => (AnimationPath::Scale, 3),
-                "weights" => {
-                    return Err(invalid(
-                        format!("{cp}/target/path"),
-                        "canal weights (morph) não suportado nesta fatia".into(),
-                    ))
-                }
-                _ => {
-                    return Err(invalid(
-                        format!("{cp}/target/path"),
-                        format!("path de animação desconhecido: {path_name}"),
-                    ))
-                }
-            };
             let node = target
                 .get("node")
                 .and_then(Value::as_u64)
@@ -3781,6 +4095,33 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                         "nó alvo ausente/fora de nodes[]".into(),
                     )
                 })?;
+            let path_name = target.get("path").and_then(Value::as_str).unwrap_or("");
+            let (path, kind) = match path_name {
+                "translation" => (AnimationPath::Translation, (false, 3)),
+                "rotation" => (AnimationPath::Rotation, (false, 4)),
+                "scale" => (AnimationPath::Scale, (false, 3)),
+                "weights" => {
+                    // Alvo: nó com mesh morph; componentes = targets.
+                    let target_count = decoded_nodes
+                        .get(node)
+                        .and_then(|decoded| decoded.mesh)
+                        .and_then(|mesh| meshes.get(mesh))
+                        .map_or(0, mesh_morph_target_count);
+                    if target_count == 0 {
+                        return Err(invalid(
+                            format!("{cp}/target/node"),
+                            "canal weights exige nó com mesh com morph targets".into(),
+                        ));
+                    }
+                    (AnimationPath::Weights, (true, target_count))
+                }
+                _ => {
+                    return Err(invalid(
+                        format!("{cp}/target/path"),
+                        format!("path de animação desconhecido: {path_name}"),
+                    ))
+                }
+            };
             if channel_targets.contains(&(node, path)) {
                 return Err(invalid(
                     format!("{cp}/target"),
@@ -3788,15 +4129,16 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                 ));
             }
             channel_targets.push((node, path));
-            if nodes[node].get("matrix").is_some() {
+            // `matrix` só bloqueia TRS; pesos morph são independentes.
+            if path != AnimationPath::Weights && nodes[node].get("matrix").is_some() {
                 return Err(invalid(
                     format!("{cp}/target/node"),
                     "animação TRS em nó com matrix".into(),
                 ));
             }
-            match sampler_components[sampler] {
-                None => sampler_components[sampler] = Some(components),
-                Some(existing) if existing != components => {
+            match sampler_kinds[sampler] {
+                None => sampler_kinds[sampler] = Some(kind),
+                Some(existing) if existing != kind => {
                     return Err(invalid(
                         format!("{cp}/sampler"),
                         "sampler compartilhado entre paths incompatíveis".into(),
@@ -3813,8 +4155,8 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
         let mut samplers = Vec::new();
         for (si, sampler) in declared_samplers.iter().enumerate() {
             let sp = format!("{pointer}/samplers/{si}");
-            let components = sampler_components[si]
-                .ok_or_else(|| invalid(sp.clone(), "sampler sem canal".into()))?;
+            let (is_weights, components) =
+                sampler_kinds[si].ok_or_else(|| invalid(sp.clone(), "sampler sem canal".into()))?;
             let interpolation = match sampler
                 .get("interpolation")
                 .and_then(Value::as_str)
@@ -3849,7 +4191,14 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                     "input deve ser SCALAR float".into(),
                 ));
             }
-            let expected_type = if components == 3 { "VEC3" } else { "VEC4" };
+            // weights: SCALAR float, um por target/keyframe (3x cubic).
+            let expected_type = if is_weights {
+                "SCALAR"
+            } else if components == 3 {
+                "VEC3"
+            } else {
+                "VEC4"
+            };
             if accessor_shape(prepared, output).map(|shape| (shape.0, shape.1, shape.2))
                 != Some((expected_type, 5126, false))
             {
@@ -3870,10 +4219,15 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                 ));
             }
             let raw_values = read_accessor_f32(prepared, output, &format!("{sp}/output"))?;
-            let expected = if interpolation == AnimationInterpolation::CubicSpline {
+            let keyframes = if interpolation == AnimationInterpolation::CubicSpline {
                 times.len() * 3
             } else {
                 times.len()
+            };
+            let expected = if is_weights {
+                keyframes * components
+            } else {
+                keyframes
             };
             if raw_values.len() != expected {
                 return Err(invalid(
@@ -3885,9 +4239,14 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                 ));
             }
             let mut values = Vec::new();
+            let mut scalar_values = Vec::new();
             for (vi, value) in raw_values.iter().enumerate() {
                 if !value.iter().all(|c| c.is_finite()) {
                     return Err(invalid(format!("{sp}/output"), "valor não-finito".into()));
+                }
+                if is_weights {
+                    scalar_values.push(value[0]);
+                    continue;
                 }
                 let mut out = [0.0f32; 4];
                 out[..components].copy_from_slice(&value[..components]);
@@ -3909,6 +4268,7 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                 values,
                 components,
                 interpolation,
+                scalar_values,
             });
         }
         animations.push(Animation {

@@ -4,8 +4,8 @@
 use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
 use engine_assets::{
     AlphaMode, Animation, AnimationChannel, AnimationInterpolation, AnimationPath,
-    AnimationSampler, DecodedImage, FilterMode, ImportedAsset, Mesh, Node, PbrMaterial, Primitive,
-    Sampler, Skin, Texture, TextureImage, TextureRef, WrapMode,
+    AnimationSampler, DecodedImage, FilterMode, ImportedAsset, Mesh, MorphTarget, Node,
+    PbrMaterial, Primitive, Sampler, Skin, Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
     render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
@@ -69,7 +69,9 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
                 material: Some(0),
                 joints: None,
                 weights: None,
+                morph_targets: vec![],
             }],
+            morph_weights: vec![],
         }],
         materials: vec![material],
         ktx2_textures: vec![],
@@ -1359,6 +1361,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     // Pai desloca +0.5; filho mesh em -0.5 volta ao centro.
     asset.nodes = vec![node(None, vec![1], 0.5), node(Some(0), vec![], -0.5)];
@@ -1419,6 +1422,7 @@ fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     asset.nodes = vec![
         node(Some(0), vec![]),
@@ -1446,6 +1450,7 @@ fn nos_gltf_invalidos_falham_isoladamente() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
@@ -1526,6 +1531,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
             has_matrix: false,
+            morph_weights: None,
         }];
         asset.scene_roots = vec![0];
         asset
@@ -1549,6 +1555,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
             has_matrix: false,
+            morph_weights: None,
         },
         Node {
             name: None,
@@ -1564,6 +1571,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
             has_matrix: false,
+            morph_weights: None,
         },
     ];
     asset.scene_roots = vec![0];
@@ -1775,6 +1783,7 @@ fn skinning_e_animacao_movimentam_frame() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     asset.nodes = vec![node(Some(0), Some(0), 0.0), node(None, None, 0.5)];
     asset.scene_roots = vec![0, 1];
@@ -1793,6 +1802,7 @@ fn skinning_e_animacao_movimentam_frame() {
         values,
         components: 3,
         interpolation,
+        scalar_values: vec![],
     };
     asset.animations = vec![
         Animation {
@@ -1913,6 +1923,7 @@ fn animacao_rotacao_e_escala_e_invalidos() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     asset.nodes = vec![node(None, vec![1]), node(Some(0), vec![])];
     asset.scene_roots = vec![0];
@@ -1929,6 +1940,7 @@ fn animacao_rotacao_e_escala_e_invalidos() {
                 times: vec![0.0, 1.0],
                 components: 4,
                 interpolation: AnimationInterpolation::Linear,
+                scalar_values: vec![],
                 values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, half, half]],
             }],
         },
@@ -1943,6 +1955,7 @@ fn animacao_rotacao_e_escala_e_invalidos() {
                 times: vec![0.0, 1.0],
                 components: 3,
                 interpolation: AnimationInterpolation::Linear,
+                scalar_values: vec![],
                 values: vec![[1.0, 1.0, 1.0, 0.0], [0.2, 0.2, 1.0, 0.0]],
             }],
         },
@@ -1957,6 +1970,7 @@ fn animacao_rotacao_e_escala_e_invalidos() {
                 times: vec![0.0, 1.0],
                 components: 4,
                 interpolation: AnimationInterpolation::Step,
+                scalar_values: vec![],
                 // Não-unitário construído direto: normaliza no uso.
                 values: vec![[0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 2.0]],
             }],
@@ -2045,6 +2059,7 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
             has_matrix: false,
+            morph_weights: None,
         };
         asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
         asset.scene_roots = vec![0, 1];
@@ -2069,6 +2084,7 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
                 times: vec![0.0, 1.0],
                 components: 3,
                 interpolation: AnimationInterpolation::Linear,
+                scalar_values: vec![],
                 values: vec![[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
             }],
         }];
@@ -2145,6 +2161,7 @@ fn skinning_blend_duas_juntas_e_cubic_rotacao() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     asset.nodes = vec![
         node(Some(0), Some(0), 0.0),
@@ -2175,6 +2192,7 @@ fn skinning_blend_duas_juntas_e_cubic_rotacao() {
             times: vec![0.0, 1.0],
             components: 4,
             interpolation: AnimationInterpolation::CubicSpline,
+            scalar_values: vec![],
             values: vec![
                 [0.0, 0.0, 0.0, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
@@ -2227,6 +2245,7 @@ fn amostragem_ramos_restantes() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
     asset.scene_roots = vec![0, 1];
@@ -2252,6 +2271,7 @@ fn amostragem_ramos_restantes() {
             times: vec![0.0, 1.0],
             components,
             interpolation,
+            scalar_values: vec![],
             values,
         }],
     };
@@ -2325,6 +2345,7 @@ fn skinning_matriz_misturada_singular_reprova() {
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0; 3],
         has_matrix: false,
+        morph_weights: None,
     };
     asset.nodes = vec![
         node(Some(0), Some(0), identity),
@@ -2348,4 +2369,359 @@ fn skinning_matriz_misturada_singular_reprova() {
         matches!(result, Err(MeshRenderError::InvalidDraw { index: 0, ref reason }) if reason.contains("misturada")),
         "resultado inesperado: {result:?}"
     );
+}
+
+/// Asset morph (fatia 14 da #159): quad com 1 target que desloca
+/// +0.5 em x (e inclina normal/tangente), peso default 1 no mesh,
+/// nó sem override.
+fn morph_asset() -> ImportedAsset {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let prim = &mut asset.meshes[0].primitives[0];
+    prim.tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    prim.tex_coords = Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    prim.morph_targets = vec![MorphTarget {
+        positions: Some(vec![[0.5, 0.0, 0.0]; 4]),
+        normals: Some(vec![[1.0, 0.0, 0.0]; 4]),
+        tangents: Some(vec![[0.0, 1.0, 0.0]; 4]),
+    }];
+    asset.meshes[0].morph_weights = vec![1.0];
+    asset.nodes = vec![Node {
+        name: None,
+        mesh: Some(0),
+        children: vec![],
+        transform: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        skin: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+        morph_weights: None,
+    }];
+    asset.scene_roots = vec![0];
+    asset
+}
+
+fn render_asset(
+    asset: &ImportedAsset,
+    animation: Option<MeshAnimation>,
+) -> Result<engine_render::MeshRender, MeshRenderError> {
+    render_meshes_ortho(
+        &[MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+            animation,
+        }],
+        view(),
+    )
+}
+
+fn pixel(frame: &engine_render::Rgba8Frame, col: usize, row: usize) -> [u8; 4] {
+    let i = ((row * 32) + col) * 4;
+    frame.pixels[i..i + 4]
+        .try_into()
+        .unwrap_or_else(|_| std::process::abort())
+}
+
+#[test]
+fn morph_default_e_override_deformam_frame() {
+    // Peso default 1: quad vai de x∈[-0.5,0.5] para x∈[0,1].
+    let asset = morph_asset();
+    let shifted = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(pixel(&shifted.frame, 10, 16), [16, 24, 40, 255]);
+    assert!(pixel(&shifted.frame, 26, 16)[0] > 100);
+    assert_eq!(
+        shifted,
+        render_asset(&asset, None).unwrap_or_else(|_| std::process::abort()),
+        "frame morph determinístico"
+    );
+    // Override do nó com peso 0: frame legado byte a byte.
+    let mut asset = morph_asset();
+    asset.nodes[0].morph_weights = Some(vec![0.0]);
+    let rest = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    let mut legacy = morph_asset();
+    legacy.meshes[0].primitives[0].morph_targets = vec![];
+    legacy.meshes[0].morph_weights = vec![];
+    assert_eq!(
+        rest.frame,
+        render_asset(&legacy, None)
+            .unwrap_or_else(|_| std::process::abort())
+            .frame
+    );
+    // Override 2: quad em x∈[0.5,1.5].
+    asset.nodes[0].morph_weights = Some(vec![2.0]);
+    let double = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(pixel(&double.frame, 20, 16), [16, 24, 40, 255]);
+    assert!(pixel(&double.frame, 30, 16)[0] > 100);
+    // Legado sem nós: default da mesh também deforma.
+    let mut asset = morph_asset();
+    asset.nodes = vec![];
+    asset.scene_roots = vec![];
+    let legacy_shifted = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    assert!(pixel(&legacy_shifted.frame, 26, 16)[0] > 100);
+    assert_eq!(pixel(&legacy_shifted.frame, 10, 16), [16, 24, 40, 255]);
+}
+
+#[test]
+fn morph_animacao_weights_step_linear_cubic() {
+    let mut asset = morph_asset();
+    asset.nodes[0].morph_weights = Some(vec![0.0]);
+    let weights_animation = |interpolation, scalar_values| Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            sampler: 0,
+            node: 0,
+            path: AnimationPath::Weights,
+        }],
+        samplers: vec![AnimationSampler {
+            times: vec![0.0, 1.0],
+            values: vec![],
+            components: 1,
+            interpolation,
+            scalar_values,
+        }],
+    };
+    asset.animations = vec![
+        weights_animation(AnimationInterpolation::Linear, vec![0.0, 1.0]),
+        weights_animation(AnimationInterpolation::Step, vec![0.0, 1.0]),
+        // Cubic [in, valor, out] por keyframe: t=0.5 => peso 0.5.
+        weights_animation(
+            AnimationInterpolation::CubicSpline,
+            vec![0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+        ),
+    ];
+    let at = |index, time_seconds| {
+        render_asset(
+            &asset,
+            Some(MeshAnimation {
+                index,
+                time_seconds,
+            }),
+        )
+        .unwrap_or_else(|_| std::process::abort())
+    };
+    // Sem animação: override 0 mantém repouso.
+    let rest = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    assert!(pixel(&rest.frame, 10, 16)[0] > 100);
+    // Linear e cubic em t=0.5: peso 0.5, quad em x∈[-0.25,0.75].
+    let linear_half = at(0, 0.5);
+    assert_eq!(pixel(&linear_half.frame, 10, 16), [16, 24, 40, 255]);
+    assert!(pixel(&linear_half.frame, 14, 16)[0] > 100);
+    assert_eq!(at(2, 0.5).frame, linear_half.frame);
+    // Step mantém o keyframe inicial até t=1 (clamp no fim).
+    assert_eq!(at(1, 0.5).frame, rest.frame);
+    let full = at(1, 99.0);
+    assert_eq!(pixel(&full.frame, 10, 16), [16, 24, 40, 255]);
+    assert!(pixel(&full.frame, 26, 16)[0] > 100);
+    assert_eq!(at(0, 1.0).frame, full.frame);
+    // Nó com matrix: canal weights aplica sem recalcular TRS.
+    asset.nodes[0].has_matrix = true;
+    let matrix_full = render_asset(
+        &asset,
+        Some(MeshAnimation {
+            index: 0,
+            time_seconds: 1.0,
+        }),
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(matrix_full.frame, full.frame);
+}
+
+#[test]
+fn morph_normal_e_tangente_renormalizados() {
+    // Só delta de normal: [0,0,1] + [1,0,-1] => [1,0,0] renormalizada.
+    let mut asset = morph_asset();
+    asset.meshes[0].primitives[0].morph_targets = vec![MorphTarget {
+        positions: None,
+        normals: Some(vec![[1.0, 0.0, -1.0]; 4]),
+        tangents: None,
+    }];
+    let tilted = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    asset.meshes[0].morph_weights = vec![0.0];
+    let rest = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(tilted.frame, rest.frame);
+    assert_eq!(tilted.triangles_drawn, rest.triangles_drawn);
+    // Só delta de tangente com normal map: [1,0,0] + [-1,1,0] => [0,1,0].
+    let mut asset = morph_asset();
+    asset.meshes[0].primitives[0].morph_targets = vec![MorphTarget {
+        positions: None,
+        normals: None,
+        tangents: Some(vec![[-1.0, 1.0, 0.0]; 4]),
+    }];
+    asset.materials[0].normal_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: Some(1.0),
+        strength: None,
+    });
+    asset.textures = vec![Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 128, 255, 255],
+        }),
+    }];
+    let rotated = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    asset.meshes[0].morph_weights = vec![0.0];
+    let rest = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(rotated.frame, rest.frame);
+    assert!(rotated.warnings.is_empty(), "{:?}", rotated.warnings);
+}
+
+#[test]
+fn morph_antes_do_skinning() {
+    // Junta rotaciona 90° em z: delta morph +x local vira +y no
+    // mundo se aplicado antes do skinning (não +x depois dele).
+    let mut asset = morph_asset();
+    let prim = &mut asset.meshes[0].primitives[0];
+    prim.joints = Some(vec![[0, 0, 0, 0]; 4]);
+    prim.weights = Some(vec![[1.0, 0.0, 0.0, 0.0]; 4]);
+    asset.nodes[0].skin = Some(0);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    asset.nodes.push(Node {
+        name: None,
+        mesh: None,
+        children: vec![],
+        transform: [
+            [0.0, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        skin: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, half, half],
+        scale: [1.0; 3],
+        has_matrix: false,
+        morph_weights: None,
+    });
+    asset.scene_roots = vec![0, 1];
+    asset.skins = vec![Skin {
+        name: None,
+        joints: vec![1],
+        skeleton: Some(1),
+        inverse_bind_matrices: vec![[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]],
+    }];
+    let out = render_asset(&asset, None).unwrap_or_else(|_| std::process::abort());
+    // Quad deformado em y∈[0,1], x∈[-0.5,0.5]: linha 6 (y≈0.59) cheia,
+    // coluna 26 (x≈0.66) vazia — morph depois do skinning encheria x.
+    assert!(
+        pixel(&out.frame, 16, 6)[0] > 100,
+        "{:?}",
+        pixel(&out.frame, 16, 6)
+    );
+    assert_eq!(pixel(&out.frame, 26, 16), [16, 24, 40, 255]);
+    assert_eq!(pixel(&out.frame, 16, 26), [16, 24, 40, 255]);
+}
+
+#[test]
+fn morph_direto_invalido_reprova_sem_panic() {
+    type Mutate = Box<dyn Fn(&mut ImportedAsset)>;
+    let cases: Vec<Mutate> = vec![
+        Box::new(|a| a.meshes[0].morph_weights = vec![1.0, 2.0]),
+        Box::new(|a| a.meshes[0].morph_weights = vec![f32::NAN]),
+        Box::new(|a| a.nodes[0].morph_weights = Some(vec![])),
+        Box::new(|a| a.nodes[0].morph_weights = Some(vec![f32::INFINITY])),
+        Box::new(|a| {
+            a.meshes[0].primitives[0].morph_targets[0].positions = Some(vec![[0.5, 0.0, 0.0]; 3]);
+        }),
+        Box::new(|a| {
+            a.meshes[0].primitives[0].morph_targets[0].positions =
+                Some(vec![[f32::NAN, 0.0, 0.0]; 4]);
+        }),
+        Box::new(|a| {
+            a.meshes[0].primitives[0].morph_targets[0] = MorphTarget {
+                positions: None,
+                normals: None,
+                tangents: None,
+            };
+        }),
+        // Segundo target com conjunto de atributos divergente.
+        Box::new(|a| {
+            a.meshes[0].primitives[0].morph_targets.push(MorphTarget {
+                positions: Some(vec![[0.0; 3]; 4]),
+                normals: None,
+                tangents: None,
+            });
+            a.meshes[0].morph_weights = vec![1.0, 0.0];
+        }),
+        // Delta NORMAL sem normal base.
+        Box::new(|a| a.meshes[0].primitives[0].normals = None),
+        // Acima do teto de targets.
+        Box::new(|a| {
+            let target = a.meshes[0].primitives[0].morph_targets[0].clone();
+            a.meshes[0].primitives[0].morph_targets = vec![target; 65];
+            a.meshes[0].morph_weights = vec![0.0; 65];
+        }),
+    ];
+    for mutate in cases {
+        let mut asset = morph_asset();
+        mutate(&mut asset);
+        assert!(render_asset(&asset, None).is_err());
+    }
+    // Canal weights incompatível construído direto.
+    let weights_animation = |components, values, scalar_values| Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            sampler: 0,
+            node: 0,
+            path: AnimationPath::Weights,
+        }],
+        samplers: vec![AnimationSampler {
+            times: vec![0.0, 1.0],
+            values,
+            components,
+            interpolation: AnimationInterpolation::Linear,
+            scalar_values,
+        }],
+    };
+    for animation in [
+        weights_animation(2, vec![], vec![0.0, 0.0, 1.0, 1.0]),
+        weights_animation(1, vec![], vec![0.0]),
+        weights_animation(1, vec![[0.0; 4], [1.0, 0.0, 0.0, 0.0]], vec![0.0, 1.0]),
+        weights_animation(1, vec![], vec![0.0, f32::NAN]),
+    ] {
+        let mut asset = morph_asset();
+        asset.animations = vec![animation];
+        assert!(render_asset(
+            &asset,
+            Some(MeshAnimation {
+                index: 0,
+                time_seconds: 0.5
+            })
+        )
+        .is_err());
+    }
+    // Canal duplicado e canal para nó sem morph.
+    let mut asset = morph_asset();
+    let mut animation = weights_animation(1, vec![], vec![0.0, 1.0]);
+    animation.channels.push(animation.channels[0]);
+    asset.animations = vec![animation];
+    assert!(render_asset(
+        &asset,
+        Some(MeshAnimation {
+            index: 0,
+            time_seconds: 0.5
+        })
+    )
+    .is_err());
+    let mut asset = morph_asset();
+    asset.meshes[0].primitives[0].morph_targets = vec![];
+    asset.meshes[0].morph_weights = vec![];
+    asset.animations = vec![weights_animation(1, vec![], vec![0.0, 1.0])];
+    assert!(render_asset(
+        &asset,
+        Some(MeshAnimation {
+            index: 0,
+            time_seconds: 0.5
+        })
+    )
+    .is_err());
 }

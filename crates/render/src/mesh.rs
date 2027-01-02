@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use engine_assets::{
     AlphaMode, AnimationInterpolation, AnimationPath, DecodedImage, FilterMode, ImportedAsset,
-    PbrMaterial, Sampler, TextureImage, TextureRef, WrapMode,
+    PbrMaterial, Sampler, TextureImage, TextureRef, WrapMode, MAX_MORPH_TARGETS,
 };
 use engine_scene::AffineTransform;
 
@@ -232,9 +232,6 @@ fn rotate(q: [f64; 4], v: V3) -> V3 {
     add(v, scale(cross(u, add(cross(u, v), scale(v, w))), 2.0))
 }
 
-fn transform_point(t: &AffineTransform, p: [f32; 3]) -> V3 {
-    t.transform_point(p.map(f64::from))
-}
 fn transform_normal(t: &AffineTransform, n: [f32; 3]) -> V3 {
     normalize(t.transform_normal(n.map(f64::from))).unwrap_or([0.0, 0.0, 1.0])
 }
@@ -245,11 +242,34 @@ fn to_camera(camera_position: V3, inv_rotation: [f64; 4], p: V3) -> V3 {
 }
 
 /// Instância resolvida: mesh + transform de mundo + matrizes de junta
-/// (vazias sem skin).
+/// (vazias sem skin) + pesos morph resolvidos (default da mesh,
+/// override do nó ou canal `weights` amostrado; fatia 14 da #159).
 struct Instance {
     mesh: usize,
     transform: AffineTransform,
     joint_matrices: Vec<AffineTransform>,
+    morph_weights: Vec<f64>,
+}
+
+/// Número de morph targets da mesh (0 sem morph/sem primitivas;
+/// consistência entre primitivas é validada em `validate_draw`).
+fn mesh_morph_target_count(asset: &ImportedAsset, mesh: usize) -> usize {
+    asset
+        .meshes
+        .get(mesh)
+        .and_then(|mesh| mesh.primitives.first())
+        .map_or(0, |primitive| primitive.morph_targets.len())
+}
+
+/// Pesos morph default da mesh como `f64` (zeros sem declaração).
+fn default_morph_weights(asset: &ImportedAsset, mesh: usize) -> Vec<f64> {
+    let count = mesh_morph_target_count(asset, mesh);
+    match asset.meshes.get(mesh) {
+        Some(mesh) if mesh.morph_weights.len() == count => {
+            mesh.morph_weights.iter().map(|w| f64::from(*w)).collect()
+        }
+        _ => vec![0.0; count],
+    }
 }
 
 fn trs_affine(
@@ -407,6 +427,77 @@ fn sample_sampler(
     }
 }
 
+/// Amostra um sampler `weights` no tempo (clamp nas pontas): um
+/// escalar por target/keyframe (3x em cubic spline, Hermite por
+/// escalar). `None` = dados inválidos para `target_count` targets.
+fn sample_weights_sampler(
+    sampler: &engine_assets::AnimationSampler,
+    time: f64,
+    target_count: usize,
+) -> Option<Vec<f64>> {
+    if target_count == 0
+        || sampler.components != target_count
+        || !sampler.values.is_empty()
+        || sampler.times.is_empty()
+        || sampler.times.iter().any(|t| !t.is_finite() || *t < 0.0)
+        || sampler.times.windows(2).any(|w| w[1] <= w[0])
+        || sampler.scalar_values.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let cubic = sampler.interpolation == AnimationInterpolation::CubicSpline;
+    let expected = sampler.times.len() * target_count * if cubic { 3 } else { 1 };
+    if sampler.scalar_values.len() != expected {
+        return None;
+    }
+    let value_at = |key: usize| -> Vec<f64> {
+        let start = if cubic {
+            (key * 3 + 1) * target_count
+        } else {
+            key * target_count
+        };
+        sampler.scalar_values[start..start + target_count]
+            .iter()
+            .map(|v| f64::from(*v))
+            .collect()
+    };
+    if time <= f64::from(sampler.times[0]) {
+        return Some(value_at(0));
+    }
+    let last = sampler.times.len() - 1;
+    if time >= f64::from(sampler.times[last]) {
+        return Some(value_at(last));
+    }
+    let upper = sampler.times.partition_point(|t| f64::from(*t) <= time);
+    let (i0, i1) = (upper - 1, upper);
+    let (t0, t1) = (f64::from(sampler.times[i0]), f64::from(sampler.times[i1]));
+    let t = (time - t0) / (t1 - t0);
+    match sampler.interpolation {
+        AnimationInterpolation::Step => Some(value_at(i0)),
+        AnimationInterpolation::Linear => {
+            let (a, b) = (value_at(i0), value_at(i1));
+            Some(a.iter().zip(&b).map(|(a, b)| a + t * (b - a)).collect())
+        }
+        AnimationInterpolation::CubicSpline => {
+            let dt = t1 - t0;
+            let (t2, t3) = (t * t, t * t * t);
+            let scalar = |key: usize, slot: usize, target: usize| {
+                f64::from(sampler.scalar_values[(key * 3 + slot) * target_count + target])
+            };
+            Some(
+                (0..target_count)
+                    .map(|target| {
+                        (2.0 * t3 - 3.0 * t2 + 1.0) * scalar(i0, 1, target)
+                            + (t3 - 2.0 * t2 + t) * dt * scalar(i0, 2, target)
+                            + (-2.0 * t3 + 3.0 * t2) * scalar(i1, 1, target)
+                            + (t3 - t2) * dt * scalar(i1, 0, target)
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
 /// Instâncias do draw com pose (animação opcional) e skinning resolvidos.
 /// Sem nós: legado (todas as meshes, sem skin/animação — declarar
 /// animação sem nós reprova). Grafo/skin/animação inválidos reprovam.
@@ -428,6 +519,7 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
                 mesh,
                 transform: draw.transform,
                 joint_matrices: Vec::new(),
+                morph_weights: default_morph_weights(asset, mesh),
             })
             .collect());
     }
@@ -445,6 +537,17 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
         }
         if node.skin.is_some_and(|s| s >= asset.skins.len()) {
             return Err(invalid("skin de nó fora da lista"));
+        }
+        if let Some(weights) = &node.morph_weights {
+            let target_count = node
+                .mesh
+                .map_or(0, |mesh| mesh_morph_target_count(asset, mesh));
+            if target_count == 0
+                || weights.len() != target_count
+                || weights.iter().any(|w| !w.is_finite())
+            {
+                return Err(invalid("weights morph de nó divergentes/inválidos"));
+            }
         }
         for child in &node.children {
             if *child >= asset.nodes.len() || parent[*child] != usize::MAX {
@@ -485,6 +588,17 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
             matrix: n.transform,
         })
         .collect();
+    // Pesos morph por nó: override do nó ou default da mesh; canal
+    // `weights` amostrado substitui os dois.
+    let mut node_morph_weights: Vec<Vec<f64>> = asset
+        .nodes
+        .iter()
+        .map(|node| match (&node.morph_weights, node.mesh) {
+            (Some(weights), _) => weights.iter().map(|w| f64::from(*w)).collect(),
+            (None, Some(mesh)) => default_morph_weights(asset, mesh),
+            (None, None) => Vec::new(),
+        })
+        .collect();
     if let Some(selection) = draw.animation {
         if !selection.time_seconds.is_finite() || selection.time_seconds < 0.0 {
             return Err(invalid("tempo de animação inválido"));
@@ -498,24 +612,44 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
             .iter()
             .map(|n| (n.translation, n.rotation, n.scale))
             .collect();
+        let mut channel_targets: Vec<(usize, AnimationPath)> = Vec::new();
+        let mut trs_targets = vec![false; asset.nodes.len()];
         for channel in &animation.channels {
             let node = asset
                 .nodes
                 .get(channel.node)
                 .ok_or_else(|| invalid("canal de animação sem nó"))?;
-            if node.has_matrix {
-                return Err(invalid("animação TRS em nó com matrix"));
+            if channel_targets.contains(&(channel.node, channel.path)) {
+                return Err(invalid("canal duplicado para o mesmo nó e path"));
             }
+            channel_targets.push((channel.node, channel.path));
             let sampler = animation
                 .samplers
                 .get(channel.sampler)
                 .ok_or_else(|| invalid("canal sem sampler"))?;
+            if channel.path == AnimationPath::Weights {
+                // `matrix` não bloqueia pesos morph.
+                let target_count = node
+                    .mesh
+                    .map_or(0, |mesh| mesh_morph_target_count(asset, mesh));
+                if target_count == 0 {
+                    return Err(invalid("canal weights sem mesh morph no nó"));
+                }
+                node_morph_weights[channel.node] =
+                    sample_weights_sampler(sampler, selection.time_seconds, target_count)
+                        .ok_or_else(|| invalid("sampler weights inválido"))?;
+                continue;
+            }
+            if node.has_matrix {
+                return Err(invalid("animação TRS em nó com matrix"));
+            }
+            trs_targets[channel.node] = true;
             let expected = if channel.path == AnimationPath::Rotation {
                 4
             } else {
                 3
             };
-            if sampler.components != expected {
+            if sampler.components != expected || !sampler.scalar_values.is_empty() {
                 return Err(invalid("sampler incompatível com o path"));
             }
             let value = sample_sampler(
@@ -528,12 +662,15 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
                 AnimationPath::Translation => trs[channel.node].0 = [value[0], value[1], value[2]],
                 AnimationPath::Rotation => trs[channel.node].1 = value,
                 AnimationPath::Scale => trs[channel.node].2 = [value[0], value[1], value[2]],
+                // Weights já tratado e com `continue` acima.
+                AnimationPath::Weights => {}
             }
         }
         for (i, (t, r, s)) in trs.iter().enumerate() {
-            // Só nós alvo mudam; os demais mantêm o transform importado
-            // (matrix inclusa). Recalcular todos exigiria TRS de matrix.
-            if animation.channels.iter().any(|c| c.node == i) {
+            // Só nós alvo de TRS mudam; os demais mantêm o transform
+            // importado (matrix inclusa, canal weights idem).
+            // Recalcular todos exigiria TRS de matrix.
+            if trs_targets[i] {
                 locals[i] =
                     trs_affine(*t, *r, *s).ok_or_else(|| invalid("pose animada inválida"))?;
             }
@@ -616,6 +753,7 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
                     mesh,
                     transform: world[i].ok_or_else(|| invalid("nó sem mundo resolvido"))?,
                     joint_matrices,
+                    morph_weights: node_morph_weights[i].clone(),
                 });
             }
             for child in asset.nodes[i].children.iter().rev() {
@@ -639,7 +777,52 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
     let mut triangles = 0usize;
     for instance in &instances {
         let mesh = &draw.asset.meshes[instance.mesh];
+        // Morph direto inválido reprova sem panic (fatia 14 da #159):
+        // contagem consistente entre primitivas, teto, pesos da
+        // mesh/instância finitos e na contagem de targets.
+        let target_count = mesh
+            .primitives
+            .first()
+            .map_or(0, |prim| prim.morph_targets.len());
+        if target_count > MAX_MORPH_TARGETS
+            || mesh
+                .primitives
+                .iter()
+                .any(|prim| prim.morph_targets.len() != target_count)
+            || (!mesh.morph_weights.is_empty() && mesh.morph_weights.len() != target_count)
+            || mesh.morph_weights.iter().any(|w| !w.is_finite())
+            || instance.morph_weights.len() != target_count
+            || instance.morph_weights.iter().any(|w| !w.is_finite())
+        {
+            return Err(invalid("morph targets/pesos divergentes ou inválidos"));
+        }
         for prim in &mesh.primitives {
+            let mut attribute_set: Option<(bool, bool, bool)> = None;
+            for target in &prim.morph_targets {
+                let set = (
+                    target.positions.is_some(),
+                    target.normals.is_some(),
+                    target.tangents.is_some(),
+                );
+                if set == (false, false, false)
+                    || attribute_set.is_some_and(|expected| expected != set)
+                    || (target.normals.is_some() && prim.normals.is_none())
+                    || (target.tangents.is_some() && prim.tangents.is_none())
+                {
+                    return Err(invalid("morph target divergente da primitiva"));
+                }
+                attribute_set = Some(set);
+                for delta in [&target.positions, &target.normals, &target.tangents]
+                    .into_iter()
+                    .flatten()
+                {
+                    if delta.len() != prim.positions.len()
+                        || delta.iter().flatten().any(|v| !v.is_finite())
+                    {
+                        return Err(invalid("delta morph divergente/não-finito"));
+                    }
+                }
+            }
             if prim.indices.len() % 3 != 0 {
                 return Err(invalid("índices não múltiplos de 3"));
             }
@@ -1719,6 +1902,71 @@ fn render_meshes(
                         _ => Ok(transform),
                     }
                 };
+                // Morph (fatia 14 da #159): base + Σ peso×delta em
+                // espaço local, antes de skinning/transform; normal e
+                // tangente renormalizadas, handedness base preservada.
+                // Sem morph ou pesos todos zero: arrays base intactos
+                // (frame legado byte a byte). Sombras herdam, pois os
+                // triângulos nascem dos pontos deformados.
+                let morph_active = !prim.morph_targets.is_empty()
+                    && instance.morph_weights.iter().any(|w| *w != 0.0);
+                let deform = |base: &[[f32; 3]],
+                              delta_of: fn(
+                    &engine_assets::MorphTarget,
+                ) -> &Option<Vec<[f32; 3]>>|
+                 -> Option<Vec<V3>> {
+                    if !morph_active
+                        || prim
+                            .morph_targets
+                            .iter()
+                            .all(|target| delta_of(target).is_none())
+                    {
+                        return None;
+                    }
+                    Some(
+                        base.iter()
+                            .enumerate()
+                            .map(|(vertex, base)| {
+                                let mut out = base.map(f64::from);
+                                for (target, weight) in
+                                    prim.morph_targets.iter().zip(&instance.morph_weights)
+                                {
+                                    if let Some(deltas) = delta_of(target) {
+                                        for axis in 0..3 {
+                                            out[axis] += weight * f64::from(deltas[vertex][axis]);
+                                        }
+                                    }
+                                }
+                                out
+                            })
+                            .collect(),
+                    )
+                };
+                let deformed_positions = deform(&prim.positions, |target| &target.positions);
+                let deformed_normals = prim
+                    .normals
+                    .as_ref()
+                    .and_then(|normals| deform(normals, |target| &target.normals))
+                    .map(|normals| {
+                        normals
+                            .into_iter()
+                            .map(|n| normalize(n).unwrap_or(n))
+                            .collect::<Vec<_>>()
+                    });
+                let deformed_tangents = prim.tangents.as_ref().and_then(|tangents| {
+                    let base_xyz: Vec<[f32; 3]> =
+                        tangents.iter().map(|t| [t[0], t[1], t[2]]).collect();
+                    deform(&base_xyz, |target| &target.tangents).map(|deformed| {
+                        deformed
+                            .into_iter()
+                            .zip(tangents)
+                            .map(|(xyz, base)| {
+                                let xyz = normalize(xyz).unwrap_or(xyz);
+                                [xyz[0], xyz[1], xyz[2], f64::from(base[3])]
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                });
                 for tri in prim.indices.as_chunks::<3>().0 {
                     let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
                     let transforms = [
@@ -1730,10 +1978,13 @@ fn render_meshes(
                         .iter()
                         .enumerate()
                         .map(|(k, i)| {
+                            let local = deformed_positions
+                                .as_ref()
+                                .map_or_else(|| prim.positions[*i].map(f64::from), |p| p[*i]);
                             to_camera(
                                 camera_position,
                                 inv_rotation,
-                                transform_point(&transforms[k], prim.positions[*i]),
+                                transforms[k].transform_point(local),
                             )
                         })
                         .collect::<Vec<_>>();
@@ -1752,9 +2003,17 @@ fn render_meshes(
                         .iter()
                         .enumerate()
                         .map(|(k, i)| {
-                            let n = prim.normals.as_ref().map_or(face_normal, |ns| {
-                                rotate(inv_rotation, transform_normal(&transforms[k], ns[*i]))
-                            });
+                            let n = match (&deformed_normals, &prim.normals) {
+                                (Some(deformed), _) => rotate(
+                                    inv_rotation,
+                                    normalize(transforms[k].transform_normal(deformed[*i]))
+                                        .unwrap_or([0.0, 0.0, 1.0]),
+                                ),
+                                (None, Some(ns)) => {
+                                    rotate(inv_rotation, transform_normal(&transforms[k], ns[*i]))
+                                }
+                                (None, None) => face_normal,
+                            };
                             if flip {
                                 scale(n, -1.0)
                             } else {
@@ -1780,11 +2039,14 @@ fn render_meshes(
                             .enumerate()
                             .map(|(k, i)| {
                                 let t = tangents[*i];
-                                let world = transforms[k].transform_direction([
-                                    f64::from(t[0]),
-                                    f64::from(t[1]),
-                                    f64::from(t[2]),
-                                ]);
+                                let local = deformed_tangents.as_ref().map_or_else(
+                                    || [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])],
+                                    |deformed| {
+                                        let d = deformed[*i];
+                                        [d[0], d[1], d[2]]
+                                    },
+                                );
+                                let world = transforms[k].transform_direction(local);
                                 let cam = rotate(inv_rotation, world);
                                 // Backface: normal invertida já inverte a
                                 // bitangente via cross(N,T); handedness
