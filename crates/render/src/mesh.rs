@@ -716,10 +716,7 @@ impl ShadowMap {
     }
 }
 /// Clip a polygon against a linear half-space, preserving intersections.
-fn clip_shadow_polygon(
-    polygon: Vec<V3>,
-    signed_distance: impl Fn(V3) -> f64,
-) -> Vec<V3> {
+fn clip_shadow_polygon(polygon: Vec<V3>, signed_distance: impl Fn(V3) -> f64) -> Vec<V3> {
     if polygon.is_empty() {
         return polygon;
     }
@@ -1698,9 +1695,7 @@ fn render_meshes(
 
 #[cfg(test)]
 mod shadow_clip_tests {
-    use super::{
-        clip_spot_triangle_frustum, faces_light, dot, sub, V3,
-    };
+    use super::{clip_spot_triangle_frustum, dot, faces_light, sub, V3};
 
     #[test]
     fn spot_shadow_clips_to_all_cone_planes_and_range() {
@@ -1709,9 +1704,8 @@ mod shadow_clip_tests {
         let right: V3 = [1.0, 0.0, 0.0];
         let up: V3 = [0.0, 1.0, 0.0];
         let crossing = [[-2.0, 0.0, 1.0], [0.5, 0.0, 2.0], [0.0, 0.5, 2.0]];
-        let clipped = clip_spot_triangle_frustum(
-            crossing, origin, forward, right, up, 0.5, Some(3.0),
-        );
+        let clipped =
+            clip_spot_triangle_frustum(crossing, origin, forward, right, up, 0.5, Some(3.0));
         assert!(!clipped.is_empty(), "triângulo cruza o cone");
         for triangle in &clipped {
             for point in triangle {
@@ -1721,18 +1715,45 @@ mod shadow_clip_tests {
                 assert!(dot(sub(*point, origin), up).abs() <= depth * 0.5 + 1e-10);
             }
         }
-        assert!(clip_spot_triangle_frustum(
-            [[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [3.0, 1.0, 2.0]],
-            origin, forward, right, up, 0.5, Some(3.0),
-        ).is_empty(), "caster totalmente fora do cone lateral");
-        assert!(clip_spot_triangle_frustum(
-            [[0.0, 0.0, 4.0], [0.2, 0.0, 4.0], [0.0, 0.2, 4.0]],
-            origin, forward, right, up, 0.5, Some(3.0),
-        ).is_empty(), "caster além do far/range");
-        assert!(clip_spot_triangle_frustum(
-            [[0.0, 0.0, -3.0], [0.2, 0.0, -2.0], [0.0, 0.2, -1.0]],
-            origin, forward, right, up, 0.5, Some(3.0),
-        ).is_empty(), "caster atrás do near");
+        assert!(
+            clip_spot_triangle_frustum(
+                [[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [3.0, 1.0, 2.0]]
+                origin,
+                forward,
+                right,
+                up,
+                0.5,
+                Some(3.0),
+            )
+            .is_empty(),
+            "caster totalmente fora do cone lateral"
+        );
+        assert!(
+            clip_spot_triangle_frustum(
+                [[0.0, 0.0, 4.0], [0.2, 0.0, 4.0], [0.0, 0.2, 4.0]]
+                origin,
+                forward,
+                right,
+                up,
+                0.5,
+                Some(3.0),
+            )
+            .is_empty(),
+            "caster além do far/range"
+        );
+        assert!(
+            clip_spot_triangle_frustum(
+                [[0.0, 0.0, -3.0], [0.2, 0.0, -2.0], [0.0, 0.2, -1.0]]
+                origin,
+                forward,
+                right,
+                up,
+                0.5,
+                Some(3.0),
+            )
+            .is_empty(),
+            "caster atrás do near"
+        );
     }
 
     #[test]

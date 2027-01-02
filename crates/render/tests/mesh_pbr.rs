@@ -1623,7 +1623,8 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
                 position: [0.0, 0.0, -1.0],
                 scale: [2.0, 2.0, 1.0],
                 ..Transform::default()
-            }.into(),
+            }
+            .into(),
         },
         MeshDraw {
             asset: &occluder,
@@ -1649,12 +1650,19 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
     let lit = render_meshes_ortho_with_lights(&draws, view(), &[light])
         .unwrap_or_else(|_| std::process::abort());
     let shadowed = render_meshes_ortho_with_lights(
-        &draws, view(), &[MeshLight { cast_shadow: true, ..light }],
-    ).unwrap_or_else(|_| std::process::abort());
+        &draws,
+        view(),
+        &[MeshLight {
+            cast_shadow: true,
+            ..light
+        }],
+    )
+    .unwrap_or_else(|_| std::process::abort());
     assert!(
         u16::from(center_pixel(&lit.frame)[0]) > u16::from(center_pixel(&shadowed.frame)[0]) + 30,
         "caster fora da câmera deve sombrear: lit={:?}, shadow={:?}",
-        center_pixel(&lit.frame), center_pixel(&shadowed.frame)
+        center_pixel(&lit.frame),
+        center_pixel(&shadowed.frame)
     );
     assert_eq!(lit.triangles_drawn, shadowed.triangles_drawn);
 }
