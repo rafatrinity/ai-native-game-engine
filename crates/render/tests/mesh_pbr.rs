@@ -5151,6 +5151,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     );
     // Sem transmissão, dispersion é legado exato (declarado).
     let mut opaque = material([1.0, 1.0, 1.0, 1.0]);
+    opaque.thickness_factor = 1.0;
     let opaque_front = render_front(opaque.clone());
     opaque.dispersion_factor = 2.04;
     assert_eq!(render_front(opaque), opaque_front);
@@ -5189,6 +5190,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     // Cena GPU preparada carrega o escalar; slots seguem 19.
     let mut mat = material([1.0, 1.0, 1.0, 1.0]);
     mat.dispersion_factor = 0.36;
+    mat.thickness_factor = 1.0;
     let asset = quad_asset(mat);
     let draw = MeshDraw {
         asset: &asset,
