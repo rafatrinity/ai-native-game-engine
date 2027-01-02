@@ -169,7 +169,8 @@ fn skin_animacao_invalidos_reprovam() {
 
 #[test]
 fn mais_invalidos_de_skin_e_animacao() {
-    let cases: Vec<Box<dyn Fn(&mut Value)>> = vec![
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<Mutate> = vec![
         Box::new(|d| d["skins"][0]["skeleton"] = json!(9)),
         Box::new(|d| d["skins"][0]["joints"] = json!([1, 1])),
         Box::new(|d| d["skins"][0]["inverseBindMatrices"] = json!(0)),
