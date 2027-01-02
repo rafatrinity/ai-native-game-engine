@@ -206,6 +206,30 @@ ordem declarada invertida executando igual e determinismo byte a byte
 dos cinco frames. RT/PBR/glTF e GPU física continuam alvo futuro;
 nível de evidência continua lavapipe (nível 2).
 
+## Malhas glTF no Vulkan (fatia 17 da #165)
+
+`render_meshes_vulkan(draws, MeshPerspectiveView, lights, vs, fs)`
+(feature `vulkan`) rasteriza malhas glTF importadas no lavapipe com
+depth test `Depth32Float`. A geometria é resolvida pela fronteira
+compartilhada com o raster CPU (`build_mesh_vertices_perspective`):
+hierarquia/nós, morph, skinning/animação, culling/clipping near/far,
+materiais/texturas/normal map amostrados e luzes/sombras CPU entram
+na cor **por vértice**, interpolada pelo rasterizador; opacos/mask
+escrevem depth, blend ordenado testa sem escrever. Shaders são os do
+graph (posição NDC xyz + cor, `compile_graph_shaders`). Limites
+declarados: não é PBR por fragmento em shader (fatia futura), mask
+abaixo do cutoff descarta o triângulo inteiro (o CPU decide por
+pixel) e o frame não promete igualdade byte a byte com o CPU — a
+comparação entre drivers segue por SSIM, determinismo é cobrado no
+mesmo driver. Entrada/SPIR-V inválidos e tetos Vulkan reprovam com
+`VulkanError` estruturado antes do driver, sem fallback para CPU ou
+GPU física. Prova: `crates/render/tests/vulkan_mesh_lavapipe.rs`
+(vértices/erros sem driver sempre com a feature; lavapipe gated por
+`VULKAN_LAVAPIPE_REQUIRED=1` no mesmo job: quad importado pelo
+importer real, centro não-fundo, oclusão independente de ordem,
+determinismo byte a byte). Player/MCP seguem no raster CPU nesta
+fatia.
+
 ## Passes de debug no tier CPU (fatia da #48)
 
 `rasterize_debug_ortho(bodies, CpuDebugView)` produz

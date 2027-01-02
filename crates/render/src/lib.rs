@@ -55,11 +55,11 @@ pub mod raster;
 pub mod vulkan;
 
 pub use mesh::{
-    asset_camera_view, asset_lights, render_meshes_camera_view, render_meshes_ortho,
-    render_meshes_ortho_with_lights, render_meshes_perspective,
+    asset_camera_view, asset_lights, build_mesh_vertices_perspective, render_meshes_camera_view,
+    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
     render_meshes_perspective_with_lights, MeshAnimation, MeshCameraView, MeshDraw, MeshLight,
-    MeshLightKind, MeshPerspectiveView, MeshRender, MeshRenderError, MeshView, MAX_MESH_LIGHTS,
-    MAX_MESH_PIXELS, MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
+    MeshLightKind, MeshPerspectiveView, MeshRender, MeshRenderError, MeshVertex, MeshView,
+    MAX_MESH_LIGHTS, MAX_MESH_PIXELS, MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
 };
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{
@@ -73,9 +73,9 @@ pub use vulkan::{
     build_debug_vertices, compile_debug_shaders, compile_graph_shaders, compile_reference_shaders,
     debug_render_graph, default_render_graph, depth_heatmap_rgba, describe_fallback_adapter,
     render_bodies_vulkan, render_debug_graph_vulkan, render_debug_graph_vulkan_with_passes,
-    render_graph_vulkan, render_graph_vulkan_with_passes, validate_render_graph, DebugFrames,
-    DebugVertex, GraphFrames, GraphOperation, GraphPass, GraphResource, PerspectiveView,
-    VulkanError,
+    render_graph_vulkan, render_graph_vulkan_with_passes, render_meshes_vulkan,
+    validate_render_graph, DebugFrames, DebugVertex, GraphFrames, GraphOperation, GraphPass,
+    GraphResource, PerspectiveView, VulkanError,
 };
 
 /// Nível de CI da evidência visual.

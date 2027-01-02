@@ -45,6 +45,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::mesh::{
+    build_mesh_vertices_perspective, MeshDraw, MeshLight, MeshPerspectiveView, MeshRender,
+    MeshVertex,
+};
 use crate::raster::{
     OrthoView, SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
 };
@@ -142,6 +146,9 @@ pub enum VulkanError {
     /// Readback falhou: poll estourou o teto, `map_async` recusou ou o
     /// range mapeado não pôde ser lido.
     MapFailed(String),
+    /// Malha/vista/luz inválida na resolução compartilhada com o
+    /// raster CPU (fatia 17 da #165), antes de tocar no driver.
+    InvalidMesh(String),
     /// Render graph inválido (ciclo, leitura sem escritor, nome duplicado,
     /// múltiplos escritores do mesmo recurso ou operação incompatível com
     /// as declarações do pass).
@@ -175,6 +182,7 @@ impl std::fmt::Display for VulkanError {
             Self::DeviceRequest(detail) => write!(f, "vulkan: request_device: {detail}"),
             Self::Validation(detail) => write!(f, "vulkan: validação wgpu: {detail}"),
             Self::MapFailed(detail) => write!(f, "vulkan: readback: {detail}"),
+            Self::InvalidMesh(detail) => write!(f, "vulkan: malha inválida: {detail}"),
             Self::InvalidGraph(detail) => write!(f, "vulkan: render graph: {detail}"),
         }
     }
@@ -2172,6 +2180,263 @@ fn render_debug_graph_with_device(
         normal,
         depth,
         heatmap,
+    })
+}
+
+// ---- Fatia 17 da #165: malhas glTF no Vulkan lavapipe ----
+
+/// Renderiza malhas glTF importadas offscreen via Vulkan lavapipe
+/// (fatia 17 da #165), devolvendo o mesmo [`MeshRender`] do raster CPU
+/// (frame + triângulos + warnings).
+///
+/// A geometria é resolvida pela fronteira compartilhada
+/// [`build_mesh_vertices_perspective`]: hierarquia/nós, morph,
+/// skinning/animação, culling/clipping near/far, materiais/texturas/
+/// normal map amostrados e luzes/sombras CPU entram na cor **por
+/// vértice**, interpolada pelo rasterizador Vulkan com depth test
+/// `Depth32Float` (`Less`). Opacos/mask escrevem depth; blend (já
+/// ordenado de trás para frente na resolução) testa sem escrever.
+/// Não é PBR por fragmento em shader e não promete igualdade byte a
+/// byte com o frame CPU — mesma entrada no mesmo driver, sim.
+///
+/// `vertex_spirv`/`fragment_spirv` são os shaders do graph
+/// (posição NDC xyz + cor por vértice, ver [`compile_graph_shaders`]).
+///
+/// # Errors
+/// [`VulkanError`] estruturado: dimensões acima dos tetos Vulkan,
+/// malha/vista/luz inválida ([`VulkanError::InvalidMesh`], antes do
+/// driver), SPIR-V inválido, adapter fallback ausente/divergente,
+/// device recusado, validação wgpu ou readback falho. Nenhum frame
+/// parcial e nenhum fallback silencioso para CPU/GPU física.
+pub fn render_meshes_vulkan(
+    draws: &[MeshDraw<'_>],
+    view: MeshPerspectiveView,
+    lights: &[MeshLight],
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<MeshRender, VulkanError> {
+    if view.width == 0
+        || view.height == 0
+        || view.width > MAX_VULKAN_DIMENSION
+        || view.height > MAX_VULKAN_DIMENSION
+        || u64::from(view.width) * u64::from(view.height) > MAX_VULKAN_PIXELS
+    {
+        return Err(VulkanError::InvalidDimensions {
+            width: view.width,
+            height: view.height,
+        });
+    }
+    let vertex_words = spirv_words(vertex_spirv, "vertex")?;
+    let fragment_words = spirv_words(fragment_spirv, "fragment")?;
+    let (vertices, warnings, triangles) = build_mesh_vertices_perspective(draws, view, lights)
+        .map_err(|e| VulkanError::InvalidMesh(e.to_string()))?;
+    let frame = run_with_device(|device, queue| {
+        render_meshes_with_device(
+            device,
+            queue,
+            view.width,
+            view.height,
+            &vertices,
+            vertex_words,
+            fragment_words,
+        )
+    })?;
+    Ok(MeshRender {
+        frame,
+        triangles_drawn: triangles,
+        warnings,
+    })
+}
+
+/// Executor Vulkan das malhas: um render pass Color+Depth, pipeline
+/// opaco (depth write) e pipeline blend (alpha, sem depth write)
+/// sobre o mesmo vertex buffer; readback da cor.
+fn render_meshes_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    vertices: &[MeshVertex],
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+) -> Result<Rgba8Frame, VulkanError> {
+    let vertex_module = shader_module(device, vertex_words, "vertex")?;
+    let fragment_module = shader_module(device, fragment_words, "fragment")?;
+    let vertex_layouts = [Some(wgpu::VertexBufferLayout {
+        array_stride: 28,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &GRAPH_VERTEX_ATTRIBUTES,
+    })];
+    let pipeline = |label: &'static str, blend: Option<wgpu::BlendState>, depth_write: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &vertex_module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &vertex_layouts,
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment_module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let opaque_pipeline = pipeline("engine-render vulkan malhas opacas", None, true);
+    let blend_pipeline = pipeline(
+        "engine-render vulkan malhas blend",
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            // Straight-alpha "over": Aout = Asrc + Adst * (1 - Asrc).
+            // Overwrite (One/Zero) loses destination coverage after a
+            // translucent layer, even when the RGB channels are composed.
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        false,
+    );
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = |label: &'static str, format: wgpu::TextureFormat| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let color_texture = texture("malhas color", wgpu::TextureFormat::Rgba8Unorm);
+    let depth_texture = texture("malhas depth", wgpu::TextureFormat::Depth32Float);
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let vertex_bytes: Vec<u8> = vertices
+        .iter()
+        .flat_map(|vertex| {
+            vertex
+                .position_ndc
+                .iter()
+                .chain(&vertex.color)
+                .flat_map(|value| value.to_le_bytes())
+        })
+        .collect();
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("malhas vertices"),
+        size: u64::try_from(vertex_bytes.len().max(28)).unwrap_or(u64::MAX),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !vertex_bytes.is_empty() {
+        queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
+    }
+    let padded_row = padded_bytes_per_row(width);
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("malhas staging"),
+        size: u64::from(padded_row) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // A resolução emite opacos/mask primeiro e blend ordenado depois.
+    let opaque_count = vertices.iter().take_while(|v| !v.blended).count();
+    let background = rgba_f32(BACKGROUND_RGBA);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("malhas encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("malhas pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(background[0]),
+                        g: f64::from(background[1]),
+                        b: f64::from(background[2]),
+                        a: f64::from(background[3]),
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        let total = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+        let opaque = u32::try_from(opaque_count).unwrap_or(u32::MAX);
+        pass.set_pipeline(&opaque_pipeline);
+        pass.draw(0..opaque, 0..1);
+        pass.set_pipeline(&blend_pipeline);
+        pass.draw(opaque..total, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let pixels = readback_buffer(device, &staging, width, height, 4)?;
+    Ok(Rgba8Frame {
+        width,
+        height,
+        pixels,
     })
 }
 

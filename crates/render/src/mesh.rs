@@ -2050,6 +2050,7 @@ fn clip_plane(poly: Vec<ClipVertex>, limit: f64, keep_below: bool) -> Vec<ClipVe
     out
 }
 
+#[derive(Clone, Copy)]
 enum Projection {
     Ortho {
         scale_x: f64,
@@ -2246,7 +2247,19 @@ pub fn render_meshes_camera_view(
     }
 }
 
-fn render_meshes(
+/// Triângulos resolvidos (câmera/clipping/culling/materiais/luzes/
+/// sombras) prontos para rasterizar — fronteira compartilhada entre o
+/// raster CPU e o backend Vulkan (fatia 17 da #165), para os dois
+/// consumirem exatamente a mesma geometria resolvida.
+struct PreparedMesh {
+    opaque: Vec<Triangle>,
+    blended: Vec<Triangle>,
+    resolved_lights: Vec<ResolvedLight>,
+    warnings: Vec<String>,
+    pixel_count: usize,
+}
+
+fn prepare_meshes(
     draws: &[MeshDraw<'_>],
     width_px: u32,
     height_px: u32,
@@ -2254,7 +2267,7 @@ fn render_meshes(
     camera_position: [f64; 3],
     camera_rotation: [f64; 4],
     lights: &[MeshLight],
-) -> Result<MeshRender, MeshRenderError> {
+) -> Result<PreparedMesh, MeshRenderError> {
     // Teto de pixels com checked_mul antes de qualquer alocação:
     // eixo dentro do PNG não basta (frame+depth hostis = OOM/overflow).
     let pixel_count = (width_px as usize).checked_mul(height_px as usize);
@@ -2642,7 +2655,155 @@ fn render_meshes(
             light.shadow = build_shadow_map(light, &shadow_casters);
         }
     }
+    Ok(PreparedMesh {
+        opaque,
+        blended,
+        resolved_lights,
+        warnings,
+        pixel_count,
+    })
+}
 
+/// Vértice de malha pronto para o backend Vulkan: posição NDC Vulkan
+/// (y invertido, depth [0,1]) + cor RGBA linear já sombreada por
+/// vértice (PBR/texturas/normal map/luzes/sombras da resolução CPU,
+/// interpolada pelo rasterizador). `blended` separa o passe sem
+/// escrita de depth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshVertex {
+    /// Posição NDC `[x, y, depth]`.
+    pub position_ndc: [f32; 3],
+    /// Cor RGBA linear (alpha do material; opaco/mask = 1 no frame).
+    pub color: [f32; 4],
+    /// Material `alphaMode=blend` (ordenado, sem escrever depth).
+    pub blended: bool,
+}
+
+/// Constrói os vértices Vulkan da vista perspectiva a partir da mesma
+/// resolução do raster CPU (fatia 17 da #165): hierarquia/nós, morph,
+/// skinning/animação, culling/clipping near/far e sombreamento por
+/// vértice com os materiais/luzes declarados. Mask abaixo do cutoff
+/// descarta o triângulo inteiro (aproximação por vértice declarada;
+/// o raster CPU decide por pixel). Devolve vértices (opacos/mask
+/// primeiro, blend ordenado depois), warnings e triângulos emitidos.
+///
+/// # Errors
+/// [`MeshRenderError`] em vista/draw/luz inválidos ou teto excedido.
+pub fn build_mesh_vertices_perspective(
+    draws: &[MeshDraw<'_>],
+    view: MeshPerspectiveView,
+    lights: &[MeshLight],
+) -> Result<(Vec<MeshVertex>, Vec<String>, usize), MeshRenderError> {
+    if !view.fov_deg.is_finite()
+        || view.fov_deg <= 0.0
+        || view.fov_deg >= 180.0
+        || !view.near.is_finite()
+        || view.near <= 0.0
+        || !view.far.is_finite()
+        || view.far <= view.near
+    {
+        return Err(MeshRenderError::InvalidView);
+    }
+    let tan_half_fov = (view.fov_deg.to_radians() / 2.0).tan();
+    let prepared = prepare_meshes(
+        draws,
+        view.width,
+        view.height,
+        Projection::Perspective {
+            tan_half_fov,
+            aspect_ratio: None,
+            near: view.near,
+            far: Some(view.far),
+        },
+        view.camera_position,
+        view.camera_rotation,
+        lights,
+    )?;
+    let aspect = f64::from(view.width) / f64::from(view.height);
+    let mut vertices = Vec::new();
+    let mut triangles = 0usize;
+    for (tris, blended) in [(&prepared.opaque, false), (&prepared.blended, true)] {
+        for tri in tris {
+            let mut colors = [[0.0; 4]; 3];
+            let mut masked_out = false;
+            for (i, point) in tri.points.iter().enumerate() {
+                let uv = tri.uvs.map(|uvs| (uvs[i], [[0.0; 2]; 2]));
+                let rgba = shade(
+                    &tri.material,
+                    tri.normals[i],
+                    tri.tangents.map(|t| t[i]),
+                    *point,
+                    normalize(scale(*point, -1.0)).unwrap_or([0.0, 0.0, 1.0]),
+                    &prepared.resolved_lights,
+                    uv,
+                );
+                if tri.material.material.alpha_mode == AlphaMode::Mask
+                    && rgba[3] < f64::from(tri.material.material.alpha_cutoff)
+                {
+                    masked_out = true;
+                }
+                // Mesma codificação gama do frame CPU, em float: o
+                // target Rgba8Unorm recebe o valor já codificado.
+                // Alpha opaco/mask = 1 é o mesmo contrato do frame
+                // CPU (alpha 255 fora do blend); só blend preserva o
+                // alpha do material para o blending do pipeline.
+                colors[i] = [
+                    f64::from(encode_channel(rgba[0])) / 255.0,
+                    f64::from(encode_channel(rgba[1])) / 255.0,
+                    f64::from(encode_channel(rgba[2])) / 255.0,
+                    if blended {
+                        rgba[3].clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    },
+                ];
+            }
+            if masked_out {
+                continue;
+            }
+            triangles += 1;
+            for (i, point) in tri.points.iter().enumerate() {
+                let d = -point[2];
+                let depth = view.far / (view.far - view.near) * (1.0 - view.near / d);
+                vertices.push(MeshVertex {
+                    position_ndc: [
+                        (point[0] / (d * tan_half_fov * aspect)) as f32,
+                        (-point[1] / (d * tan_half_fov)) as f32,
+                        depth.clamp(0.0, 1.0) as f32,
+                    ],
+                    color: colors[i].map(|c| c as f32),
+                    blended,
+                });
+            }
+        }
+    }
+    Ok((vertices, prepared.warnings, triangles))
+}
+
+fn render_meshes(
+    draws: &[MeshDraw<'_>],
+    width_px: u32,
+    height_px: u32,
+    projection: Projection,
+    camera_position: [f64; 3],
+    camera_rotation: [f64; 4],
+    lights: &[MeshLight],
+) -> Result<MeshRender, MeshRenderError> {
+    let PreparedMesh {
+        opaque,
+        blended,
+        resolved_lights,
+        warnings,
+        pixel_count,
+    } = prepare_meshes(
+        draws,
+        width_px,
+        height_px,
+        projection,
+        camera_position,
+        camera_rotation,
+        lights,
+    )?;
     let (width, height) = (width_px as usize, height_px as usize);
     let mut pixels = vec![0u8; pixel_count * 4];
     for chunk in pixels.as_chunks_mut::<4>().0 {
