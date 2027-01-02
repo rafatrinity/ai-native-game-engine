@@ -30,15 +30,18 @@
 //! `KHR_materials_emissive_strength`/`KHR_materials_unlit` na
 //! fatia 20 da #171, `KHR_materials_ior`/`KHR_materials_specular`
 //! na fatia 21 da #173, `KHR_materials_clearcoat` na fatia 22
-//! da #175 e `KHR_materials_sheen` na fatia 23 da #177.
+//! da #175, `KHR_materials_sheen` na fatia 23 da #177 e
+//! `KHR_materials_transmission`/`KHR_materials_volume` na
+//! fatia 24 da #179.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
 //! sparse e `extensionsRequired` não suportadas (exceto
 //! `KHR_lights_punctual`, `KHR_materials_emissive_strength`,
 //! `KHR_materials_unlit`, `KHR_materials_ior`,
-//! `KHR_materials_specular`, `KHR_materials_clearcoat` e
-//! `KHR_materials_sheen`, suportadas).
+//! `KHR_materials_specular`, `KHR_materials_clearcoat`,
+//! `KHR_materials_sheen`, `KHR_materials_transmission` e
+//! `KHR_materials_volume`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,7 +60,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 14;
+pub const IMPORTER_VERSION: u32 = 15;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -285,6 +288,28 @@ pub struct PbrMaterial {
     /// Textura de rugosidade sheen (canal A), se declarada.
     #[serde(default)]
     pub sheen_roughness_texture: Option<TextureRef>,
+    /// `KHR_materials_transmission.transmissionFactor`
+    /// (default 0, [0,1]): fração do difuso transmitida.
+    #[serde(default)]
+    pub transmission_factor: f32,
+    /// Textura de transmissão (canal R linear), se declarada.
+    #[serde(default)]
+    pub transmission_texture: Option<TextureRef>,
+    /// `KHR_materials_volume.thicknessFactor` (default 0,
+    /// finito >= 0, unidades do mundo).
+    #[serde(default)]
+    pub thickness_factor: f32,
+    /// Textura de espessura (canal G linear), se declarada.
+    #[serde(default)]
+    pub thickness_texture: Option<TextureRef>,
+    /// `KHR_materials_volume.attenuationDistance` (finito > 0);
+    /// `None` = infinito (default, sem atenuação volumétrica).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attenuation_distance: Option<f32>,
+    /// `KHR_materials_volume.attenuationColor` (RGB linear,
+    /// default branco, [0,1] por canal).
+    #[serde(default = "default_attenuation_color")]
+    pub attenuation_color: [f32; 3],
 }
 
 fn default_emissive_strength() -> f32 {
@@ -300,6 +325,10 @@ fn default_specular_factor() -> f32 {
 }
 
 fn default_specular_color_factor() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_attenuation_color() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
@@ -2239,6 +2268,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_specular"
                         | "KHR_materials_clearcoat"
                         | "KHR_materials_sheen"
+                        | "KHR_materials_transmission"
+                        | "KHR_materials_volume"
                 )
             ) {
                 continue;
@@ -2617,6 +2648,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut specular_used = false;
     let mut clearcoat_used = false;
     let mut sheen_used = false;
+    let mut transmission_used = false;
+    let mut volume_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2723,6 +2756,26 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                     "extras",
                                 ][..],
                             ),
+                            (
+                                "KHR_materials_transmission",
+                                &[
+                                    "transmissionFactor",
+                                    "transmissionTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
+                            (
+                                "KHR_materials_volume",
+                                &[
+                                    "thicknessFactor",
+                                    "thicknessTexture",
+                                    "attenuationDistance",
+                                    "attenuationColor",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2735,7 +2788,11 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_ior" => ior_used = true,
                                 "KHR_materials_specular" => specular_used = true,
                                 "KHR_materials_clearcoat" => clearcoat_used = true,
-                                _ => sheen_used = true,
+                                "KHR_materials_sheen" => sheen_used = true,
+                                "KHR_materials_transmission" => {
+                                    transmission_used = true;
+                                }
+                                _ => volume_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -2856,6 +2913,73 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             );
                                         }
                                     }
+                                    if name == "KHR_materials_transmission" {
+                                        if let Some(factor) = object.get("transmissionFactor") {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                factor,
+                                                &format!("{ext_pointer}/transmissionFactor"),
+                                            );
+                                        }
+                                    }
+                                    if name == "KHR_materials_volume" {
+                                        if let Some(thickness) = object.get("thicknessFactor") {
+                                            let ok = thickness.as_f64().is_some_and(|v| {
+                                                v.is_finite()
+                                                    && v >= 0.0
+                                                    && v <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/thicknessFactor"),
+                                                    "thicknessFactor deve ser finito e >= 0".into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                        if let Some(distance) = object.get("attenuationDistance") {
+                                            let ok = distance.as_f64().is_some_and(|v| {
+                                                v.is_finite() && v > 0.0 && v <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/attenuationDistance"),
+                                                    "attenuationDistance deve ser finito e > 0"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                        if let Some(color) = object.get("attenuationColor") {
+                                            let ok = color.as_array().is_some_and(|values| {
+                                                values.len() == 3
+                                                    && values.iter().all(|v| {
+                                                        v.as_f64().is_some_and(|v| {
+                                                            v.is_finite()
+                                                                && (0.0..=1.0).contains(&v)
+                                                        })
+                                                    })
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/attenuationColor"),
+                                                    "attenuationColor deve ser RGB linear em [0,1]"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
                                     if name == "KHR_materials_specular" {
                                         if let Some(factor) = object.get("specularFactor") {
                                             validate_unit_factor(
@@ -2900,6 +3024,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                 "KHR_materials_ior",
                 "KHR_materials_clearcoat",
                 "KHR_materials_sheen",
+                "KHR_materials_transmission",
+                "KHR_materials_volume",
             ] {
                 if material
                     .get("extensions")
@@ -2928,6 +3054,12 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             let sheen_ext = material
                 .get("extensions")
                 .and_then(|e| e.get("KHR_materials_sheen"));
+            let transmission_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_transmission"));
+            let volume_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_volume"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
@@ -2968,6 +3100,16 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     "sheenRoughnessTexture",
                     sheen_ext,
                     "/extensions/KHR_materials_sheen",
+                ),
+                (
+                    "transmissionTexture",
+                    transmission_ext,
+                    "/extensions/KHR_materials_transmission",
+                ),
+                (
+                    "thicknessTexture",
+                    volume_ext,
+                    "/extensions/KHR_materials_volume",
                 ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
@@ -3026,6 +3168,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         ("KHR_materials_specular", specular_used),
         ("KHR_materials_clearcoat", clearcoat_used),
         ("KHR_materials_sheen", sheen_used),
+        ("KHR_materials_transmission", transmission_used),
+        ("KHR_materials_volume", volume_used),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -4090,6 +4234,45 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("KHR_materials_sheen"))
                         .and_then(|e| e.get("sheenRoughnessTexture")),
                     None,
+                ),
+                transmission_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_transmission"))
+                    .and_then(|e| e.get("transmissionFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                transmission_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_transmission"))
+                        .and_then(|e| e.get("transmissionTexture")),
+                    None,
+                ),
+                thickness_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_volume"))
+                    .and_then(|e| e.get("thicknessFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                thickness_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_volume"))
+                        .and_then(|e| e.get("thicknessTexture")),
+                    None,
+                ),
+                attenuation_distance: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_volume"))
+                    .and_then(|e| e.get("attenuationDistance"))
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                attenuation_color: factor_array(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_volume"))
+                        .and_then(|e| e.get("attenuationColor")),
+                    [1.0, 1.0, 1.0],
                 ),
             }
         })

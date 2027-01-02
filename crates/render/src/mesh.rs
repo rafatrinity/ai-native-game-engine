@@ -1414,6 +1414,17 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && material.sheen_roughness_factor.is_finite()
             && (0.0..=1.0).contains(&material.sheen_roughness_factor)
+            && material.transmission_factor.is_finite()
+            && (0.0..=1.0).contains(&material.transmission_factor)
+            && material.thickness_factor.is_finite()
+            && material.thickness_factor >= 0.0
+            && material
+                .attenuation_distance
+                .is_none_or(|v| v.is_finite() && v > 0.0)
+            && material
+                .attenuation_color
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1431,7 +1442,13 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.sheen_color_factor != [0.0, 0.0, 0.0]
                     || material.sheen_color_texture.is_some()
                     || material.sheen_roughness_factor != 0.0
-                    || material.sheen_roughness_texture.is_some()))
+                    || material.sheen_roughness_texture.is_some()
+                    || material.transmission_factor != 0.0
+                    || material.transmission_texture.is_some()
+                    || material.thickness_factor != 0.0
+                    || material.thickness_texture.is_some()
+                    || material.attenuation_distance.is_some()
+                    || material.attenuation_color != [1.0, 1.0, 1.0]))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1473,6 +1490,12 @@ fn default_material() -> PbrMaterial {
         sheen_color_texture: None,
         sheen_roughness_factor: 0.0,
         sheen_roughness_texture: None,
+        transmission_factor: 0.0,
+        transmission_texture: None,
+        thickness_factor: 0.0,
+        thickness_texture: None,
+        attenuation_distance: None,
+        attenuation_color: [1.0, 1.0, 1.0],
     }
 }
 
@@ -1491,6 +1514,8 @@ struct ResolvedMaterial {
     clearcoat_roughness: Sampled,
     sheen_color: Sampled,
     sheen_roughness: Sampled,
+    transmission: Sampled,
+    thickness: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
     clearcoat_normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
@@ -1648,6 +1673,20 @@ fn resolve_material(
             material.sheen_roughness_texture,
             material_index,
             "sheenRoughness",
+            warnings,
+        ),
+        transmission: resolve_slot(
+            asset,
+            material.transmission_texture,
+            material_index,
+            "transmission",
+            warnings,
+        ),
+        thickness: resolve_slot(
+            asset,
+            material.thickness_texture,
+            material_index,
+            "thickness",
             warnings,
         ),
         occlusion,
@@ -2073,6 +2112,8 @@ fn shade(
         .sheen_color_factor
         .map(|v| f64::from(v).clamp(0.0, 1.0));
     let mut sheen_roughness = f64::from(material.sheen_roughness_factor).clamp(0.0, 1.0);
+    let mut transmission = f64::from(material.transmission_factor).clamp(0.0, 1.0);
+    let mut thickness = f64::from(material.thickness_factor).max(0.0);
     if material.unlit && uv.is_none() {
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
@@ -2127,6 +2168,14 @@ fn shade(
         if let Some((image, sampler)) = &resolved.sheen_roughness {
             let texel = sample(image, *sampler, uv, derivs, false);
             sheen_roughness *= texel[3];
+        }
+        if let Some((image, sampler)) = &resolved.transmission {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            transmission *= texel[0];
+        }
+        if let Some((image, sampler)) = &resolved.thickness {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            thickness *= texel[1];
         }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
             let texel = sample(image, *sampler, uv, derivs, false);
@@ -2221,11 +2270,36 @@ fn shade(
         let r = sheen_roughness.clamp(0.05, 1.0);
         r * r
     };
+    // KHR_materials_transmission/volume: a transmissão substitui a
+    // parcela difusa dielétrica. Sem framebuffer de transmissão/
+    // refração nesta fatia, o BTDF é aproximado (declarado) por luz
+    // de trás (wrap) tingida por baseColor e atenuada pelo volume
+    // Beer-Lambert exp(-thickness * sigma), sigma por canal =
+    // -ln(attenuationColor)/attenuationDistance (distância infinita
+    // ou espessura zero => atenuação 1; cor zero com espessura > 0
+    // => atenuação 0 naquele canal).
+    let volume_attenuation = material.attenuation_color.map(|color| {
+        let color = f64::from(color).clamp(0.0, 1.0);
+        match material.attenuation_distance {
+            None => 1.0,
+            Some(distance) => {
+                if thickness <= 0.0 || color >= 1.0 {
+                    1.0
+                } else if color <= 0.0 {
+                    0.0
+                } else {
+                    (-thickness * (-color.ln()) / f64::from(distance)).exp()
+                }
+            }
+        }
+    });
+    let transmitted_weight = transmission * (1.0 - metallic);
     let mut sheen_rgb = [0.0; 3];
     let mut coat_rgb = [0.0; 3];
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
-        *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
+        *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * (1.0 - transmitted_weight) * occlusion
+            + emissive[i];
     }
     for light in lights {
         if light
@@ -2273,8 +2347,25 @@ fn shade(
                 let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
                 let specular =
                     distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
-                let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight;
+                let diffuse =
+                    albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight * (1.0 - transmission);
                 rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
+            }
+        }
+        if transmitted_weight > 0.0 {
+            // Luz de trás atravessando o volume (BTDF aproximado
+            // declarado): wrap pela normal invertida.
+            let back_dot_l = dot(scale(n, -1.0), to_light).max(0.0);
+            if back_dot_l > 0.0 {
+                for i in 0..3 {
+                    rgb[i] += albedo[i]
+                        * transmitted_weight
+                        * volume_attenuation[i]
+                        * back_dot_l
+                        * diffuse_weight
+                        * light.radiance[i]
+                        * attenuation;
+                }
             }
         }
         if coat_weight > 0.0 {
@@ -3148,7 +3239,8 @@ pub struct MeshPbrTexture {
 /// Material resolvido da cena PBR GPU: fatores + texturas por slot na
 /// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive,
 /// specular, specularColor, clearcoat, clearcoatRoughness,
-/// clearcoatNormal, sheenColor, sheenRoughness]`.
+/// clearcoatNormal, sheenColor, sheenRoughness, transmission,
+/// thickness]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -3189,8 +3281,16 @@ pub struct MeshPbrMaterial {
     pub sheen_color_factor: [f32; 3],
     /// Rugosidade da camada sheen.
     pub sheen_roughness_factor: f32,
+    /// Fração transmitida (`KHR_materials_transmission`).
+    pub transmission_factor: f32,
+    /// Espessura do volume (`KHR_materials_volume`).
+    pub thickness_factor: f32,
+    /// Distância de atenuação volumétrica; `None` = infinito.
+    pub attenuation_distance: Option<f32>,
+    /// Cor de atenuação volumétrica (RGB linear).
+    pub attenuation_color: [f32; 3],
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 12],
+    pub textures: [Option<MeshPbrTexture>; 14],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3492,6 +3592,10 @@ fn pbr_material(
             .map_or(1.0, |(_, _, s)| *s),
         sheen_color_factor: resolved.material.sheen_color_factor,
         sheen_roughness_factor: resolved.material.sheen_roughness_factor,
+        transmission_factor: resolved.material.transmission_factor,
+        thickness_factor: resolved.material.thickness_factor,
+        attenuation_distance: resolved.material.attenuation_distance,
+        attenuation_color: resolved.material.attenuation_color,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
@@ -3505,6 +3609,8 @@ fn pbr_material(
             slot(&clearcoat_normal_sampled, false)?,
             slot(&resolved.sheen_color, true)?,
             slot(&resolved.sheen_roughness, false)?,
+            slot(&resolved.transmission, false)?,
+            slot(&resolved.thickness, false)?,
         ],
     })
 }

@@ -37,7 +37,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn cameras_perspectiva_e_ortografica_importadas() {
-    assert_eq!(IMPORTER_VERSION, 14);
+    assert_eq!(IMPORTER_VERSION, 15);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.cameras.len(), 3);
     assert_eq!(asset.cameras[0].name.as_deref(), Some("main"));
