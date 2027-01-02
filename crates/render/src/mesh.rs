@@ -1710,7 +1710,7 @@ mod shadow_clip_tests {
         for triangle in &clipped {
             for point in triangle {
                 let depth = dot(sub(*point, origin), forward);
-                assert!(depth >= 1e-6 - 1e-10 && depth <= 3.0 + 1e-10);
+                assert!((1e-6 - 1e-10..=3.0 + 1e-10).contains(&depth));
                 assert!(dot(sub(*point, origin), right).abs() <= depth * 0.5 + 1e-10);
                 assert!(dot(sub(*point, origin), up).abs() <= depth * 0.5 + 1e-10);
             }

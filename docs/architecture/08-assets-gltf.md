@@ -183,7 +183,8 @@ consumidor executa com o decodificador da plataforma.
   #153 — shadow map CPU 256² determinístico para direcional
   (ortográfico nos bounds) e spot (perspectivo pelo cone), bias
   contra acne, casters opacos/mask (blend não projeta, alpha do
-  mask não recorta o depth); point com `cast_shadow` gera warning
+  mask não recorta o depth; culling unilateral de casters de costas
+  para a luz, independente de `double_sided`); point com `cast_shadow` gera warning
   explícito (cube map fora da fatia). Nós: fatia 8 da #147 —
   `nodes[]`/`scenes[]` importados (TRS ou `matrix` column-major,
   pai único, ciclo/transform inválido reprova, `IMPORTER_VERSION` 5; JPEG decodificado na fatia 10 da #151, `IMPORTER_VERSION` 6);
