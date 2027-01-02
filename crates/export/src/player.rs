@@ -27,8 +27,9 @@ use engine_ir::pak::{read_pak, sha256_prefixed, Pak, PakError};
 use engine_ir::{parse_document, DocumentKind};
 use engine_physics::{Vec3, WorldConfig};
 use engine_render::{
-    encode_png, render_meshes_ortho_with_lights, render_meshes_perspective_with_lights,
-    MeshAnimation, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView,
+    asset_camera_view, encode_png, render_meshes_camera_view, render_meshes_ortho_with_lights,
+    render_meshes_perspective_with_lights, MeshAnimation, MeshDraw, MeshLight, MeshLightKind,
+    MeshPerspectiveView, MeshView, OrthoView,
 };
 use engine_runtime::{Runtime, RuntimeError};
 use engine_scene::{AffineTransform, Component, Entity, LightKind, Projection, Scene};
@@ -267,8 +268,9 @@ fn join_pak_path(dir: &str, uri: &str) -> Option<String> {
 /// no pacote) e rasteriza com PBR por fatores no tier CPU. Mesh
 /// ausente/inválido/hash divergente é erro estruturado, sem frame
 /// parcial. Vista: câmera principal da cena (ortográfica ou
-/// perspectiva, fatia 4 da #139); sem câmera, vista ortográfica
-/// default declarada com warning.
+/// perspectiva, fatia 4 da #139); sem câmera de cena, primeira
+/// câmera glTF alcançável dos `mesh_renderer` (fatia 15 da #161);
+/// sem nenhuma, vista ortográfica default declarada com warning.
 ///
 /// Animação (fatia 13 da #157): entidade com `mesh_renderer` e
 /// `extensions["engine:animation"]` amostra a animação selecionada
@@ -332,6 +334,7 @@ fn render_scene_frame(
     // None = ortográfica default; Some = perspectiva da cena.
     let mut perspective: Option<(f64, f64, f64)> = None;
     let mut pixels_per_meter = 32.0;
+    let mut has_scene_camera = false;
     let camera = entities
         .iter()
         .find_map(|entity| {
@@ -356,45 +359,42 @@ fn render_scene_frame(
                     })
             })
         });
-    match camera {
-        Some((
-            entity,
-            Component::Camera {
-                projection,
-                fov_deg,
-                ortho_size,
-                near,
-                far,
-                ..
-            },
-        )) => {
-            if entity.parent.is_some() {
-                camera_position = scene_model
-                    .world_transform(entity.id.as_str())
-                    .map(|w| w.transform_point([0.0, 0.0, 0.0]))
-                    .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
-                camera_rotation = scene_model
-                    .world_rotation(entity.id.as_str())
-                    .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
-            } else {
-                camera_position = entity.transform.position;
-                camera_rotation = entity.transform.rotation;
+    if let Some((
+        entity,
+        Component::Camera {
+            projection,
+            fov_deg,
+            ortho_size,
+            near,
+            far,
+            ..
+        },
+    )) = camera
+    {
+        has_scene_camera = true;
+        if entity.parent.is_some() {
+            camera_position = scene_model
+                .world_transform(entity.id.as_str())
+                .map(|w| w.transform_point([0.0, 0.0, 0.0]))
+                .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
+            camera_rotation = scene_model
+                .world_rotation(entity.id.as_str())
+                .ok_or_else(|| hierarchy_error(entity.id.as_str()))?;
+        } else {
+            camera_position = entity.transform.position;
+            camera_rotation = entity.transform.rotation;
+        }
+        match projection {
+            Projection::Orthographic => {
+                if let Some(size) = ortho_size.filter(|s| s.is_finite() && *s > 0.0) {
+                    pixels_per_meter = f64::from(FRAME_HEIGHT) / size;
+                }
             }
-            match projection {
-                Projection::Orthographic => {
-                    if let Some(size) = ortho_size.filter(|s| s.is_finite() && *s > 0.0) {
-                        pixels_per_meter = f64::from(FRAME_HEIGHT) / size;
-                    }
-                }
-                Projection::Perspective => {
-                    // FOV ausente: default declarado de 60 graus.
-                    perspective = Some((fov_deg.unwrap_or(60.0), *near, *far));
-                }
+            Projection::Perspective => {
+                // FOV ausente: default declarado de 60 graus.
+                perspective = Some((fov_deg.unwrap_or(60.0), *near, *far));
             }
         }
-        _ => warnings.push(
-            "cena sem câmera; frame na vista ortográfica default da fatia 1 da #127".to_owned(),
-        ),
     }
     let mut lights = Vec::new();
     for entity in entities {
@@ -526,8 +526,36 @@ fn render_scene_frame(
             animation: *animation,
         })
         .collect();
-    let rendered = match perspective {
-        Some((fov_deg, near, far)) => render_meshes_perspective_with_lights(
+    // Sem câmera de cena: primeira câmera glTF alcançável na ordem
+    // dos draws (fatia 15 da #161). Pose inválida reprova estruturado.
+    let asset_camera = if has_scene_camera {
+        None
+    } else {
+        let mut found = None;
+        for (index, draw) in mesh_draws.iter().enumerate() {
+            match asset_camera_view(index, draw, FRAME_WIDTH, FRAME_HEIGHT) {
+                Ok(Some(view)) => {
+                    found = Some(view);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(PlayerError::invalid(
+                        "EXPORT_PLAYER_INVALID_CAMERA",
+                        format!("Câmera glTF do draw {index} inválida: {error}."),
+                    ));
+                }
+            }
+        }
+        if found.is_none() {
+            warnings.push(
+                "cena sem câmera; frame na vista ortográfica default da fatia 1 da #127".to_owned(),
+            );
+        }
+        found
+    };
+    let rendered = match (perspective, asset_camera) {
+        (Some((fov_deg, near, far)), _) => render_meshes_perspective_with_lights(
             &mesh_draws,
             MeshPerspectiveView {
                 width: FRAME_WIDTH,
@@ -540,7 +568,8 @@ fn render_scene_frame(
             },
             &lights,
         ),
-        None => render_meshes_ortho_with_lights(
+        (None, Some(view)) => render_meshes_camera_view(&mesh_draws, view, &lights),
+        (None, None) => render_meshes_ortho_with_lights(
             &mesh_draws,
             MeshView {
                 view: OrthoView {

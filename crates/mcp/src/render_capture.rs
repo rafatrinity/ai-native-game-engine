@@ -38,7 +38,14 @@
 //! no frame 0; sem a extensão, pose de repouso legada byte a byte.
 //! Seleção malformada, sem `mesh_renderer` ou com índice fora do
 //! asset é `RENDER_INVALID_ANIMATION` com pointer da entidade, antes
-//! de publicar qualquer PNG (inclusive debug-only). `seed` não altera o raster estático
+//! de publicar qualquer PNG (inclusive debug-only). Câmera glTF
+//! (fatia 15 da #161): se `camera_entity` não tem componente
+//! `camera` mas tem `mesh_renderer` cujo asset declara câmera
+//! alcançável da cena default, o pass `color` usa essa câmera
+//! (pose/projeção do asset, animação selecionada incluída) com
+//! diagnóstico `RENDER_GLTF_CAMERA_USED` no lugar do warning de
+//! componente ausente; sem câmera glTF, warning/legado atuais;
+//! debug AABB segue legado. `seed` não altera o raster estático
 //! determinístico e `budget` é trivialmente atendido (custo e GPU são
 //! zero no caminho CPU). Sem frame `color` nem `albedo` produzido,
 //! `black_frame` é `true` — nenhum dos dois finge sucesso; com um
@@ -101,10 +108,11 @@ use engine_assets::{ArtifactToolchain, GltfImporter, ImportedAsset};
 use engine_ir::pak::is_valid_pak_path;
 use engine_physics::sha256_prefixed;
 use engine_render::{
-    encode_png_cancellable, rasterize_debug_ortho_cancellable, rasterize_ortho_cancellable,
-    render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, CpuDebugView,
-    MeshAnimation, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView,
-    PngError, RasterError, SnapshotBody, SnapshotBodyKind,
+    asset_camera_view, encode_png_cancellable, rasterize_debug_ortho_cancellable,
+    rasterize_ortho_cancellable, render_meshes_camera_view, render_meshes_ortho_with_lights,
+    render_meshes_perspective_with_lights, CpuDebugView, MeshAnimation, MeshDraw, MeshLight,
+    MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError, SnapshotBody,
+    SnapshotBodyKind,
 };
 use engine_scene::{
     parse_animation_selection, AffineTransform, Component as SceneComponent, Entity, LightKind,
@@ -1752,8 +1760,46 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 } else {
                     (camera_position, camera_rotation)
                 };
-                let rendered = match projection {
-                    Some("perspective") => {
+                // Fatia 15 da #161: sem componente camera, câmera
+                // glTF alcançável do asset da própria entidade.
+                let gltf_camera = if has_camera_component {
+                    None
+                } else if let Some(index) = mesh_specs
+                    .iter()
+                    .position(|spec| spec.entity_index == camera_index)
+                {
+                    match asset_camera_view(index, &draws[index], width, height) {
+                        Ok(view) => view,
+                        Err(error) => {
+                            return Err(ToolError::new(
+                                "RENDER_INVALID_CAMERA",
+                                format!("Câmera glTF de '{camera_entity}' inválida: {error}."),
+                                Some("Corrija câmeras/pose do asset glTF."),
+                            )
+                            .file(scene_path.clone())
+                            .pointer(format!("/entities/{camera_index}/components")));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if gltf_camera.is_some() {
+                    diagnostics.retain(|d| d["code"] != "RENDER_CAMERA_COMPONENT_MISSING");
+                    diagnostics.push(diagnostic(
+                        "RENDER_GLTF_CAMERA_USED",
+                        "info",
+                        Some(&scene_path),
+                        Some("/camera_entity"),
+                        format!(
+                            "Entidade '{camera_entity}' sem componente camera; pass color usa a câmera glTF alcançável do asset dela."
+                        ),
+                        "Declare um componente camera para controlar a vista pela cena.",
+                        Some(json!({ "camera_entity": camera_entity })),
+                    ));
+                }
+                let rendered = match (projection, gltf_camera) {
+                    (_, Some(view)) => render_meshes_camera_view(&draws, view, &lights),
+                    (Some("perspective"), None) => {
                         let component = camera_component.as_ref().ok_or_else(|| {
                             ToolError::new(
                                 "RENDER_INVALID_CAMERA",
@@ -1789,7 +1835,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                             &lights,
                         )
                     }
-                    _ => {
+                    (_, None) => {
                         let ortho_size = camera_component
                             .as_ref()
                             .and_then(|c| c.get("ortho_size"))
@@ -2706,6 +2752,34 @@ mod tests {
                 "RENDER_SHAPE_UNSUPPORTED",
                 "RENDER_BODIES_NOT_IN_MESH_COLOR"
             ]
+        );
+    }
+
+    #[test]
+    fn gltf_camera_used_when_camera_entity_has_no_camera_component() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let gltf = fs::read_to_string(fixture.root.join("assets/hero.gltf"))
+            .unwrap_or_default()
+            .replace(r#""scenes":[{"nodes":[0]}]"#, r#""scenes":[{"nodes":[0,1]}]"#)
+            .replace(
+                r#""nodes":[{"mesh":0}]"#,
+                r#""nodes":[{"mesh":0},{"camera":0,"translation":[0.0,0.0,4.0]}],"cameras":[{"type":"perspective","perspective":{"yfov":1.0471975511965976,"znear":0.1}}]"#,
+            );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"hero","transform":{"position":[0.0,0.0,0.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture
+            .capture(json!({ "camera_entity": "hero" }))
+            .unwrap_or(Value::Null);
+        assert_eq!(value["black_frame"], false, "{value}");
+        assert_eq!(codes(&value), ["RENDER_GLTF_CAMERA_USED"], "{value}");
+        let again = fixture
+            .capture(json!({ "camera_entity": "hero" }))
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            value["images"][0]["sha256"], again["images"][0]["sha256"],
+            "hash determinístico via câmera glTF"
         );
     }
 

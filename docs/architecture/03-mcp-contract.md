@@ -203,7 +203,15 @@ ele não expressa são estas:
   sem fallback para pose local; hierarquia inválida de entidade
   sem relação com malha/câmera não reprova a captura. Entidade nomeada
   sem componente `camera` captura mesmo assim, com warning
-  `RENDER_CAMERA_COMPONENT_MISSING` — nunca em silêncio.
+  `RENDER_CAMERA_COMPONENT_MISSING` — nunca em silêncio. Exceção
+  (fatia 15 da #161): se essa entidade tem `mesh_renderer` cujo
+  asset declara câmera glTF alcançável da cena default, o pass
+  `color` usa a pose/projeção dessa câmera (animação selecionada
+  incluída) e o diagnóstico é `RENDER_GLTF_CAMERA_USED` (info) no
+  lugar do warning; passes de debug seguem na vista AABB legada e
+  o intervalo de `depth` segue o declarado sem componente. Pose
+  glTF inválida (shear/escala não-uniforme) é
+  `RENDER_INVALID_CAMERA` sem PNG parcial.
 - **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula
   viram AABB pela mesma conversão do C1 (`shape_half_extents`),
   meia-extensões multiplicadas por `|scale|`; pintados estáticos →

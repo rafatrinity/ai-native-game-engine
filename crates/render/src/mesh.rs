@@ -27,8 +27,8 @@
 use std::rc::Rc;
 
 use engine_assets::{
-    AlphaMode, AnimationInterpolation, AnimationPath, DecodedImage, FilterMode, ImportedAsset,
-    PbrMaterial, Sampler, TextureImage, TextureRef, WrapMode, MAX_MORPH_TARGETS,
+    AlphaMode, AnimationInterpolation, AnimationPath, CameraProjection, DecodedImage, FilterMode,
+    ImportedAsset, PbrMaterial, Sampler, TextureImage, TextureRef, WrapMode, MAX_MORPH_TARGETS,
 };
 use engine_scene::AffineTransform;
 
@@ -82,6 +82,51 @@ pub struct MeshPerspectiveView {
     pub camera_position: [f64; 3],
     /// Orientação da câmera, quaternion `[x, y, z, w]` não-nulo.
     pub camera_rotation: [f64; 4],
+}
+
+/// Vista resolvida de uma câmera glTF (fatia 15 da #161): pose de
+/// mundo + projeção declarada, pronta para
+/// [`render_meshes_camera_view`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MeshCameraView {
+    /// Ortográfica: semi-extensões com sinal (negativo espelha).
+    Orthographic {
+        /// Largura do frame.
+        width: u32,
+        /// Altura do frame.
+        height: u32,
+        /// Semi-largura em metros de mundo, não-nula.
+        xmag: f64,
+        /// Semi-altura em metros de mundo, não-nula.
+        ymag: f64,
+        /// Plano próximo `>= 0`.
+        near: f64,
+        /// Plano distante `> near`.
+        far: f64,
+        /// Posição da câmera no mundo.
+        camera_position: [f64; 3],
+        /// Orientação quaternion `[x, y, z, w]`.
+        camera_rotation: [f64; 4],
+    },
+    /// Perspectiva: FOV vertical em radianos.
+    Perspective {
+        /// Largura do frame.
+        width: u32,
+        /// Altura do frame.
+        height: u32,
+        /// FOV vertical em radianos `(0, π)`.
+        yfov_rad: f64,
+        /// Aspecto declarado; `None` usa o aspecto do frame.
+        aspect_ratio: Option<f64>,
+        /// Plano próximo `> 0`.
+        near: f64,
+        /// Plano distante opcional; `None` sem clipping distante.
+        far: Option<f64>,
+        /// Posição da câmera no mundo.
+        camera_position: [f64; 3],
+        /// Orientação quaternion `[x, y, z, w]`.
+        camera_rotation: [f64; 4],
+    },
 }
 
 /// Tipo de luz de cena (espelha IR v1, sem depender do schema).
@@ -502,6 +547,13 @@ fn sample_weights_sampler(
 /// Sem nós: legado (todas as meshes, sem skin/animação — declarar
 /// animação sem nós reprova). Grafo/skin/animação inválidos reprovam.
 fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>, MeshRenderError> {
+    resolve_draw(index, draw).map(|(instances, _world)| instances)
+}
+
+fn resolve_draw(
+    index: usize,
+    draw: &MeshDraw<'_>,
+) -> Result<(Vec<Instance>, Vec<Option<AffineTransform>>), MeshRenderError> {
     let invalid = |reason: &str| MeshRenderError::InvalidDraw {
         index,
         reason: reason.to_owned(),
@@ -514,14 +566,17 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
         if draw.animation.is_some() {
             return Err(invalid("animação sem nós"));
         }
-        return Ok((0..asset.meshes.len())
-            .map(|mesh| Instance {
-                mesh,
-                transform: draw.transform,
-                joint_matrices: Vec::new(),
-                morph_weights: default_morph_weights(asset, mesh),
-            })
-            .collect());
+        return Ok((
+            (0..asset.meshes.len())
+                .map(|mesh| Instance {
+                    mesh,
+                    transform: draw.transform,
+                    joint_matrices: Vec::new(),
+                    morph_weights: default_morph_weights(asset, mesh),
+                })
+                .collect(),
+            Vec::new(),
+        ));
     }
     let mut parent = vec![usize::MAX; asset.nodes.len()];
     for (i, node) in asset.nodes.iter().enumerate() {
@@ -537,6 +592,9 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
         }
         if node.skin.is_some_and(|s| s >= asset.skins.len()) {
             return Err(invalid("skin de nó fora da lista"));
+        }
+        if node.camera.is_some_and(|c| c >= asset.cameras.len()) {
+            return Err(invalid("câmera de nó fora da lista"));
         }
         if let Some(weights) = &node.morph_weights {
             let target_count = node
@@ -761,7 +819,236 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
             }
         }
     }
-    Ok(out)
+    Ok((out, world))
+}
+
+fn camera_projection_valid(projection: &CameraProjection) -> bool {
+    match *projection {
+        CameraProjection::Perspective {
+            aspect_ratio,
+            yfov,
+            zfar,
+            znear,
+        } => {
+            aspect_ratio.is_none_or(|v| v.is_finite() && v > 0.0)
+                && yfov.is_finite()
+                && yfov > 0.0
+                && yfov < std::f64::consts::PI
+                && znear.is_finite()
+                && znear > 0.0
+                && zfar.is_none_or(|v| v.is_finite() && v > znear)
+        }
+        CameraProjection::Orthographic {
+            xmag,
+            ymag,
+            zfar,
+            znear,
+        } => {
+            xmag.is_finite()
+                && xmag != 0.0
+                && ymag.is_finite()
+                && ymag != 0.0
+                && znear.is_finite()
+                && znear >= 0.0
+                && zfar.is_finite()
+                && zfar > znear
+        }
+    }
+}
+
+/// Quaternion + escala uniforme da base afim da câmera. Shear ou
+/// escala não-uniforme não têm pose de câmera pura: `None` reprova.
+fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4], f64)> {
+    if !transform.is_valid() {
+        return None;
+    }
+    let m = transform.matrix;
+    let columns = [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ];
+    let lengths = columns.map(|c| dot(c, c).sqrt());
+    let scale = lengths[0];
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    // Tolerância relativa: TRS importado/animado compõe com erro f64
+    // pequeno; shear real é ordens de magnitude maior.
+    if lengths
+        .iter()
+        .any(|len| !len.is_finite() || (len / scale - 1.0).abs() > 1e-9)
+    {
+        return None;
+    }
+    let basis = columns.map(|c| scale_vec(c, 1.0 / scale));
+    if dot(basis[0], basis[1]).abs() > 1e-9
+        || dot(basis[0], basis[2]).abs() > 1e-9
+        || dot(basis[1], basis[2]).abs() > 1e-9
+    {
+        return None;
+    }
+    // Linhas da rotação para a conversão matriz -> quaternion.
+    let r = [
+        [basis[0][0], basis[1][0], basis[2][0]],
+        [basis[0][1], basis[1][1], basis[2][1]],
+        [basis[0][2], basis[1][2], basis[2][2]],
+    ];
+    let trace = r[0][0] + r[1][1] + r[2][2];
+    let quaternion = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (r[2][1] - r[1][2]) / s,
+            (r[0][2] - r[2][0]) / s,
+            (r[1][0] - r[0][1]) / s,
+            0.25 * s,
+        ]
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
+        [
+            0.25 * s,
+            (r[0][1] + r[1][0]) / s,
+            (r[0][2] + r[2][0]) / s,
+            (r[2][1] - r[1][2]) / s,
+        ]
+    } else if r[1][1] > r[2][2] {
+        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
+        [
+            (r[0][1] + r[1][0]) / s,
+            0.25 * s,
+            (r[1][2] + r[2][1]) / s,
+            (r[0][2] - r[2][0]) / s,
+        ]
+    } else {
+        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
+        [
+            (r[0][2] + r[2][0]) / s,
+            (r[1][2] + r[2][1]) / s,
+            0.25 * s,
+            (r[1][0] - r[0][1]) / s,
+        ]
+    };
+    let quaternion = normalize_quaternion(quaternion)?;
+    Some((
+        transform.transform_point([0.0, 0.0, 0.0]),
+        quaternion,
+        scale,
+    ))
+}
+
+fn scale_vec(v: V3, factor: f64) -> V3 {
+    [v[0] * factor, v[1] * factor, v[2] * factor]
+}
+
+/// Resolve a primeira câmera alcançável da cena default do asset
+/// (DFS determinística raízes/filhos, fatia 15 da #161), com pose
+/// entidade × cadeia de nós e animação selecionada amostrada.
+/// `Ok(None)` sem câmera alcançável; asset direto inválido reprova.
+///
+/// # Errors
+/// [`MeshRenderError`] em draw/câmera/pose inválidos.
+pub fn asset_camera_view(
+    index: usize,
+    draw: &MeshDraw<'_>,
+    width: u32,
+    height: u32,
+) -> Result<Option<MeshCameraView>, MeshRenderError> {
+    let invalid = |reason: &str| MeshRenderError::InvalidDraw {
+        index,
+        reason: reason.to_owned(),
+    };
+    if draw
+        .asset
+        .cameras
+        .iter()
+        .any(|camera| !camera_projection_valid(&camera.projection))
+    {
+        return Err(invalid("câmera glTF fora do contrato"));
+    }
+    if draw.asset.nodes.is_empty() {
+        // Câmera sem nó não é alcançável; legado sem nós intacto,
+        // mas animação/raízes inválidas seguem reprovando.
+        resolve_draw(index, draw)?;
+        return Ok(None);
+    }
+    let (_instances, world) = resolve_draw(index, draw)?;
+    let mut visited = vec![false; draw.asset.nodes.len()];
+    for root in &draw.asset.scene_roots {
+        let mut stack = vec![*root];
+        while let Some(node_index) = stack.pop() {
+            if visited[node_index] {
+                return Err(invalid("ciclo de nós"));
+            }
+            visited[node_index] = true;
+            let node = &draw.asset.nodes[node_index];
+            if let Some(camera_index) = node.camera {
+                let camera = &draw.asset.cameras[camera_index];
+                let transform =
+                    world[node_index].ok_or_else(|| invalid("nó de câmera sem mundo resolvido"))?;
+                let (camera_position, camera_rotation, scale) = camera_pose(transform)
+                    .ok_or_else(|| invalid("pose de câmera com shear/escala não-uniforme"))?;
+                let view = match camera.projection {
+                    CameraProjection::Perspective {
+                        aspect_ratio,
+                        yfov,
+                        zfar,
+                        znear,
+                    } => MeshCameraView::Perspective {
+                        width,
+                        height,
+                        yfov_rad: yfov,
+                        aspect_ratio,
+                        near: znear * scale,
+                        far: zfar.map(|far| far * scale),
+                        camera_position,
+                        camera_rotation,
+                    },
+                    CameraProjection::Orthographic {
+                        xmag,
+                        ymag,
+                        zfar,
+                        znear,
+                    } => MeshCameraView::Orthographic {
+                        width,
+                        height,
+                        xmag: xmag * scale,
+                        ymag: ymag * scale,
+                        near: znear * scale,
+                        far: zfar * scale,
+                        camera_position,
+                        camera_rotation,
+                    },
+                };
+                // Escala extrema pode estourar os planos: reprova.
+                let finite = match view {
+                    MeshCameraView::Perspective { near, far, .. } => {
+                        near.is_finite() && far.is_none_or(|far| far.is_finite() && far > near)
+                    }
+                    MeshCameraView::Orthographic {
+                        xmag,
+                        ymag,
+                        near,
+                        far,
+                        ..
+                    } => {
+                        xmag.is_finite()
+                            && ymag.is_finite()
+                            && near.is_finite()
+                            && far.is_finite()
+                            && far > near
+                    }
+                };
+                if !finite {
+                    return Err(invalid("planos de câmera não-finitos após escala"));
+                }
+                return Ok(Some(view));
+            }
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderError> {
@@ -772,6 +1059,14 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
     let t = &draw.transform;
     if !t.is_valid() {
         return Err(invalid("transform afim não-finito ou determinante <= 0"));
+    }
+    if draw
+        .asset
+        .cameras
+        .iter()
+        .any(|camera| !camera_projection_valid(&camera.projection))
+    {
+        return Err(invalid("câmera glTF fora do contrato"));
     }
     let instances = resolve_instances(index, draw)?;
     let mut triangles = 0usize;
@@ -1643,13 +1938,17 @@ fn clip_plane(poly: Vec<ClipVertex>, limit: f64, keep_below: bool) -> Vec<ClipVe
 
 enum Projection {
     Ortho {
-        pixels_per_meter: f64,
+        scale_x: f64,
+        scale_y: f64,
         center: [f64; 2],
+        near: Option<f64>,
+        far: Option<f64>,
     },
     Perspective {
         tan_half_fov: f64,
+        aspect_ratio: Option<f64>,
         near: f64,
-        far: f64,
+        far: Option<f64>,
     },
 }
 
@@ -1687,8 +1986,11 @@ pub fn render_meshes_ortho_with_lights(
         view.width,
         view.height,
         Projection::Ortho {
-            pixels_per_meter: view.pixels_per_meter,
+            scale_x: view.pixels_per_meter,
+            scale_y: view.pixels_per_meter,
             center: view.center,
+            near: None,
+            far: None,
         },
         mesh_view.camera_position,
         mesh_view.camera_rotation,
@@ -1733,13 +2035,101 @@ pub fn render_meshes_perspective_with_lights(
         view.height,
         Projection::Perspective {
             tan_half_fov: (view.fov_deg.to_radians() / 2.0).tan(),
+            aspect_ratio: None,
             near: view.near,
-            far: view.far,
+            far: Some(view.far),
         },
         view.camera_position,
         view.camera_rotation,
         lights,
     )
+}
+
+/// Renderiza com a vista de câmera glTF resolvida (fatia 15 da
+/// #161): perspectiva honra `aspectRatio`/`zfar` opcionais;
+/// ortográfica honra `xmag`/`ymag` com sinal e clipping near/far.
+///
+/// # Errors
+/// [`MeshRenderError`] em vista/draw/luz inválidos.
+pub fn render_meshes_camera_view(
+    draws: &[MeshDraw<'_>],
+    view: MeshCameraView,
+    lights: &[MeshLight],
+) -> Result<MeshRender, MeshRenderError> {
+    match view {
+        MeshCameraView::Orthographic {
+            width,
+            height,
+            xmag,
+            ymag,
+            near,
+            far,
+            camera_position,
+            camera_rotation,
+        } => {
+            if !xmag.is_finite()
+                || xmag == 0.0
+                || !ymag.is_finite()
+                || ymag == 0.0
+                || !near.is_finite()
+                || near < 0.0
+                || !far.is_finite()
+                || far <= near
+            {
+                return Err(MeshRenderError::InvalidView);
+            }
+            render_meshes(
+                draws,
+                width,
+                height,
+                Projection::Ortho {
+                    scale_x: f64::from(width) / (2.0 * xmag),
+                    scale_y: f64::from(height) / (2.0 * ymag),
+                    center: [0.0, 0.0],
+                    near: Some(near),
+                    far: Some(far),
+                },
+                camera_position,
+                camera_rotation,
+                lights,
+            )
+        }
+        MeshCameraView::Perspective {
+            width,
+            height,
+            yfov_rad,
+            aspect_ratio,
+            near,
+            far,
+            camera_position,
+            camera_rotation,
+        } => {
+            if !yfov_rad.is_finite()
+                || yfov_rad <= 0.0
+                || yfov_rad >= std::f64::consts::PI
+                || aspect_ratio.is_some_and(|v| !v.is_finite() || v <= 0.0)
+                || !near.is_finite()
+                || near <= 0.0
+                || far.is_some_and(|far| !far.is_finite() || far <= near)
+            {
+                return Err(MeshRenderError::InvalidView);
+            }
+            render_meshes(
+                draws,
+                width,
+                height,
+                Projection::Perspective {
+                    tan_half_fov: (yfov_rad / 2.0).tan(),
+                    aspect_ratio,
+                    near,
+                    far,
+                },
+                camera_position,
+                camera_rotation,
+                lights,
+            )
+        }
+    }
 }
 
 fn render_meshes(
@@ -2086,9 +2476,21 @@ fn render_meshes(
                             uv: uvs.map(|u| u[i]),
                         })
                         .collect();
-                    if let Projection::Perspective { near, far, .. } = projection {
-                        poly = clip_plane(poly, -near, true);
-                        poly = clip_plane(poly, -far, false);
+                    match projection {
+                        Projection::Perspective { near, far, .. } => {
+                            poly = clip_plane(poly, -near, true);
+                            if let Some(far) = far {
+                                poly = clip_plane(poly, -far, false);
+                            }
+                        }
+                        Projection::Ortho { near, far, .. } => {
+                            if let Some(near) = near {
+                                poly = clip_plane(poly, -near, true);
+                            }
+                            if let Some(far) = far {
+                                poly = clip_plane(poly, -far, false);
+                            }
+                        }
                     }
                     for fan in 1..poly.len().saturating_sub(1) {
                         let verts = [poly[0], poly[fan], poly[fan + 1]];
@@ -2133,19 +2535,25 @@ fn render_meshes(
         // clipado em [near, far]; inv_depth pondera os atributos.
         let (proj, inv_depth) = match projection {
             Projection::Ortho {
-                pixels_per_meter,
+                scale_x,
+                scale_y,
                 center,
+                ..
             } => (
                 tri.points.map(|p| {
                     [
-                        (p[0] - center[0]) * pixels_per_meter + width as f64 / 2.0,
-                        height as f64 / 2.0 - (p[1] - center[1]) * pixels_per_meter,
+                        (p[0] - center[0]) * scale_x + width as f64 / 2.0,
+                        height as f64 / 2.0 - (p[1] - center[1]) * scale_y,
                     ]
                 }),
                 [1.0; 3],
             ),
-            Projection::Perspective { tan_half_fov, .. } => {
-                let aspect = width as f64 / height as f64;
+            Projection::Perspective {
+                tan_half_fov,
+                aspect_ratio,
+                ..
+            } => {
+                let aspect = aspect_ratio.unwrap_or(width as f64 / height as f64);
                 (
                     tri.points.map(|p| {
                         let d = -p[2];
