@@ -5182,6 +5182,13 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
             m.volume_extension_present = false;
             m.thickness_factor = 0.0;
         },
+        // Fator positivo sem metadado de extensão também exige volume:
+        // asset direto não pode ativar dispersion sem KHR_materials_volume.
+        |m: &mut PbrMaterial| {
+            m.dispersion_factor = 1.0;
+            m.dispersion_extension_present = false;
+            m.volume_extension_present = false;
+        },
     ] {
         let mut bad = material([1.0, 1.0, 1.0, 1.0]);
         mutate(&mut bad);

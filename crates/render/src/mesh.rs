@@ -1447,7 +1447,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             && material.dispersion_factor >= 0.0
             // The importer preserves extension presence separately from
             // thickness because a valid volume may have thicknessFactor=0.
-            && (!material.dispersion_extension_present || material.volume_extension_present)
+            && (!(material.dispersion_extension_present || material.dispersion_factor > 0.0)
+                || material.volume_extension_present)
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
