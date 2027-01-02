@@ -95,9 +95,9 @@ pub enum MeshCameraView {
         width: u32,
         /// Altura do frame.
         height: u32,
-        /// Semi-largura em metros de mundo, não-nula.
+        /// Semi-largura em metros de mundo, `> 0`.
         xmag: f64,
-        /// Semi-altura em metros de mundo, não-nula.
+        /// Semi-altura em metros de mundo, `> 0`.
         ymag: f64,
         /// Plano próximo `>= 0`.
         near: f64,

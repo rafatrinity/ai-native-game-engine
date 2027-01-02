@@ -306,9 +306,9 @@ pub enum CameraProjection {
     },
     /// Ortográfica: semi-extensões positivas conforme glTF 2.0.
     Orthographic {
-        /// Semi-largura em metros, não-nula.
+        /// Semi-largura em metros, `> 0`.
         xmag: f64,
-        /// Semi-altura em metros, não-nula.
+        /// Semi-altura em metros, `> 0`.
         ymag: f64,
         /// Plano distante `> znear`.
         zfar: f64,
