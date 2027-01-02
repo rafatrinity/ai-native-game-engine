@@ -626,3 +626,54 @@ fn morph_weights_amostrados_no_player_com_hash_deterministico() {
     assert_ne!(half.frame_hash, full.frame_hash);
     assert_ne!(half.frame_hash, legacy.frame_hash);
 }
+
+#[test]
+fn camera_gltf_usada_sem_camera_de_cena_no_player() {
+    let bin = quad_bin();
+    let gltf = quad_gltf(bin.len())
+        .replace(
+            r#""scenes":[{"nodes":[0]}]"#,
+            r#""scenes":[{"nodes":[0,1]}]"#,
+        )
+        .replace(
+            r#""nodes":[{"mesh":0}]"#,
+            r#""nodes":[{"mesh":0},{"camera":0,"translation":[0.0,0.0,4.0]}],"cameras":[{"type":"perspective","perspective":{"yfov":1.0471975511965976,"znear":0.1}}]"#,
+        );
+    // Cena sem entidade de câmera; escala uniforme p/ pose pura.
+    let scene = SCENE
+        .replace(
+            r#"{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0,"main":true}]},"#,
+            "",
+        )
+        .replace(r#""scale":[2.0,2.0,1.0]"#, r#""scale":[1.0,1.0,1.0]"#);
+    let pak = manual_pak(
+        &scene,
+        vec![
+            ("assets/hero.gltf", gltf.clone().into_bytes()),
+            ("assets/hero.bin", bin.clone()),
+        ],
+    );
+    let report = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        !report.warnings.iter().any(|w| w.contains("sem câmera")),
+        "câmera glTF dispensa o warning de default: {:?}",
+        report.warnings
+    );
+    let again = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(report.frame_hash, again.frame_hash, "hash determinístico");
+    let frame =
+        engine_render::decode_png(&report.frame_png).unwrap_or_else(|_| std::process::abort());
+    let center = ((90 * 320) + 160) * 4;
+    assert!(frame.pixels[center] > 100, "quad no centro via câmera glTF");
+    // Com câmera de cena, ela vence e o frame difere.
+    let scene_with_camera = SCENE.replace(r#""scale":[2.0,2.0,1.0]"#, r#""scale":[1.0,1.0,1.0]"#);
+    let pak = manual_pak(
+        &scene_with_camera,
+        vec![
+            ("assets/hero.gltf", gltf.into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    );
+    let with_scene_camera = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(report.frame_hash, with_scene_camera.frame_hash);
+}

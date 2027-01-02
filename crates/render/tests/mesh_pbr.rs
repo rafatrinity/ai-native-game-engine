@@ -4,13 +4,15 @@
 use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
 use engine_assets::{
     AlphaMode, Animation, AnimationChannel, AnimationInterpolation, AnimationPath,
-    AnimationSampler, DecodedImage, FilterMode, ImportedAsset, Mesh, MorphTarget, Node,
-    PbrMaterial, Primitive, Sampler, Skin, Texture, TextureImage, TextureRef, WrapMode,
+    AnimationSampler, Camera, CameraProjection, DecodedImage, FilterMode, ImportedAsset, Mesh,
+    MorphTarget, Node, PbrMaterial, Primitive, Sampler, Skin, Texture, TextureImage, TextureRef,
+    WrapMode,
 };
 use engine_render::{
-    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
-    render_meshes_perspective_with_lights, MeshAnimation, MeshDraw, MeshLight, MeshLightKind,
-    MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
+    asset_camera_view, render_meshes_camera_view, render_meshes_ortho,
+    render_meshes_ortho_with_lights, render_meshes_perspective,
+    render_meshes_perspective_with_lights, MeshAnimation, MeshCameraView, MeshDraw, MeshLight,
+    MeshLightKind, MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
 };
 use engine_scene::Transform;
 
@@ -80,6 +82,7 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
         scene_roots: vec![],
         skins: vec![],
         animations: vec![],
+        cameras: vec![],
     }
 }
 
@@ -1362,6 +1365,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     // Pai desloca +0.5; filho mesh em -0.5 volta ao centro.
     asset.nodes = vec![node(None, vec![1], 0.5), node(Some(0), vec![], -0.5)];
@@ -1423,6 +1427,7 @@ fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     asset.nodes = vec![
         node(Some(0), vec![]),
@@ -1451,6 +1456,7 @@ fn nos_gltf_invalidos_falham_isoladamente() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
@@ -1532,6 +1538,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             scale: [1.0; 3],
             has_matrix: false,
             morph_weights: None,
+            camera: None,
         }];
         asset.scene_roots = vec![0];
         asset
@@ -1556,6 +1563,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             scale: [1.0; 3],
             has_matrix: false,
             morph_weights: None,
+            camera: None,
         },
         Node {
             name: None,
@@ -1572,6 +1580,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             scale: [1.0; 3],
             has_matrix: false,
             morph_weights: None,
+            camera: None,
         },
     ];
     asset.scene_roots = vec![0];
@@ -1784,6 +1793,7 @@ fn skinning_e_animacao_movimentam_frame() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     asset.nodes = vec![node(Some(0), Some(0), 0.0), node(None, None, 0.5)];
     asset.scene_roots = vec![0, 1];
@@ -1924,6 +1934,7 @@ fn animacao_rotacao_e_escala_e_invalidos() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     asset.nodes = vec![node(None, vec![1]), node(Some(0), vec![])];
     asset.scene_roots = vec![0];
@@ -2060,6 +2071,7 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
             scale: [1.0; 3],
             has_matrix: false,
             morph_weights: None,
+            camera: None,
         };
         asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
         asset.scene_roots = vec![0, 1];
@@ -2162,6 +2174,7 @@ fn skinning_blend_duas_juntas_e_cubic_rotacao() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     asset.nodes = vec![
         node(Some(0), Some(0), 0.0),
@@ -2246,6 +2259,7 @@ fn amostragem_ramos_restantes() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
     asset.scene_roots = vec![0, 1];
@@ -2346,6 +2360,7 @@ fn skinning_matriz_misturada_singular_reprova() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     };
     asset.nodes = vec![
         node(Some(0), Some(0), identity),
@@ -2400,6 +2415,7 @@ fn morph_asset() -> ImportedAsset {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     }];
     asset.scene_roots = vec![0];
     asset
@@ -2597,6 +2613,7 @@ fn morph_antes_do_skinning() {
         scale: [1.0; 3],
         has_matrix: false,
         morph_weights: None,
+        camera: None,
     });
     asset.scene_roots = vec![0, 1];
     asset.skins = vec![Skin {
@@ -2724,4 +2741,537 @@ fn morph_direto_invalido_reprova_sem_panic() {
         })
     )
     .is_err());
+}
+
+fn camera_node(mesh: Option<usize>, camera: Option<usize>, tx: f64, tz: f64) -> Node {
+    Node {
+        name: None,
+        mesh,
+        children: vec![],
+        transform: [
+            [1.0, 0.0, 0.0, tx],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, tz],
+        ],
+        skin: None,
+        translation: [tx, 0.0, tz],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+        morph_weights: None,
+        camera,
+    }
+}
+
+fn camera_asset(projection: CameraProjection) -> ImportedAsset {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.cameras = vec![Camera {
+        name: Some("main".into()),
+        projection,
+    }];
+    asset.nodes = vec![
+        camera_node(Some(0), None, 0.0, 0.0),
+        camera_node(None, Some(0), 0.0, 8.0),
+    ];
+    asset.scene_roots = vec![0, 1];
+    asset
+}
+
+#[test]
+fn camera_gltf_perspectiva_resolve_pose_e_renderiza() {
+    let asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: Some(1.0),
+        yfov: std::f64::consts::FRAC_PI_3,
+        zfar: None,
+        znear: 0.1,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform {
+            position: [0.0, 0.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            ..Transform::default()
+        }
+        .into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    // A escala da entidade transforma a posição, mas é ignorada na
+    // view matrix e não altera os planos da projeção glTF.
+    assert_eq!(
+        view,
+        MeshCameraView::Perspective {
+            width: 32,
+            height: 32,
+            yfov_rad: std::f64::consts::FRAC_PI_3,
+            aspect_ratio: Some(1.0),
+            near: 0.1,
+            far: None,
+            camera_position: [0.0, 0.0, 16.0],
+            camera_rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    );
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 2);
+    assert!(center_pixel(&out.frame)[0] > 100);
+    assert_eq!(
+        out,
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort())
+    );
+    // Sem câmera alcançável: None, legado preservado.
+    let mut legacy = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: Some(100.0),
+        znear: 0.1,
+    });
+    legacy.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &legacy,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert_eq!(
+        asset_camera_view(0, &draw, 32, 32).unwrap_or_else(|_| std::process::abort()),
+        None
+    );
+}
+
+#[test]
+fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
+    for scale in [[2.0, 3.0, 4.0], [1e-20, 1e-10, 1e-5]] {
+        for projection in [
+            CameraProjection::Perspective {
+                aspect_ratio: Some(1.5),
+                yfov: 0.8,
+                zfar: Some(120.0),
+                znear: 0.2,
+            },
+            CameraProjection::Orthographic {
+                xmag: 2.0,
+                ymag: 3.0,
+                zfar: 120.0,
+                znear: 0.2,
+            },
+        ] {
+            let mut asset = camera_asset(projection);
+            // Escala não-uniforme diretamente no nó que instancia a câmera.
+            // glTF §3.10.2 manda ignorá-la ao derivar a view matrix.
+            // Inclui escalas muito pequenas, mas ainda invertíveis.
+            asset.nodes[1].transform = [
+                [scale[0], 0.0, 0.0, 0.0],
+                [0.0, scale[1], 0.0, 0.0],
+                [0.0, 0.0, scale[2], 8.0],
+            ];
+            let draw = MeshDraw {
+                asset: &asset,
+                transform: Transform::default().into(),
+                animation: None,
+            };
+            let view = asset_camera_view(0, &draw, 32, 32)
+                .unwrap_or_else(|_| std::process::abort())
+                .unwrap_or_else(|| std::process::abort());
+            match (projection, view) {
+                (
+                    CameraProjection::Perspective { .. },
+                    MeshCameraView::Perspective {
+                        near,
+                        far,
+                        camera_position,
+                        camera_rotation,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(near, 0.2);
+                    assert_eq!(far, Some(120.0));
+                    assert_eq!(camera_position, [0.0, 0.0, 8.0]);
+                    assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
+                }
+                (
+                    CameraProjection::Orthographic { .. },
+                    MeshCameraView::Orthographic {
+                        xmag,
+                        ymag,
+                        near,
+                        far,
+                        camera_position,
+                        camera_rotation,
+                        ..
+                    },
+                ) => {
+                    assert_eq!((xmag, ymag, near, far), (2.0, 3.0, 0.2, 120.0));
+                    assert_eq!(camera_position, [0.0, 0.0, 8.0]);
+                    assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
+                }
+                _ => std::process::abort(),
+            }
+        }
+    }
+}
+
+#[test]
+fn camera_gltf_ortografica_positiva_e_clipping() {
+    // Semi-extensões positivas preservam a orientação: quad +x aparece à direita.
+    let mut asset = camera_asset(CameraProjection::Orthographic {
+        xmag: 1.0,
+        ymag: 1.0,
+        zfar: 100.0,
+        znear: 0.0,
+    });
+    asset.nodes[0] = camera_node(Some(0), None, 0.5, 0.0);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(pixel(&out.frame, 6, 16), [16, 24, 40, 255]);
+    assert!(pixel(&out.frame, 26, 16)[0] > 100);
+    // Near além do quad (distância 8): clipping remove tudo.
+    let asset = camera_asset(CameraProjection::Orthographic {
+        xmag: 1.0,
+        ymag: 1.0,
+        zfar: 100.0,
+        znear: 9.0,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    assert_eq!(center_pixel(&out.frame), [16, 24, 40, 255]);
+}
+
+#[test]
+fn camera_gltf_animada_e_primeira_alcancavel() {
+    let mut asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: Some(100.0),
+        znear: 0.1,
+    });
+    // Segunda câmera alcançável depois: a primeira (DFS) vence.
+    asset.cameras.push(Camera {
+        name: None,
+        projection: CameraProjection::Orthographic {
+            xmag: 1.0,
+            ymag: 1.0,
+            zfar: 100.0,
+            znear: 0.0,
+        },
+    });
+    asset.nodes.push(camera_node(None, Some(1), 0.0, 4.0));
+    asset.scene_roots.push(2);
+    asset.animations = vec![Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            sampler: 0,
+            node: 1,
+            path: AnimationPath::Translation,
+        }],
+        samplers: vec![AnimationSampler {
+            times: vec![0.0, 1.0],
+            values: vec![[0.0, 0.0, 8.0, 0.0], [1.0, 0.0, 8.0, 0.0]],
+            components: 3,
+            interpolation: AnimationInterpolation::Linear,
+            scalar_values: vec![],
+        }],
+    }];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: Some(MeshAnimation {
+            index: 0,
+            time_seconds: 1.0,
+        }),
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    assert!(matches!(
+        view,
+        MeshCameraView::Perspective {
+            camera_position: [1.0, 0.0, 8.0],
+            ..
+        }
+    ));
+}
+
+#[test]
+fn camera_gltf_direta_invalida_reprova_sem_panic() {
+    let perspective = CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: Some(100.0),
+        znear: 0.1,
+    };
+    type Mutate = Box<dyn Fn(&mut ImportedAsset)>;
+    let cases: Vec<Mutate> = vec![
+        Box::new(|a| a.nodes[1].camera = Some(9)),
+        Box::new(|a| {
+            a.cameras[0].projection = CameraProjection::Perspective {
+                aspect_ratio: Some(0.0),
+                yfov: 1.0,
+                zfar: None,
+                znear: 0.1,
+            }
+        }),
+        Box::new(|a| {
+            a.cameras[0].projection = CameraProjection::Orthographic {
+                xmag: 0.0,
+                ymag: 1.0,
+                zfar: 10.0,
+                znear: 0.0,
+            }
+        }),
+        Box::new(|a| {
+            a.cameras[0].projection = CameraProjection::Orthographic {
+                xmag: -1.0,
+                ymag: 1.0,
+                zfar: 10.0,
+                znear: 0.0,
+            }
+        }),
+        Box::new(|a| {
+            a.cameras[0].projection = CameraProjection::Orthographic {
+                xmag: 1.0,
+                ymag: -1.0,
+                zfar: 10.0,
+                znear: 0.0,
+            }
+        }),
+        // Shear na pose da câmera continua sem decomposição válida.
+        Box::new(|a| a.nodes[1].transform[0][1] = 0.5),
+        // Reflexão (determinante negativo) nunca vira quaternion de rotação.
+        Box::new(|a| a.nodes[1].transform[0][0] = -1.0),
+    ];
+    for (case, mutate) in cases.into_iter().enumerate() {
+        let mut asset = camera_asset(perspective);
+        mutate(&mut asset);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(asset_camera_view(0, &draw, 32, 32).is_err());
+        // Referência/valores inválidos reprovam qualquer render;
+        // shear só reprova ao resolver a câmera.
+        if case < 3 {
+            assert!(render_meshes_ortho(&[draw], view()).is_err());
+        }
+    }
+    // Vista construída direto inválida também reprova.
+    let asset = camera_asset(perspective);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    for view in [
+        MeshCameraView::Perspective {
+            width: 32,
+            height: 32,
+            yfov_rad: 0.0,
+            aspect_ratio: None,
+            near: 0.1,
+            far: None,
+            camera_position: [0.0, 0.0, 8.0],
+            camera_rotation: [0.0, 0.0, 0.0, 1.0],
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: 1.0,
+            ymag: 1.0,
+            near: 10.0,
+            far: 1.0,
+            camera_position: [0.0, 0.0, 8.0],
+            camera_rotation: [0.0, 0.0, 0.0, 1.0],
+        },
+    ] {
+        assert!(render_meshes_camera_view(&[draw], view, &[]).is_err());
+    }
+}
+
+#[test]
+fn camera_gltf_clipping_far_e_vistas_invalidas() {
+    // Perspectiva com far menor que a distância: nada desenha.
+    let asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: Some(4.0),
+        znear: 0.1,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    // Ortográfica com far menor que a distância idem; sem nós, None.
+    let asset = camera_asset(CameraProjection::Orthographic {
+        xmag: 1.0,
+        ymag: 1.0,
+        zfar: 4.0,
+        znear: 0.0,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
+    let mut no_nodes = camera_asset(CameraProjection::Orthographic {
+        xmag: 1.0,
+        ymag: 1.0,
+        zfar: 100.0,
+        znear: 0.0,
+    });
+    no_nodes.nodes = vec![];
+    no_nodes.scene_roots = vec![];
+    let draw = MeshDraw {
+        asset: &no_nodes,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert_eq!(
+        asset_camera_view(0, &draw, 32, 32).unwrap_or_else(|_| std::process::abort()),
+        None
+    );
+    assert!(asset_camera_view(0, &draw, 0, 32).is_err());
+    // Vistas diretas inválidas: dimensões, pose e projeção.
+    let asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: None,
+        znear: 0.1,
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let perspective =
+        |width, yfov_rad, aspect_ratio, near, far, pos, rot| MeshCameraView::Perspective {
+            width,
+            height: 32,
+            yfov_rad,
+            aspect_ratio,
+            near,
+            far,
+            camera_position: pos,
+            camera_rotation: rot,
+        };
+    let pos = [0.0, 0.0, 8.0];
+    let rot = [0.0, 0.0, 0.0, 1.0];
+    for view in [
+        perspective(0, 1.0, None, 0.1, None, pos, rot),
+        perspective(32, f64::NAN, None, 0.1, None, pos, rot),
+        perspective(32, 1.0, Some(-1.0), 0.1, None, pos, rot),
+        perspective(32, 1.0, None, 0.0, None, pos, rot),
+        perspective(32, 1.0, None, 0.1, Some(0.05), pos, rot),
+        perspective(32, 1.0, None, 0.1, None, [f64::INFINITY, 0.0, 0.0], rot),
+        perspective(32, 1.0, None, 0.1, None, pos, [0.0; 4]),
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 0,
+            xmag: 1.0,
+            ymag: 1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: f64::NAN,
+            ymag: 1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: 1.0,
+            ymag: 1.0,
+            near: -1.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: -1.0,
+            ymag: 1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: 1.0,
+            ymag: -1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+    ] {
+        assert!(render_meshes_camera_view(&[draw], view, &[]).is_err());
+    }
+    // Câmera filha via DFS e pose rotacionada 180° em Y (olha +z):
+    // quad atrás da câmera não desenha.
+    let mut asset = camera_asset(CameraProjection::Perspective {
+        aspect_ratio: None,
+        yfov: 1.0,
+        zfar: None,
+        znear: 0.1,
+    });
+    asset.nodes[1].transform = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 8.0],
+    ];
+    asset.nodes[0].children = vec![1];
+    asset.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = asset_camera_view(0, &draw, 32, 32)
+        .unwrap_or_else(|_| std::process::abort())
+        .unwrap_or_else(|| std::process::abort());
+    let out =
+        render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(out.triangles_drawn, 0);
 }

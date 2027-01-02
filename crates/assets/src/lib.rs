@@ -48,7 +48,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 8;
+pub const IMPORTER_VERSION: u32 = 9;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -287,6 +287,45 @@ pub struct Mesh {
     pub morph_weights: Vec<f32>,
 }
 
+/// Projeção de câmera glTF (fatia 15 da #161).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CameraProjection {
+    /// Perspectiva: `yfov` vertical em radianos `(0, π)`.
+    Perspective {
+        /// Aspecto x/y declarado; `None` usa o aspecto do frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aspect_ratio: Option<f64>,
+        /// FOV vertical em radianos.
+        yfov: f64,
+        /// Plano distante opcional; `None` = sem clipping distante.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zfar: Option<f64>,
+        /// Plano próximo `> 0`.
+        znear: f64,
+    },
+    /// Ortográfica: semi-extensões positivas conforme glTF 2.0.
+    Orthographic {
+        /// Semi-largura em metros, `> 0`.
+        xmag: f64,
+        /// Semi-altura em metros, `> 0`.
+        ymag: f64,
+        /// Plano distante `> znear`.
+        zfar: f64,
+        /// Plano próximo `>= 0`.
+        znear: f64,
+    },
+}
+
+/// Câmera importada (`cameras[]`, fatia 15 da #161).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// Projeção validada fail-closed.
+    pub projection: CameraProjection,
+}
+
 /// Nó importado (`nodes[]`): transform local afim 3x4 (linhas),
 /// composto de TRS ou `matrix` na importação.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -302,6 +341,9 @@ pub struct Node {
     /// Índice em [`ImportedAsset::skins`], se o nó é skinned mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<usize>,
+    /// Índice em [`ImportedAsset::cameras`], se o nó é câmera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<usize>,
     /// TRS local materializado (defaults glTF); base da animação.
     #[serde(default)]
     pub translation: [f64; 3],
@@ -458,6 +500,9 @@ pub struct ImportedAsset {
     /// Animações na ordem de `animations[]` (fatia 12 da #155).
     #[serde(default)]
     pub animations: Vec<Animation>,
+    /// Câmeras na ordem de `cameras[]` (fatia 15 da #161).
+    #[serde(default)]
+    pub cameras: Vec<Camera>,
 }
 
 /// Importador glTF com a identidade de toolchain/target exigida pelo
@@ -573,6 +618,7 @@ impl GltfImporter {
         let skins = decode_skins(&prepared)?;
         let animations = decode_animations(&prepared, &meshes, &nodes)?;
         validate_skinning(&prepared, &meshes, &nodes, &skins)?;
+        let cameras = decode_cameras(&prepared.document);
         Ok(ImportedAsset {
             content_hash: prepared.content_hash,
             provenance: prepared.provenance,
@@ -585,6 +631,7 @@ impl GltfImporter {
             scene_roots,
             skins,
             animations,
+            cameras,
         })
     }
 }
@@ -1549,6 +1596,198 @@ fn parse_morph_weights(value: &Value) -> Option<Vec<f32>> {
         .collect()
 }
 
+/// Parse/validação de uma câmera glTF (fatia 15 da #161). Erro =
+/// (sufixo do JSON pointer, mensagem); nada é ignorado em silêncio:
+/// tipo/objeto correspondente, campos conhecidos e faixas da spec.
+fn parse_camera(value: &Value) -> Result<Camera, (String, String)> {
+    let err = |suffix: &str, message: &str| Err((suffix.to_owned(), message.to_owned()));
+    let Some(object) = value.as_object() else {
+        return err("", "câmera deve ser objeto");
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "name" | "type" | "perspective" | "orthographic" | "extensions" | "extras"
+        ) {
+            return err(&format!("/{key}"), "campo de câmera desconhecido");
+        }
+    }
+    if object
+        .get("extensions")
+        .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+    {
+        return err("/extensions", "extensão de câmera não suportada");
+    }
+    let name = match object.get("name") {
+        None => None,
+        Some(name) => match name.as_str() {
+            Some(name) => Some(name.to_owned()),
+            None => return err("/name", "name de câmera deve ser string"),
+        },
+    };
+    let number = |object: &serde_json::Map<String, Value>,
+                  field: &str,
+                  required: bool|
+     -> Result<Option<f64>, (String, String)> {
+        match object.get(field) {
+            None if required => Err((
+                format!("/{field}"),
+                format!("campo obrigatório de câmera ausente: {field}"),
+            )),
+            None => Ok(None),
+            Some(value) => match value.as_f64().filter(|v| v.is_finite()) {
+                Some(value) => Ok(Some(value)),
+                None => Err((
+                    format!("/{field}"),
+                    format!("campo de câmera deve ser número finito: {field}"),
+                )),
+            },
+        }
+    };
+    let projection = match object.get("type").and_then(Value::as_str) {
+        Some("perspective") => {
+            if object.contains_key("orthographic") {
+                return err(
+                    "/orthographic",
+                    "câmera perspective não declara orthographic",
+                );
+            }
+            let Some(perspective) = object.get("perspective").and_then(Value::as_object) else {
+                return err(
+                    "/perspective",
+                    "câmera perspective exige objeto perspective",
+                );
+            };
+            for key in perspective.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "aspectRatio" | "yfov" | "zfar" | "znear" | "extensions" | "extras"
+                ) {
+                    return err(
+                        &format!("/perspective/{key}"),
+                        "campo perspective desconhecido",
+                    );
+                }
+            }
+            if perspective
+                .get("extensions")
+                .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+            {
+                return err(
+                    "/perspective/extensions",
+                    "extensão de câmera não suportada",
+                );
+            }
+            let aspect_ratio = number(perspective, "aspectRatio", false)
+                .map_err(|(s, m)| (format!("/perspective{s}"), m))?;
+            let yfov = number(perspective, "yfov", true)
+                .map_err(|(s, m)| (format!("/perspective{s}"), m))?
+                .unwrap_or(0.0);
+            let zfar = number(perspective, "zfar", false)
+                .map_err(|(s, m)| (format!("/perspective{s}"), m))?;
+            let znear = number(perspective, "znear", true)
+                .map_err(|(s, m)| (format!("/perspective{s}"), m))?
+                .unwrap_or(0.0);
+            if aspect_ratio.is_some_and(|v| v <= 0.0) {
+                return err("/perspective/aspectRatio", "aspectRatio deve ser > 0");
+            }
+            if !(yfov > 0.0 && yfov < std::f64::consts::PI) {
+                return err("/perspective/yfov", "yfov deve estar em (0, π)");
+            }
+            if znear <= 0.0 {
+                return err("/perspective/znear", "znear perspective deve ser > 0");
+            }
+            if zfar.is_some_and(|v| v <= znear) {
+                return err("/perspective/zfar", "zfar deve ser > znear");
+            }
+            CameraProjection::Perspective {
+                aspect_ratio,
+                yfov,
+                zfar,
+                znear,
+            }
+        }
+        Some("orthographic") => {
+            if object.contains_key("perspective") {
+                return err(
+                    "/perspective",
+                    "câmera orthographic não declara perspective",
+                );
+            }
+            let Some(orthographic) = object.get("orthographic").and_then(Value::as_object) else {
+                return err(
+                    "/orthographic",
+                    "câmera orthographic exige objeto orthographic",
+                );
+            };
+            for key in orthographic.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "xmag" | "ymag" | "zfar" | "znear" | "extensions" | "extras"
+                ) {
+                    return err(
+                        &format!("/orthographic/{key}"),
+                        "campo orthographic desconhecido",
+                    );
+                }
+            }
+            if orthographic
+                .get("extensions")
+                .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+            {
+                return err(
+                    "/orthographic/extensions",
+                    "extensão de câmera não suportada",
+                );
+            }
+            let get = |field: &str| {
+                number(orthographic, field, true)
+                    .map(|v| v.unwrap_or(0.0))
+                    .map_err(|(s, m)| (format!("/orthographic{s}"), m))
+            };
+            let (xmag, ymag, zfar, znear) =
+                (get("xmag")?, get("ymag")?, get("zfar")?, get("znear")?);
+            if xmag <= 0.0 {
+                return err("/orthographic/xmag", "xmag deve ser > 0");
+            }
+            if ymag <= 0.0 {
+                return err("/orthographic/ymag", "ymag deve ser > 0");
+            }
+            if znear < 0.0 {
+                return err("/orthographic/znear", "znear orthographic deve ser >= 0");
+            }
+            if zfar <= znear {
+                return err("/orthographic/zfar", "zfar deve ser > znear");
+            }
+            CameraProjection::Orthographic {
+                xmag,
+                ymag,
+                zfar,
+                znear,
+            }
+        }
+        _ => {
+            return err(
+                "/type",
+                "type de câmera deve ser perspective ou orthographic",
+            )
+        }
+    };
+    Ok(Camera { name, projection })
+}
+
+fn decode_cameras(document: &Value) -> Vec<Camera> {
+    // Validação já reprovou câmera inválida antes do decode.
+    as_array(document, "cameras")
+        .map(|cameras| {
+            cameras
+                .iter()
+                .filter_map(|camera| parse_camera(camera).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn decode_nodes(
     prepared: &Prepared,
     meshes: &[Mesh],
@@ -1584,6 +1823,10 @@ fn decode_nodes(
             ]),
             skin: node
                 .get("skin")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok()),
+            camera: node
+                .get("camera")
                 .and_then(Value::as_u64)
                 .and_then(|i| usize::try_from(i).ok()),
             translation: number_array::<3>(node.get("translation")).unwrap_or([0.0; 3]),
@@ -2257,6 +2500,22 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         None,
                     );
                 }
+            }
+        }
+    }
+
+    // cameras: conteúdo validado fail-closed (fatia 15 da #161).
+    if let Some(cameras) = as_array(document, "cameras") {
+        for (index, camera) in cameras.iter().enumerate() {
+            if let Err((suffix, message)) = parse_camera(camera) {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_CAMERA",
+                    format!("/cameras/{index}{suffix}"),
+                    message,
+                    Some("Declare perspective/orthographic conforme o glTF 2.0.".into()),
+                );
             }
         }
     }

@@ -658,7 +658,8 @@ fn valid_variants_import_with_defaults() {
     // Câmera com referência válida importa. Skin/animação têm testes
     // dedicados em skinning_animation.rs (fatia 12 da #155).
     let mut document = valid_document();
-    document["cameras"] = json!([{"type": "perspective"}]);
+    document["cameras"] =
+        json!([{"type": "perspective", "perspective": {"yfov": 1.0, "znear": 0.1}}]);
     document["nodes"] = json!([{"mesh": 0, "camera": 0}]);
     let result = import(&document);
     assert!(result.is_ok(), "{result:?}");

@@ -70,7 +70,15 @@ rede de autoria). O crate nunca toca disco ou rede.
   valores (3× em CUBICSPLINE), STEP/LINEAR/CUBICSPLINE, alvo é nó com
   mesh morph (nó com `matrix` pode animar pesos; só TRS bloqueia),
   duplicidade `(node, path)` proibida e sampler compartilhado só
-  entre canais do mesmo tipo/contagem.
+  entre canais do mesmo tipo/contagem. Câmeras na fatia 15 da #161
+  (`IMPORTER_VERSION` 9): `cameras[]` perspectiva (`yfov` em
+  `(0, π)`, `znear > 0`, `aspectRatio > 0` e `zfar > znear`
+  opcionais) e ortográfica (`xmag`/`ymag` positivos e finitos,
+  `znear >= 0`, `zfar > znear`), objeto correspondente
+  obrigatório e o outro proibido, campo desconhecido ou
+  `extensions` não-vazia reprovam fail-closed com
+  `ASSET_INVALID_CAMERA` e pointer exato; `nodes[].camera`
+  materializa em `Node::camera`.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
@@ -245,7 +253,26 @@ consumidor executa com o decodificador da plataforma.
   direto inválido (targets/pesos divergentes, não-finitos, acima do
   teto, canal `weights` incompatível ou duplicado) reprova no
   render sem panic. Fora da fatia: blend, loop/playback state,
-  morph de UV/cor, `JOINTS_1`, IK, frame MCP > 0.
+  morph de UV/cor, `JOINTS_1`, IK, frame MCP > 0. Câmeras: fatia
+  15 da #161 — o render CPU resolve a primeira câmera alcançável
+  da cena default (DFS determinística raízes/filhos) compondo
+  entidade × cadeia de nós e pose animada da seleção
+  `engine:animation`; perspectiva honra `aspectRatio` declarado
+  (ou o do frame) e `zfar` opcional (ausente = sem clipping
+  distante), ortográfica exige `xmag`/`ymag` positivos e
+  clipping near/far. Conforme glTF 2.0 §3.10.2, a escala
+  global do nó da câmera é ignorada ao derivar a matriz de
+  visualização; posição e orientação são preservadas sem escalar
+  FOV, `xmag`/`ymag` ou planos. Shear na base global continua
+  reprovado quando impede extrair uma rotação ortogonal. Player sem câmera de cena
+  usa a primeira câmera glTF alcançável entre os `mesh_renderer`
+  (com câmera de cena, legado intacto); MCP `render_capture` com
+  `camera_entity` sem componente `camera` mas com `mesh_renderer`
+  de asset com câmera alcançável usa essa câmera no `color` com
+  diagnóstico `RENDER_GLTF_CAMERA_USED` (debug AABB legado).
+  Asset direto inválido reprova sem panic; sem câmera glTF,
+  legado byte a byte. Fora da fatia: seleção explícita de câmera,
+  múltiplas câmeras/viewports, `KHR_lights_punctual`.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;
