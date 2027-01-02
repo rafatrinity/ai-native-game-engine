@@ -209,6 +209,90 @@ fn luz_invalida_reprova_fail_closed() {
             "/extensions/KHR_lights_punctual/extra".into(),
             "ASSET_INVALID_LIGHT",
         ),
+        (
+            Box::new(|d| d["extensions"]["KHR_lights_punctual"]["lights"][0]["name"] = json!(1)),
+            format!("{base}/0/name"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["extensions"]["KHR_lights_punctual"]["lights"][0]["extensions"] =
+                    json!({"EXT_x":{}})
+            }),
+            format!("{base}/0/extensions"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["extensions"]["KHR_lights_punctual"]["lights"][0]["intensity"] = json!("x")
+            }),
+            format!("{base}/0/intensity"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| d["extensions"]["KHR_lights_punctual"]["lights"][1]["range"] = json!("x")),
+            format!("{base}/1/range"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["extensions"]["KHR_lights_punctual"]["lights"][2]["spot"]["extensions"] =
+                    json!({"EXT_x":{}})
+            }),
+            format!("{base}/2/spot/extensions"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["extensions"]["KHR_lights_punctual"]["lights"][2]["spot"]["innerConeAngle"] =
+                    json!("x")
+            }),
+            format!("{base}/2/spot/innerConeAngle"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["extensions"]["KHR_lights_punctual"]["lights"][2]["spot"]["innerConeAngle"] =
+                    json!(-0.1)
+            }),
+            format!("{base}/2/spot/innerConeAngle"),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| d["extensions"]["KHR_lights_punctual"] = json!([])),
+            "/extensions/KHR_lights_punctual".into(),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["extensions"]["KHR_lights_punctual"]["extensions"] = json!({"EXT_x":{}})
+            }),
+            "/extensions/KHR_lights_punctual/extensions".into(),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| d["nodes"][1]["extensions"]["KHR_lights_punctual"] = json!([])),
+            "/nodes/1/extensions/KHR_lights_punctual".into(),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d["nodes"][1]["extensions"]["KHR_lights_punctual"]["extensions"] =
+                    json!({"EXT_x":{}})
+            }),
+            "/nodes/1/extensions/KHR_lights_punctual/extensions".into(),
+            "ASSET_INVALID_LIGHT",
+        ),
+        (
+            Box::new(|d| {
+                d.as_object_mut().map(|o| o.remove("extensions"));
+                for node in d["nodes"].as_array_mut().into_iter().flatten() {
+                    node.as_object_mut().map(|n| n.remove("extensions"));
+                }
+            }),
+            "/extensionsUsed".into(),
+            "ASSET_INVALID_LIGHT",
+        ),
     ];
     for (mutate, pointer, code) in cases {
         let mut doc = document();
