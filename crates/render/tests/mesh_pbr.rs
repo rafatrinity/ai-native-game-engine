@@ -70,6 +70,12 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         volume_extension_present: false,
         dispersion_extension_present: false,
         dispersion_factor: 0.0,
+        specular_glossiness_extension_present: false,
+        specular_glossiness_diffuse_factor: [1.0, 1.0, 1.0, 1.0],
+        specular_glossiness_diffuse_texture: None,
+        specular_glossiness_specular_factor: [1.0, 1.0, 1.0],
+        specular_glossiness_glossiness_factor: 1.0,
+        specular_glossiness_texture: None,
     }
 }
 
@@ -3911,7 +3917,7 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].ior, 0.0);
     assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
     let mut bad = material([1.0, 0.0, 0.0, 1.0]);
     bad.specular_factor = 2.0;
     let bad_asset = quad_asset(bad);
@@ -4145,7 +4151,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].clearcoat_factor, 0.75);
     assert_eq!(scene.materials[0].clearcoat_roughness_factor, 0.3);
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
 }
 
 #[test]
@@ -4346,7 +4352,7 @@ fn sheen_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].sheen_color_factor, [0.9, 0.5, 0.25]);
     assert_eq!(scene.materials[0].sheen_roughness_factor, 0.6);
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
 }
 
 #[test]
@@ -4515,7 +4521,7 @@ fn transmission_substitui_difuso_e_volume_atenua_cpu() {
     assert_eq!(scene.materials[0].thickness_factor, 2.5);
     assert_eq!(scene.materials[0].attenuation_distance, Some(4.0));
     assert_eq!(scene.materials[0].attenuation_color, [0.9, 0.5, 0.25]);
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
 }
 
 #[test]
@@ -4732,7 +4738,7 @@ fn anisotropy_alonga_highlight_e_iridescence_tinge_f0_cpu() {
     assert_eq!(scene.materials[0].iridescence_ior, 1.8);
     assert_eq!(scene.materials[0].iridescence_thickness_minimum, 120.0);
     assert_eq!(scene.materials[0].iridescence_thickness_maximum, 480.0);
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
 }
 
 #[test]
@@ -4964,7 +4970,7 @@ fn diffuse_transmission_tinge_luz_de_tras_e_reduz_frontal_cpu() {
             Err(MeshRenderError::InvalidDraw { .. })
         ));
     }
-    // Cena GPU preparada carrega fatores e os dezenove slots.
+    // Cena GPU preparada carrega fatores e os vinte e um slots.
     let mut mat = material([1.0, 1.0, 1.0, 1.0]);
     mat.diffuse_transmission_factor = 0.8;
     mat.diffuse_transmission_color_factor = [0.9, 0.5, 0.25];
@@ -4990,7 +4996,7 @@ fn diffuse_transmission_tinge_luz_de_tras_e_reduz_frontal_cpu() {
         scene.materials[0].diffuse_transmission_color_factor,
         [0.9, 0.5, 0.25]
     );
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
 }
 
 #[test]
@@ -5065,7 +5071,7 @@ fn texturas_diffuse_transmission_controlam_cpu() {
     };
     let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
         .unwrap_or_else(|_| std::process::abort());
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
     assert!(scene.materials[0].textures[17]
         .as_ref()
         .is_some_and(|t| !t.srgb));
@@ -5203,7 +5209,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
             Err(MeshRenderError::InvalidDraw { .. })
         ));
     }
-    // Cena GPU preparada carrega o escalar; slots seguem 19.
+    // Cena GPU preparada carrega o escalar; slots sobem para 21.
     let mut mat = material([1.0, 1.0, 1.0, 1.0]);
     mat.dispersion_factor = 0.36;
     mat.dispersion_extension_present = true;
@@ -5227,5 +5233,327 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].dispersion_factor, 0.36);
-    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert_eq!(scene.materials[0].textures.len(), 21);
+}
+
+#[test]
+fn specular_glossiness_workflow_cpu() {
+    let frontal_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, 2.0],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let render = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let render_frontal = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[frontal_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let sg = |diffuse: [f32; 4], specular: [f32; 3], glossiness: f32| {
+        let mut mat = material([0.0, 1.0, 0.0, 1.0]);
+        mat.metallic_factor = 1.0;
+        mat.roughness_factor = 0.0;
+        mat.specular_glossiness_extension_present = true;
+        mat.specular_glossiness_diffuse_factor = diffuse;
+        mat.specular_glossiness_specular_factor = specular;
+        mat.specular_glossiness_glossiness_factor = glossiness;
+        mat
+    };
+    // Difuso vermelho, specular preto, glossiness 0 (roughness 1):
+    // equivale ao MR vermelho metálico 0/roughness 1/specular 0 e o
+    // fallback MR verde/metálico é ignorado.
+    let sg_red = render(sg([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 0.0));
+    let mut mr_red = material([1.0, 0.0, 0.0, 1.0]);
+    mr_red.roughness_factor = 1.0;
+    mr_red.specular_factor = 0.0;
+    assert_eq!(sg_red, render(mr_red), "SG difuso = MR equivalente");
+    assert!(
+        sg_red[0] > sg_red[1] + 40 && sg_red[0] > sg_red[2] + 40,
+        "difuso SG tinge: {sg_red:?}"
+    );
+    // F0 specular: difuso preto + specular branco brilha na luz
+    // frontal; specular vermelho tinge o highlight.
+    let black = render_frontal(sg([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 1.0));
+    let glossy = render_frontal(sg([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0], 1.0));
+    assert!(
+        glossy[0] > black[0] + 40,
+        "specular SG é o F0: {glossy:?} vs {black:?}"
+    );
+    let red_specular = render_frontal(sg([0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 1.0));
+    assert!(
+        red_specular[0] > red_specular[1] + 40,
+        "F0 SG tingido: {red_specular:?}"
+    );
+    // Glossiness: 1 (roughness clamp 0.05) concentra o highlight
+    // frontal; 0 (roughness 1) espalha e escurece o centro.
+    let rough = render_frontal(sg([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0], 0.0));
+    assert!(
+        glossy[0] > rough[0] + 40,
+        "glossiness concentra o specular: {glossy:?} vs {rough:?}"
+    );
+    // Conservação: difuso branco com specular branco perde o
+    // difuso frontal (peso 1 - max(F), F90 = 1).
+    let diffuse_only = render_frontal(sg([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0], 0.0));
+    let conserved = render_frontal(sg([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 0.0));
+    assert!(
+        diffuse_only[0] > conserved[0] + 40,
+        "difuso pesado por 1 - max(F): {conserved:?} vs {diffuse_only:?}"
+    );
+    // Alpha do diffuse entra no mask como o baseColor.
+    let mut masked = sg([1.0, 0.0, 0.0, 0.25], [0.0, 0.0, 0.0], 0.0);
+    masked.alpha_mode = AlphaMode::Mask;
+    masked.alpha_cutoff = 0.5;
+    let masked_px = render(masked);
+    assert!(
+        masked_px != sg_red,
+        "alpha do diffuse recorta no mask: {masked_px:?} vs {sg_red:?}"
+    );
+    // Asset direto inválido / exclusões / campo sem flag reprova.
+    for mutate in [
+        (|m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.specular_glossiness_diffuse_factor = [2.0, 1.0, 1.0, 1.0];
+        }) as fn(&mut PbrMaterial),
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.specular_glossiness_specular_factor = [f32::NAN, 1.0, 1.0];
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.specular_glossiness_glossiness_factor = -0.1;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.specular_glossiness_glossiness_factor = f32::NAN;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.unlit = true;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.ior = 2.0;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.clearcoat_factor = 0.5;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.transmission_factor = 0.5;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.volume_extension_present = true;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_extension_present = true;
+            m.dispersion_extension_present = true;
+            m.volume_extension_present = true;
+        },
+        // Campo SG não-default sem a flag de presença: inconsistente.
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_diffuse_factor = [1.0, 0.0, 0.0, 1.0];
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_glossiness_factor = 0.5;
+        },
+        |m: &mut PbrMaterial| {
+            m.specular_glossiness_texture = Some(TextureRef {
+                texture: 0,
+                tex_coord: 0,
+                scale: None,
+                strength: None,
+            });
+        },
+    ] {
+        let mut bad = material([1.0, 1.0, 1.0, 1.0]);
+        mutate(&mut bad);
+        let asset = quad_asset(bad);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(matches!(
+            render_meshes_ortho(&[draw], view()),
+            Err(MeshRenderError::InvalidDraw { .. })
+        ));
+    }
+    // Cena GPU preparada carrega fatores SG e os 21 slots.
+    let asset = quad_asset(sg([0.9, 0.5, 0.25, 0.75], [0.8, 0.4, 0.2], 0.6));
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(scene.materials[0].specular_glossiness_extension_present);
+    assert_eq!(
+        scene.materials[0].specular_glossiness_diffuse_factor,
+        [0.9, 0.5, 0.25, 0.75]
+    );
+    assert_eq!(
+        scene.materials[0].specular_glossiness_specular_factor,
+        [0.8, 0.4, 0.2]
+    );
+    assert_eq!(
+        scene.materials[0].specular_glossiness_glossiness_factor,
+        0.6
+    );
+    assert_eq!(scene.materials[0].textures.len(), 21);
+}
+
+#[test]
+fn texturas_specular_glossiness_controlam_cpu() {
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    let slot = |texture: usize| {
+        Some(TextureRef {
+            texture,
+            tex_coord: 0,
+            scale: None,
+            strength: None,
+        })
+    };
+    let frontal_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, 2.0],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.specular_glossiness_extension_present = true;
+    mat.specular_glossiness_diffuse_factor = [1.0, 1.0, 1.0, 1.0];
+    mat.specular_glossiness_diffuse_texture = slot(0);
+    mat.specular_glossiness_specular_factor = [0.0, 0.0, 0.0];
+    mat.specular_glossiness_glossiness_factor = 0.0;
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let render = |asset: &ImportedAsset| {
+        let draw = MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let render_frontal = |asset: &ImportedAsset| {
+        let draw = MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[frontal_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // diffuseTexture verde sRGB tinge o difuso.
+    asset.textures = vec![tex(vec![0, 255, 0, 255]), tex(vec![255, 255, 255, 255])];
+    let green = render(&asset);
+    assert!(
+        green[1] > green[0] + 40,
+        "diffuseTexture tinge o difuso: {green:?}"
+    );
+    // Cena GPU: slot 19 (diffuse) e 20 (specularGlossiness) sRGB.
+    asset.materials[0].specular_glossiness_texture = slot(1);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].textures.len(), 21);
+    assert!(scene.materials[0].textures[19]
+        .as_ref()
+        .is_some_and(|t| t.srgb));
+    assert!(scene.materials[0].textures[20]
+        .as_ref()
+        .is_some_and(|t| t.srgb));
+    // specularGlossinessTexture: RGB sRGB é o F0, A linear é a
+    // glossiness. Difuso preto, specular branco, glossiness 1.
+    asset.materials[0].specular_glossiness_diffuse_factor = [0.0, 0.0, 0.0, 1.0];
+    asset.materials[0].specular_glossiness_specular_factor = [1.0, 1.0, 1.0];
+    asset.materials[0].specular_glossiness_glossiness_factor = 1.0;
+    asset.textures[1] = tex(vec![255, 0, 0, 255]);
+    let red_glossy = render_frontal(&asset);
+    assert!(
+        red_glossy[0] > red_glossy[1] + 40,
+        "RGB da specularGlossinessTexture tinge o F0: {red_glossy:?}"
+    );
+    // A=0 zera a glossiness: highlight frontal espalha e escurece.
+    asset.textures[1] = tex(vec![255, 0, 0, 0]);
+    let red_rough = render_frontal(&asset);
+    assert!(
+        red_glossy[0] > red_rough[0] + 40,
+        "A da specularGlossinessTexture controla a glossiness: {red_rough:?} vs {red_glossy:?}"
+    );
+    // Alpha da diffuseTexture entra no mask.
+    asset.materials[0].specular_glossiness_diffuse_factor = [1.0, 0.0, 0.0, 1.0];
+    asset.materials[0].specular_glossiness_specular_factor = [0.0, 0.0, 0.0];
+    asset.materials[0].alpha_mode = AlphaMode::Mask;
+    asset.materials[0].alpha_cutoff = 0.5;
+    asset.textures[0] = tex(vec![255, 255, 255, 255]);
+    let opaque = render(&asset);
+    asset.textures[0] = tex(vec![255, 255, 255, 0]);
+    let cut = render(&asset);
+    assert!(
+        opaque[0] > cut[0] + 40,
+        "alpha da diffuseTexture recorta no mask: {cut:?} vs {opaque:?}"
+    );
 }

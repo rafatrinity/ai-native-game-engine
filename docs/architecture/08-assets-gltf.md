@@ -210,7 +210,35 @@ rede de autoria). O crate nunca toca disco ou rede.
   espacial (limite declarado); transmissão difusa não modulada;
   dispersion 0 é o legado byte a byte. Sem slot GPU novo (19
   slots/bindings 5–42 e uniform de 72 floats inalterados;
-  dispersion no pad `transmissionParams.z`).
+  dispersion no pad `transmissionParams.z`). Specular-glossiness
+  na fatia 28 da #187 (`IMPORTER_VERSION` 19):
+  `KHR_materials_pbrSpecularGlossiness` (`diffuseFactor` RGBA
+  linear [0,1] default branco, `diffuseTexture` sRGB RGBA,
+  `specularFactor` RGB linear [0,1] default branco,
+  `glossinessFactor` [0,1] default 1,
+  `specularGlossinessTexture` RGB sRGB = specular e A linear =
+  glossiness), com flag de presença preservada (o workflow muda
+  mesmo com todos os defaults; campo SG não-default sem a flag
+  em asset direto reprova), exclusão com unlit e com
+  ior/specular/clearcoat/sheen/transmission/volume/anisotropy/
+  iridescence/diffuse_transmission/dispersion no importador e
+  em asset direto, declaração nos dois sentidos e
+  `extensionsRequired` suportado; emissive/emissive_strength/
+  normal/occlusion/alphaMode coexistem e o fallback
+  `pbrMetallicRoughness` coexistindo não reprova — com SG ativo
+  baseColor/metallic/roughness são ignorados no shading (o
+  workflow SG substitui o metallic-roughness, sem conversão
+  SG->MR no importador). CPU/Vulkan calculam a mesma semântica
+  declarada: difuso = `diffuseFactor` × `diffuseTexture` (alpha
+  do diffuse no alpha final, inclusive mask/blend), F0 =
+  `specularFactor` × `specularGlossinessTexture.rgb`, roughness
+  = `1 - glossinessFactor × textura.a` (clamp [0.05,1]
+  existente), metallic efetivo 0 com o difuso pesado por
+  `1 - max(F)` e F90 = 1 (conservação declarada, análogo ao
+  `fresnel_mix`); sem SG, legado byte a byte. Slots GPU do PBR
+  por fragmento sobem de 19 para 21 (bindings 5–46), uniform do
+  material de 72 para 80 floats, com o limite de sampled
+  textures/samplers pedido ao adapter (21).
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
