@@ -1401,6 +1401,14 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .specular_color_factor
                 .iter()
                 .all(|v| v.is_finite() && *v >= 0.0)
+            // KHR_materials_specular is incompatible with unlit. An
+            // ImportedAsset can be constructed directly, bypassing the
+            // glTF validator, so enforce the same exclusion here too.
+            && !(material.unlit
+                && (material.specular_factor != 1.0
+                    || material.specular_color_factor != [1.0, 1.0, 1.0]
+                    || material.specular_texture.is_some()
+                    || material.specular_color_texture.is_some()))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));

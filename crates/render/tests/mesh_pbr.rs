@@ -3893,6 +3893,42 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
 }
 
 #[test]
+fn material_unlit_com_specular_direto_reprova_sem_panic() {
+    let mut invalid = material([0.8, 0.7, 0.6, 1.0]);
+    invalid.unlit = true;
+    invalid.specular_factor = 0.5;
+    let asset = quad_asset(invalid);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+
+    let mut invalid_texture = material([0.8, 0.7, 0.6, 1.0]);
+    invalid_texture.unlit = true;
+    invalid_texture.specular_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let asset = quad_asset(invalid_texture);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+}
+
+#[test]
 fn texturas_specular_multiplicam_fatores_cpu() {
     let mut mat = material([0.0, 0.0, 0.0, 1.0]);
     mat.roughness_factor = 0.5;
