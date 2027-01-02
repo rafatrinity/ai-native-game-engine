@@ -310,10 +310,13 @@ fn canais_duplicados_para_mesmo_no_e_path_reprovam() {
         .push(duplicate);
 
     let diagnostics = import(&doc).expect_err("canal duplicado deveria reprovar");
-    assert!(diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "ASSET_INVALID_ANIMATION"
-            && diagnostic.json_pointer.as_deref()
-                == Some("/animations/0/channels/1/target")
-            && diagnostic.message.contains("canal duplicado")
-    }), "diagnóstico preciso esperado; obtido: {diagnostics:?}");
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "ASSET_INVALID_ANIMATION"
+                && diagnostic.json_pointer.as_deref()
+                    == Some("/animations/0/channels/1/target")
+                && diagnostic.message.contains("canal duplicado")
+        }),
+        "diagnóstico preciso esperado; obtido: {diagnostics:?}"
+    );
 }
