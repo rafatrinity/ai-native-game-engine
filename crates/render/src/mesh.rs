@@ -2744,6 +2744,9 @@ pub fn build_mesh_vertices_perspective(
                 }
                 // Mesma codificação gama do frame CPU, em float: o
                 // target Rgba8Unorm recebe o valor já codificado.
+                // Alpha opaco/mask = 1 é o mesmo contrato do frame
+                // CPU (alpha 255 fora do blend); só blend preserva o
+                // alpha do material para o blending do pipeline.
                 colors[i] = [
                     f64::from(encode_channel(rgba[0])) / 255.0,
                     f64::from(encode_channel(rgba[1])) / 255.0,
