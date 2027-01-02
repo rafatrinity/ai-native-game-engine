@@ -2687,8 +2687,9 @@ float4 main(FSIn input) : SV_Target
     float clearcoatNDotV = max(dot(clearcoatN, view), 0.0);
     float coatOmv = 1.0 - clearcoatNDotV;
     float coatOmv2 = coatOmv * coatOmv;
-    float clearcoatFresnel = ratio * ratio
-        + (1.0 - ratio * ratio) * (coatOmv2 * coatOmv2 * coatOmv);
+    // KHR_materials_clearcoat fixa IOR da camada em 1.5: F0 = 0.04,
+    // independente do IOR configurado para o dielétrico da camada base.
+    float clearcoatFresnel = 0.04 + 0.96 * (coatOmv2 * coatOmv2 * coatOmv);
     float coatWeight = clamp(clearcoat * clearcoatFresnel, 0.0, 1.0);
     float coatR = clamp(clearcoatRoughness, 0.05, 1.0);
     float coatA2 = (coatR * coatR) * (coatR * coatR);
