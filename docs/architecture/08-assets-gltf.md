@@ -103,10 +103,13 @@ rede de autoria). O crate nunca toca disco ou rede.
   >= 0, default 1.5, 0 = F0=1) e `KHR_materials_specular`
   (`specularFactor` [0,1] default 1, `specularColorFactor` RGB
   linear >= 0 default branco, texturas A/RGB multiplicando),
-  exclusão com unlit, declaração nos dois sentidos e
-  `extensionsRequired` suportado; CPU/Vulkan calculam o F0
-  dielétrico `min(((ior-1)/(ior+1))²·specularColor,1)·specular`
-  e F90 `specular`, misturados ao metal pelo metallic.
+  exclusão de ior e specular com unlit/specular-glossiness,
+  declaração nos dois sentidos e `extensionsRequired` suportado;
+  CPU/Vulkan calculam o F0 dielétrico
+  `min(((ior-1)/(ior+1))²·specularColor,1)·specular` e F90
+  `specular`, misturados ao metal pelo metallic, com a base difusa
+  pesada por `1 - max(F_dielétrico)` (`fresnel_mix`, conservação
+  de energia).
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo

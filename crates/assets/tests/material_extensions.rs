@@ -191,6 +191,12 @@ fn ior_specular_invalido_reprova_fail_closed() {
         ),
         (
             Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_ior"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_ior",
+        ),
+        (
+            Box::new(|d| {
                 d["extensionsUsed"] = json!([
                     "KHR_materials_emissive_strength",
                     "KHR_materials_unlit",

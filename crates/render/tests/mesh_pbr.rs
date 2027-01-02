@@ -871,7 +871,7 @@ fn bilinear_srgb_interpola_em_linear() {
     .unwrap_or_else(|_| std::process::abort());
     let center = center_pixel(&out.frame);
     assert!(
-        center[0] > 170,
+        center[0] > 160,
         "mistura linear 0.5 esperada (sRGB daria bem menos): {center:?}"
     );
     assert_eq!(center[0], center[1]);
@@ -3990,4 +3990,47 @@ fn texturas_specular_multiplicam_fatores_cpu() {
         px[0] > center_pixel(&dark.frame)[0] + 40,
         "specularTexture alpha controla força"
     );
+}
+
+#[test]
+fn specular_forte_suprime_difuso_conservando_energia() {
+    let render = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // Branco rugoso sem especular: difuso puro.
+    let mut diffuse_only = material([1.0, 1.0, 1.0, 1.0]);
+    diffuse_only.roughness_factor = 1.0;
+    diffuse_only.specular_factor = 0.0;
+    let diffuse_px = render(diffuse_only);
+    // ior 0 + specular 1: F_dielétrico = 1, peso difuso = 0; o total
+    // não pode superar o difuso puro somando os dois lobos.
+    let mut strong = material([1.0, 1.0, 1.0, 1.0]);
+    strong.roughness_factor = 1.0;
+    strong.ior = 0.0;
+    let strong_px = render(strong);
+    assert!(
+        strong_px[0] < diffuse_px[0],
+        "difuso suprimido pelo fresnel_mix: {strong_px:?} vs {diffuse_px:?}"
+    );
+    // Asset direto unlit + ior não-default também reprova.
+    let mut invalid = material([0.8, 0.7, 0.6, 1.0]);
+    invalid.unlit = true;
+    invalid.ior = 2.0;
+    let asset = quad_asset(invalid);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
 }

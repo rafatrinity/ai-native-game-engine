@@ -1405,7 +1405,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
             && !(material.unlit
-                && (material.specular_factor != 1.0
+                && (material.ior != 1.5
+                    || material.specular_factor != 1.0
                     || material.specular_color_factor != [1.0, 1.0, 1.0]
                     || material.specular_texture.is_some()
                     || material.specular_color_texture.is_some()))
@@ -2055,6 +2056,19 @@ fn shade(
     }
     let n_dot_v = dot(n, view).max(0.0);
     let a2 = (roughness * roughness).powi(2);
+    // KHR_materials_specular `fresnel_mix`: a base difusa é pesada por
+    // `1 - max(F_dielétrico)` (conservação de energia); sem isso o
+    // difuso somaria energia já refletida especularmente.
+    let ior = f64::from(material.ior);
+    let dielectric_reflectance = ((ior - 1.0) / (ior + 1.0)).powi(2);
+    let dielectric_f0 =
+        specular_color.map(|c| (dielectric_reflectance * c).min(1.0) * specular_factor);
+    let dielectric_fresnel_max = dielectric_f0
+        .iter()
+        .map(|f0| f0 + (specular_factor - f0) * (1.0 - n_dot_v).powi(5))
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 1.0);
+    let diffuse_weight = 1.0 - dielectric_fresnel_max;
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
         *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
@@ -2101,16 +2115,12 @@ fn shade(
         let n_dot_h = dot(n, half).max(0.0);
         let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
         let distribution = a2 / (std::f64::consts::PI * denom * denom);
-        let ior = f64::from(material.ior);
-        let dielectric_reflectance = ((ior - 1.0) / (ior + 1.0)).powi(2);
         for i in 0..3 {
-            let dielectric_f0 =
-                (dielectric_reflectance * specular_color[i]).min(1.0) * specular_factor;
-            let f0 = dielectric_f0 + (albedo[i] - dielectric_f0) * metallic;
+            let f0 = dielectric_f0[i] + (albedo[i] - dielectric_f0[i]) * metallic;
             let f90 = specular_factor + (1.0 - specular_factor) * metallic;
             let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
             let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
-            let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l;
+            let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight;
             rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
         }
     }

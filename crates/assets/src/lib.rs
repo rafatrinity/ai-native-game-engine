@@ -2790,22 +2790,24 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     }
                 }
             }
-            if material
-                .get("extensions")
-                .is_some_and(|e| e.get("KHR_materials_specular").is_some())
-                && material.get("extensions").is_some_and(|e| {
-                    e.get("KHR_materials_unlit").is_some()
-                        || e.get("KHR_materials_pbrSpecularGlossiness").is_some()
-                })
-            {
-                push_diag(
-                    &mut out,
-                    source_path,
-                    "ASSET_INVALID_MATERIAL",
-                    format!("{pointer}/extensions/KHR_materials_specular"),
-                    "KHR_materials_specular não combina com unlit/specular-glossiness".into(),
-                    None,
-                );
+            for ext_name in ["KHR_materials_specular", "KHR_materials_ior"] {
+                if material
+                    .get("extensions")
+                    .is_some_and(|e| e.get(ext_name).is_some())
+                    && material.get("extensions").is_some_and(|e| {
+                        e.get("KHR_materials_unlit").is_some()
+                            || e.get("KHR_materials_pbrSpecularGlossiness").is_some()
+                    })
+                {
+                    push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_MATERIAL",
+                        format!("{pointer}/extensions/{ext_name}"),
+                        format!("{ext_name} não combina com unlit/specular-glossiness"),
+                        None,
+                    );
+                }
             }
             let specular_ext = material
                 .get("extensions")

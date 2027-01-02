@@ -2630,6 +2630,20 @@ float4 main(FSIn input) : SV_Target
     float nDotV = max(dot(n, view), 0.0);
     float r2 = roughness * roughness;
     float a2 = r2 * r2;
+    // KHR_materials_specular fresnel_mix: base difusa pesada por
+    // 1 - max(F_dieletrico), mesma conservacao de energia do CPU.
+    float ior = max(material.extensionFlags.y, 0.0);
+    float ratio = (ior - 1.0) / (ior + 1.0);
+    float3 dielectricF0 = min(ratio * ratio * specularColor, 1.0)
+        * specularFactor;
+    float omv = 1.0 - nDotV;
+    float omv2 = omv * omv;
+    float omv5 = omv2 * omv2 * omv;
+    float3 dielectricFresnel = dielectricF0
+        + (specularFactor - dielectricF0) * omv5;
+    float diffuseWeight = 1.0 - clamp(
+        max(dielectricFresnel.x, max(dielectricFresnel.y, dielectricFresnel.z)),
+        0.0, 1.0);
     float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive;
     // Sem `continue` aninhado no loop: a forma com desvios travava o
     // llvmpipe (observado localmente); flags/fatores clampados dão a
@@ -2676,18 +2690,12 @@ float4 main(FSIn input) : SV_Target
             float nDotH = max(dot(n, halfVec), 0.0);
             float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
             float distribution = a2 / (3.141592653589793 * denom * denom);
-            float ior = max(material.extensionFlags.y, 0.0);
-            float ratio = (ior - 1.0) / (ior + 1.0);
-            float3 dielectricF0 = min(ratio * ratio * specularColor, 1.0)
-                * specularFactor;
             float3 f0 = dielectricF0 + (albedo - dielectricF0) * metallic;
             float f90 = specularFactor + (1.0 - specularFactor) * metallic;
-            float omv = 1.0 - nDotV;
-            float omv2 = omv * omv;
-            float3 fresnel = f0 + (f90 - f0) * (omv2 * omv2 * omv);
+            float3 fresnel = f0 + (f90 - f0) * omv5;
             float3 specular = distribution * fresnel * nDotL
                 / (4.0 * max(nDotV, 0.001) + 0.001);
-            float3 diffuse = albedo * (1.0 - metallic) * nDotL;
+            float3 diffuse = albedo * (1.0 - metallic) * nDotL * diffuseWeight;
             rgb += (diffuse + specular) * light.radianceCosOuter.rgb * attenuation;
         }
     }
