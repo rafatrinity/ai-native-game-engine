@@ -25,7 +25,9 @@
 //! perspectiva reprova estruturado, sem fallback silencioso.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "vulkan")]
 use std::io;
+#[cfg(feature = "vulkan")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_artifact::ArtifactToolchain;
