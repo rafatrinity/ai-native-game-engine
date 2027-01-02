@@ -540,10 +540,11 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
             }
             current = parent[current];
         }
-        let mut acc = if parent[*chain.last().unwrap_or(&start)] == usize::MAX {
+        let top = *chain.last().ok_or_else(|| invalid("cadeia de nós vazia"))?;
+        let mut acc = if parent[top] == usize::MAX {
             draw.transform
         } else {
-            world[parent[*chain.last().unwrap_or(&start)]].unwrap_or(draw.transform)
+            world[parent[top]].ok_or_else(|| invalid("pai de nó sem mundo resolvido"))?
         };
         for node_index in chain.iter().rev() {
             acc = locals[*node_index].then(acc);
@@ -594,7 +595,7 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
                 };
                 out.push(Instance {
                     mesh,
-                    transform: world[i].unwrap_or(draw.transform),
+                    transform: world[i].ok_or_else(|| invalid("nó sem mundo resolvido"))?,
                     joint_matrices,
                 });
             }
