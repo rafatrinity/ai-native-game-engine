@@ -1437,6 +1437,12 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             && material.iridescence_thickness_maximum.is_finite()
             && material.iridescence_thickness_maximum
                 >= material.iridescence_thickness_minimum
+            && material.diffuse_transmission_factor.is_finite()
+            && (0.0..=1.0).contains(&material.diffuse_transmission_factor)
+            && material
+                .diffuse_transmission_color_factor
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1469,7 +1475,11 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.iridescence_ior != 1.3
                     || material.iridescence_thickness_minimum != 100.0
                     || material.iridescence_thickness_maximum != 400.0
-                    || material.iridescence_thickness_texture.is_some()))
+                    || material.iridescence_thickness_texture.is_some()
+                    || material.diffuse_transmission_factor != 0.0
+                    || material.diffuse_transmission_texture.is_some()
+                    || material.diffuse_transmission_color_factor != [1.0, 1.0, 1.0]
+                    || material.diffuse_transmission_color_texture.is_some()))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1526,6 +1536,10 @@ fn default_material() -> PbrMaterial {
         iridescence_thickness_minimum: 100.0,
         iridescence_thickness_maximum: 400.0,
         iridescence_thickness_texture: None,
+        diffuse_transmission_factor: 0.0,
+        diffuse_transmission_texture: None,
+        diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
+        diffuse_transmission_color_texture: None,
     }
 }
 
@@ -1549,6 +1563,8 @@ struct ResolvedMaterial {
     anisotropy: Sampled,
     iridescence: Sampled,
     iridescence_thickness: Sampled,
+    diffuse_transmission: Sampled,
+    diffuse_transmission_color: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
     clearcoat_normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
@@ -1741,6 +1757,20 @@ fn resolve_material(
             material.iridescence_thickness_texture,
             material_index,
             "iridescenceThickness",
+            warnings,
+        ),
+        diffuse_transmission: resolve_slot(
+            asset,
+            material.diffuse_transmission_texture,
+            material_index,
+            "diffuseTransmission",
+            warnings,
+        ),
+        diffuse_transmission_color: resolve_slot(
+            asset,
+            material.diffuse_transmission_color_texture,
+            material_index,
+            "diffuseTransmissionColor",
             warnings,
         ),
         occlusion,
@@ -2177,6 +2207,12 @@ fn shade(
     // maximum sem textura, senão mix(minimum, maximum, G).
     let mut iridescence_factor = f64::from(material.iridescence_factor).clamp(0.0, 1.0);
     let mut iridescence_thickness = f64::from(material.iridescence_thickness_maximum).max(0.0);
+    // KHR_materials_diffuse_transmission: factor x A da textura
+    // (linear); cor = colorFactor x RGB sRGB da textura de cor.
+    let mut diffuse_transmission = f64::from(material.diffuse_transmission_factor).clamp(0.0, 1.0);
+    let mut diffuse_transmission_color = material
+        .diffuse_transmission_color_factor
+        .map(|v| f64::from(v).clamp(0.0, 1.0));
     if material.unlit && uv.is_none() {
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
@@ -2254,6 +2290,16 @@ fn shade(
             let minimum = f64::from(material.iridescence_thickness_minimum).max(0.0);
             iridescence_thickness =
                 minimum + (iridescence_thickness - minimum) * texel[1].clamp(0.0, 1.0);
+        }
+        if let Some((image, sampler)) = &resolved.diffuse_transmission {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            diffuse_transmission *= texel[3];
+        }
+        if let Some((image, sampler)) = &resolved.diffuse_transmission_color {
+            let texel = sample(image, *sampler, uv, derivs, true);
+            for i in 0..3 {
+                diffuse_transmission_color[i] *= texel[i];
+            }
         }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
             let texel = sample(image, *sampler, uv, derivs, false);
@@ -2453,11 +2499,25 @@ fn shade(
         )
     };
     let transmitted_weight = transmission * (1.0 - metallic);
+    // KHR_materials_diffuse_transmission (declarado na #183): BTDF
+    // Lambertiano de luz de trás max(dot(-N,L),0) tingido só pela
+    // diffuseTransmissionColor (sem baseColor). Energia: difuso
+    // frontal reduzido por (1-factor) no loop; peso transmitido
+    // factor*(1-metallic)*(1-transmission) — metálico e transmissão
+    // especular reduzem a parcela difusa, sem dupla contagem;
+    // atenuação volumétrica Beer-Lambert também se aplica (mesma
+    // regra da transmissão especular). Factor 0 = legado exato.
+    let diffuse_transmitted_weight = diffuse_transmission * (1.0 - metallic) * (1.0 - transmission);
     let mut sheen_rgb = [0.0; 3];
     let mut coat_rgb = [0.0; 3];
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
-        *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * (1.0 - transmitted_weight) * occlusion
+        *out = albedo[i]
+            * 0.15
+            * (1.0 - metallic * 0.5)
+            * (1.0 - transmitted_weight)
+            * (1.0 - diffuse_transmitted_weight)
+            * occlusion
             + emissive[i];
     }
     for light in lights {
@@ -2515,8 +2575,12 @@ fn shade(
                 let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
                 let specular =
                     distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
-                let diffuse =
-                    albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight * (1.0 - transmission);
+                let diffuse = albedo[i]
+                    * (1.0 - metallic)
+                    * n_dot_l
+                    * diffuse_weight
+                    * (1.0 - transmission)
+                    * (1.0 - diffuse_transmission);
                 rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
             }
         }
@@ -2528,6 +2592,22 @@ fn shade(
                 for i in 0..3 {
                     rgb[i] += albedo[i]
                         * transmitted_weight
+                        * volume_attenuation[i]
+                        * back_dot_l
+                        * diffuse_weight
+                        * light.radiance[i]
+                        * attenuation;
+                }
+            }
+        }
+        if diffuse_transmitted_weight > 0.0 {
+            // Transmissão difusa (BTDF Lambertiano declarado):
+            // luz de trás tingida só pela diffuseTransmissionColor.
+            let back_dot_l = dot(scale(n, -1.0), to_light).max(0.0);
+            if back_dot_l > 0.0 {
+                for i in 0..3 {
+                    rgb[i] += diffuse_transmission_color[i]
+                        * diffuse_transmitted_weight
                         * volume_attenuation[i]
                         * back_dot_l
                         * diffuse_weight
@@ -3408,7 +3488,8 @@ pub struct MeshPbrTexture {
 /// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive,
 /// specular, specularColor, clearcoat, clearcoatRoughness,
 /// clearcoatNormal, sheenColor, sheenRoughness, transmission,
-/// thickness, anisotropy, iridescence, iridescenceThickness]`.
+/// thickness, anisotropy, iridescence, iridescenceThickness,
+/// diffuseTransmission, diffuseTransmissionColor]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -3469,8 +3550,12 @@ pub struct MeshPbrMaterial {
     pub iridescence_thickness_minimum: f32,
     /// Espessura máxima do filme (nm).
     pub iridescence_thickness_maximum: f32,
+    /// Fração difusa transmitida (`KHR_materials_diffuse_transmission`).
+    pub diffuse_transmission_factor: f32,
+    /// Cor da luz difusa transmitida (RGB linear).
+    pub diffuse_transmission_color_factor: [f32; 3],
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 17],
+    pub textures: [Option<MeshPbrTexture>; 19],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3782,6 +3867,8 @@ fn pbr_material(
         iridescence_ior: resolved.material.iridescence_ior,
         iridescence_thickness_minimum: resolved.material.iridescence_thickness_minimum,
         iridescence_thickness_maximum: resolved.material.iridescence_thickness_maximum,
+        diffuse_transmission_factor: resolved.material.diffuse_transmission_factor,
+        diffuse_transmission_color_factor: resolved.material.diffuse_transmission_color_factor,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
@@ -3800,6 +3887,8 @@ fn pbr_material(
             slot(&resolved.anisotropy, false)?,
             slot(&resolved.iridescence, false)?,
             slot(&resolved.iridescence_thickness, false)?,
+            slot(&resolved.diffuse_transmission, false)?,
+            slot(&resolved.diffuse_transmission_color, true)?,
         ],
     })
 }

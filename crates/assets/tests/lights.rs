@@ -46,7 +46,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn luzes_punctual_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 16);
+    assert_eq!(IMPORTER_VERSION, 17);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.lights.len(), 4);
     assert_eq!(asset.lights[0].name.as_deref(), Some("sun"));

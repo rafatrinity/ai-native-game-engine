@@ -1210,7 +1210,7 @@ pub fn render_graph_vulkan_with_passes(
 /// Device lavapipe + error scopes, compartilhado pelos caminhos.
 /// `sampled_textures` é o número de slots textura+sampler do fragment
 /// shader do caminho: o default wgpu/WebGPU é 16 por stage e o PBR
-/// por fragmento usa 17 slots (fatia 25 da #181), então o limite é
+/// por fragmento usa 19 slots (fatia 26 da #183), então o limite é
 /// pedido explicitamente ao adapter — adapter abaixo do pedido
 /// reprova estruturado ([`VulkanError::DeviceRequest`]), nunca
 /// fallback silencioso para menos slots.
@@ -2499,7 +2499,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–38 texturas/samplers dos dezessete slots.
+/// 4 material, 5–42 texturas/samplers dos dezenove slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2531,6 +2531,8 @@ struct Material {
     float4 slotFlags4;
     float4 anisotropyParams;
     float4 iridescenceParams;
+    float4 diffuseTransmissionColor;
+    float4 slotFlags5;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2571,6 +2573,10 @@ struct Material {
 [[vk::binding(36, 0)]] SamplerState iridescenceSampler;
 [[vk::binding(37, 0)]] Texture2D<float4> iridescenceThicknessTex;
 [[vk::binding(38, 0)]] SamplerState iridescenceThicknessSampler;
+[[vk::binding(39, 0)]] Texture2D<float4> diffuseTransmissionTex;
+[[vk::binding(40, 0)]] SamplerState diffuseTransmissionSampler;
+[[vk::binding(41, 0)]] Texture2D<float4> diffuseTransmissionColorTex;
+[[vk::binding(42, 0)]] SamplerState diffuseTransmissionColorSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2633,6 +2639,10 @@ float4 main(FSIn input) : SV_Target
     float2 anisotropyDirection = float2(1.0, 0.0);
     float iridescenceFactor = clamp(material.anisotropyParams.w, 0.0, 1.0);
     float iridescenceThickness = max(material.iridescenceParams.z, 0.0);
+    // diffuseTransmissionColor: rgb cor linear, w factor.
+    float diffuseTransmission = clamp(material.diffuseTransmissionColor.w, 0.0, 1.0);
+    float3 diffuseTransmissionColor = clamp(
+        material.diffuseTransmissionColor.rgb, 0.0, 1.0);
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
@@ -2704,6 +2714,16 @@ float4 main(FSIn input) : SV_Target
         float minimum = max(material.iridescenceParams.y, 0.0);
         iridescenceThickness = minimum
             + (iridescenceThickness - minimum) * clamp(texel.g, 0.0, 1.0);
+    }
+    if (useTextures && material.slotFlags5.x > 0.5) {
+        float4 texel = diffuseTransmissionTex.Sample(
+            diffuseTransmissionSampler, input.uv);
+        diffuseTransmission *= texel.a;
+    }
+    if (useTextures && material.slotFlags5.y > 0.5) {
+        float4 texel = diffuseTransmissionColorTex.Sample(
+            diffuseTransmissionColorSampler, input.uv);
+        diffuseTransmissionColor *= texel.rgb;
     }
     if (useTextures && material.slotFlags.z > 0.5) {
         // slotFlags.z is occlusion presence; normal presence is modeFlags.z
@@ -2848,11 +2868,19 @@ float4 main(FSIn input) : SV_Target
     float3 anisoT = anisoT0 * rotated.x + anisoB0 * rotated.y;
     float3 anisoB = anisoT0 * -rotated.y + anisoB0 * rotated.x;
     float transmittedWeight = transmission * (1.0 - metallic);
+    // KHR_materials_diffuse_transmission, mesma semantica declarada
+    // do CPU: BTDF Lambertiano de tras tingido so pela
+    // diffuseTransmissionColor (sem baseColor); peso
+    // factor*(1-metallic)*(1-transmission); atenuacao volumetrica
+    // tambem se aplica. Factor 0 = legado exato.
+    float diffuseTransmittedWeight = diffuseTransmission
+        * (1.0 - metallic) * (1.0 - transmission);
     float3 volumeAttenuation = thickness <= 0.0
         ? float3(1.0, 1.0, 1.0)
         : exp(-min(thickness * material.attenuationSigma.rgb, 100.0));
     float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5)
-        * (1.0 - transmittedWeight) * occlusion + emissive;
+        * (1.0 - transmittedWeight)
+        * (1.0 - diffuseTransmittedWeight) * occlusion + emissive;
     // Sem `continue` aninhado no loop: a forma com desvios travava o
     // llvmpipe (observado localmente); flags/fatores clampados dão a
     // mesma matemática do `shade` CPU.
@@ -2915,13 +2943,19 @@ float4 main(FSIn input) : SV_Target
             float3 specular = distribution * fresnel * nDotL
                 / (4.0 * max(nDotV, 0.001) + 0.001);
             float3 diffuse = albedo * (1.0 - metallic) * nDotL
-                * diffuseWeight * (1.0 - transmission);
+                * diffuseWeight * (1.0 - transmission)
+                * (1.0 - diffuseTransmission);
             rgb += (diffuse + specular) * light.radianceCosOuter.rgb * attenuation;
         }
         float backDotL = max(dot(-n, toLight), 0.0);
         if (active && transmittedWeight > 0.0 && backDotL > 0.0) {
             rgb += albedo * transmittedWeight * volumeAttenuation
                 * backDotL * diffuseWeight
+                * light.radianceCosOuter.rgb * attenuation;
+        }
+        if (active && diffuseTransmittedWeight > 0.0 && backDotL > 0.0) {
+            rgb += diffuseTransmissionColor * diffuseTransmittedWeight
+                * volumeAttenuation * backDotL * diffuseWeight
                 * light.radianceCosOuter.rgb * attenuation;
         }
         float coatNDotL = max(dot(clearcoatN, toLight), 0.0);
@@ -3015,8 +3049,8 @@ pub fn render_meshes_vulkan_pbr(
     validate_pbr_shadow_inputs(&scene)?;
     let triangles = scene.triangles;
     let warnings = scene.warnings.clone();
-    // 17 slots textura+sampler (bindings 5-38) > default wgpu 16.
-    let frame = run_with_device(17, |device, queue| {
+    // 19 slots textura+sampler (bindings 5-42) > default wgpu 16.
+    let frame = run_with_device(19, |device, queue| {
         render_meshes_pbr_with_device(
             device,
             queue,
@@ -3282,7 +3316,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–38 textura+sampler dos dezessete slots.
+    // 4 material, 5–42 textura+sampler dos dezenove slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3330,7 +3364,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..17u32 {
+    for slot in 0..19u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3352,7 +3386,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 64] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 72] {
     // Sigma Beer-Lambert por canal: -ln(attenuationColor) /
     // attenuationDistance; distância infinita ou cor branca => 0,
     // cor zero com distância finita => infinito (shader limita o
@@ -3452,6 +3486,14 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         material.iridescence_ior,
         material.iridescence_thickness_minimum,
         material.iridescence_thickness_maximum,
+        0.0,
+        material.diffuse_transmission_color_factor[0],
+        material.diffuse_transmission_color_factor[1],
+        material.diffuse_transmission_color_factor[2],
+        material.diffuse_transmission_factor,
+        slot_flag(17),
+        slot_flag(18),
+        0.0,
         0.0,
     ]
 }
@@ -3670,7 +3712,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..17)
+            (0..19)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })
