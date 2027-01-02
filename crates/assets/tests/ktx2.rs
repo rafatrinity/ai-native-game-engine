@@ -1218,9 +1218,9 @@ fn decode_rgba8_unitario_rgba_bgra_e_nao_decodificaveis() {
             scheme: 0,
             dfd_model: 0,
             srgb: true,
-            dims: (8, 8, 0, 2, 1),
-            level: &vec![5u8; 512],
-            uncompressed: 512,
+            dims: (8, 8, 0, 1, 1),
+            level: &vec![5u8; 256],
+            uncompressed: 256,
             with_sgd: false,
         }),
         build_ktx2_dims(Ktx2Dims {
@@ -1249,13 +1249,13 @@ fn decode_rgba8_unitario_rgba_bgra_e_nao_decodificaveis() {
         assert!(!texture.is_rgba8_decodable(), "{texture:?}");
         assert!(texture.decode_rgba8(&bytes).is_none());
     }
-    // layers = 1 continua 2D decodificável.
+    // layerCount = 0 é a forma KTX2 não-array; layerCount = 1 é array.
     let bytes = build_ktx2_dims(Ktx2Dims {
         vk_format: VK_FORMAT_RGBA8_UNORM,
         scheme: 0,
         dfd_model: 0,
         srgb: false,
-        dims: (8, 8, 0, 1, 1),
+        dims: (8, 8, 0, 0, 1),
         level: &level,
         uncompressed: 256,
         with_sgd: false,
@@ -1397,9 +1397,9 @@ fn gltf_ktx2_nao_decodificavel_segue_unsupported_explicito() {
             scheme: 0,
             dfd_model: 0,
             srgb: true,
-            dims: (8, 8, 0, 2, 1),
-            level: &vec![5u8; 512],
-            uncompressed: 512,
+            dims: (8, 8, 0, 1, 1),
+            level: &vec![5u8; 256],
+            uncompressed: 256,
             with_sgd: false,
         }),
         build_ktx2_dims(Ktx2Dims {
