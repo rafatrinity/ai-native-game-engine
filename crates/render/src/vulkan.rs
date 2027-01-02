@@ -2631,6 +2631,8 @@ float4 main(FSIn input) : SV_Target
     float sheenRoughness = clamp(material.sheenColor.w, 0.0, 1.0);
     float transmission = clamp(material.transmissionParams.x, 0.0, 1.0);
     float thickness = max(material.transmissionParams.y, 0.0);
+    // transmissionParams.z: dispersion (KHR_materials_dispersion).
+    float dispersion = clamp(material.transmissionParams.z, 0.0, 20.0);
     // anisotropyParams: strength, sin(rotation), cos(rotation),
     // iridescenceFactor (sin/cos precomputados no CPU: rotacao
     // finita arbitraria nao vira NaN no f32). iridescenceParams:
@@ -2781,7 +2783,24 @@ float4 main(FSIn input) : SV_Target
     // KHR_materials_specular fresnel_mix: base difusa pesada por
     // 1 - max(F_dieletrico), mesma conservacao de energia do CPU.
     float ior = max(material.extensionFlags.y, 0.0);
-    float ratio = (ior - 1.0) / (ior + 1.0);
+    // KHR_materials_dispersion, mesma semantica declarada do CPU:
+    // IOR por canal [max(nd-delta,1), nd, nd+delta] com
+    // delta=(nd-1)*dispersion/40, nd clampado a [1,10] so para a
+    // derivacao, efeito so com transmission > 0 e ior > 1; F0 por
+    // canal e peso BTDF por canal clamp((ior_canal-1)/(nd-1),0,2).
+    // Sem framebuffer de refracao: separacao angular vira
+    // redistribuicao de energia entre canais (limite declarado).
+    float3 channelIor = float3(ior, ior, ior);
+    float3 dispersionWeight = float3(1.0, 1.0, 1.0);
+    if (dispersion > 0.0 && transmission > 0.0 && ior > 1.0) {
+        float nd = clamp(ior, 1.0, 10.0);
+        float halfSpread = (nd - 1.0) * dispersion / 40.0;
+        channelIor = float3(max(nd - halfSpread, 1.0), nd,
+            nd + halfSpread);
+        dispersionWeight = clamp(
+            (channelIor - 1.0) / (nd - 1.0), 0.0, 2.0);
+    }
+    float3 ratio = (channelIor - 1.0) / (channelIor + 1.0);
     float3 dielectricF0 = min(ratio * ratio * specularColor, 1.0)
         * specularFactor;
     // KHR_materials_iridescence: thin-film Fresnel aproximado
@@ -2949,8 +2968,8 @@ float4 main(FSIn input) : SV_Target
         }
         float backDotL = max(dot(-n, toLight), 0.0);
         if (active && transmittedWeight > 0.0 && backDotL > 0.0) {
-            rgb += albedo * transmittedWeight * volumeAttenuation
-                * backDotL * diffuseWeight
+            rgb += albedo * transmittedWeight * dispersionWeight
+                * volumeAttenuation * backDotL * diffuseWeight
                 * light.radianceCosOuter.rgb * attenuation;
         }
         if (active && diffuseTransmittedWeight > 0.0 && backDotL > 0.0) {
@@ -3467,7 +3486,8 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         slot_flag(13),
         material.transmission_factor,
         material.thickness_factor,
-        0.0,
+        // transmissionParams.z = dispersion (pad anterior).
+        material.dispersion_factor,
         0.0,
         sigma[0],
         sigma[1],

@@ -350,6 +350,9 @@ fn textured_quad_asset(
             diffuse_transmission_texture: None,
             diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
             diffuse_transmission_color_texture: None,
+            volume_extension_present: false,
+            dispersion_extension_present: false,
+            dispersion_factor: 0.0,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -933,6 +936,92 @@ fn pbr_diffuse_transmission_no_lavapipe() -> Result<(), Box<dyn std::error::Erro
         pixel(&zero.frame, 32, 32)?,
         pixel(&opaque_back.frame, 32, 32)?,
         "factor 0 = legado no Vulkan"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_dispersion_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let _guard = lavapipe_guard();
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-dispersion-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    let back_light = engine_render::MeshLight {
+        kind: engine_render::MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 0.5,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let mut plain_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
+    plain_asset.materials[0].specular_factor = 0.0;
+    plain_asset.materials[0].transmission_factor = 1.0;
+    plain_asset.materials[0].volume_extension_present = true;
+    plain_asset.materials[0].dispersion_extension_present = true;
+    plain_asset.materials[0].thickness_factor = 1.0;
+    let plain = render_meshes_vulkan_pbr(
+        &[draw(&plain_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let plain_px = pixel(&plain.frame, 32, 32)?;
+    // Dispersion máxima efetiva (clamp 20): pesos [0.5, 1, 1.5]
+    // separam R < G < B no BTDF de trás, mesma semântica do CPU.
+    let mut dispersed_asset = plain_asset.clone();
+    dispersed_asset.materials[0].dispersion_factor = 20.0;
+    let dispersed = render_meshes_vulkan_pbr(
+        &[draw(&dispersed_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let dispersed_px = pixel(&dispersed.frame, 32, 32)?;
+    assert!(
+        dispersed_px[0] + 20 < dispersed_px[1] && dispersed_px[1] + 20 < dispersed_px[2],
+        "dispersion separa canais R<G<B no Vulkan: {dispersed_px:?}"
+    );
+    assert!(
+        plain_px[0] > dispersed_px[0] + 20 && dispersed_px[2] > plain_px[2] + 20,
+        "vermelho reduz e azul aumenta vs legado no Vulkan: {dispersed_px:?} vs {plain_px:?}"
+    );
+    // Sem transmissão, dispersion é legado (mesmo pixel do opaco).
+    let mut opaque_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
+    opaque_asset.materials[0].specular_factor = 0.0;
+    opaque_asset.materials[0].volume_extension_present = true;
+    opaque_asset.materials[0].dispersion_extension_present = true;
+    let opaque = render_meshes_vulkan_pbr(
+        &[draw(&opaque_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    opaque_asset.materials[0].dispersion_factor = 2.04;
+    let opaque_dispersed = render_meshes_vulkan_pbr(
+        &[draw(&opaque_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    assert_eq!(
+        pixel(&opaque_dispersed.frame, 32, 32)?,
+        pixel(&opaque.frame, 32, 32)?,
+        "dispersion sem transmissão = legado no Vulkan"
     );
     Ok(())
 }

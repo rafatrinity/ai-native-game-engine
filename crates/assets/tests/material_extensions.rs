@@ -1,5 +1,6 @@
 //! Fatia 20 da #171: emissive_strength + unlit; fatia 21 da
-//! #173: ior + specular; fatia 26 da #183: diffuse_transmission.
+//! #173: ior + specular; fatia 26 da #183: diffuse_transmission;
+//! fatia 27 da #185: dispersion.
 use engine_artifact::ArtifactToolchain;
 use engine_assets::{GltfImporter, IMPORTER_VERSION};
 use serde_json::{json, Value};
@@ -41,7 +42,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 17);
+    assert_eq!(IMPORTER_VERSION, 18);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);
@@ -859,6 +860,119 @@ fn diffuse_transmission_invalido_reprova_fail_closed() {
                     e.code.as_str(),
                     "ASSET_INVALID_MATERIAL" | "ASSET_INVALID_REFERENCE"
                 ) && e.json_pointer.as_deref() == Some(pointer)
+            }),
+            "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
+        );
+    }
+}
+
+fn dispersion_document() -> Value {
+    let mut doc = document();
+    doc["extensionsUsed"] = json!([
+        "KHR_materials_emissive_strength",
+        "KHR_materials_unlit",
+        "KHR_materials_volume",
+        "KHR_materials_dispersion"
+    ]);
+    doc["extensionsRequired"] = json!(["KHR_materials_dispersion"]);
+    doc["materials"][0]["extensions"]["KHR_materials_volume"] = json!({"thicknessFactor": 1.0});
+    doc["materials"][0]["extensions"]["KHR_materials_dispersion"] = json!({"dispersion": 2.04});
+    doc["materials"][2]["extensions"] = json!({
+        "KHR_materials_volume": {},
+        "KHR_materials_dispersion": {}
+    });
+    doc
+}
+
+#[test]
+fn dispersion_importado_com_default() {
+    let asset = import(&dispersion_document()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.materials[0].dispersion_factor, 2.04);
+    assert!(asset.materials[0].volume_extension_present);
+    assert!(asset.materials[0].dispersion_extension_present);
+    assert_eq!(asset.materials[2].dispersion_factor, 0.0);
+    assert!(asset.materials[2].volume_extension_present);
+    assert!(asset.materials[2].dispersion_extension_present);
+    // Legado sem extensão: default serde/importador intacto.
+    assert_eq!(asset.materials[1].dispersion_factor, 0.0);
+}
+
+#[test]
+fn dispersion_invalido_reprova_fail_closed() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Mutate, &str)> = vec![
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_dispersion"]["dispersion"] =
+                    json!(-0.5)
+            }),
+            "/materials/0/extensions/KHR_materials_dispersion/dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_dispersion"]["dispersion"] =
+                    json!("muito")
+            }),
+            "/materials/0/extensions/KHR_materials_dispersion/dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_dispersion"]["extra"] = json!(1)
+            }),
+            "/materials/0/extensions/KHR_materials_dispersion/extra",
+        ),
+        (
+            Box::new(|d| d["materials"][0]["extensions"]["KHR_materials_dispersion"] = json!(true)),
+            "/materials/0/extensions/KHR_materials_dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_dispersion"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"] = json!({});
+            }),
+            "/materials/0/extensions/KHR_materials_dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_dispersion"]["dispersion"] =
+                    json!(0.0);
+                d["materials"][0]["extensions"]
+                    .as_object_mut()
+                    .unwrap_or_else(|| std::process::abort())
+                    .remove("KHR_materials_volume");
+            }),
+            "/materials/0/extensions/KHR_materials_dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["extensionsUsed"] =
+                    json!(["KHR_materials_emissive_strength", "KHR_materials_unlit"]);
+            }),
+            "/extensionsUsed",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]
+                    .as_object_mut()
+                    .unwrap_or_else(|| std::process::abort())
+                    .remove("KHR_materials_dispersion");
+                d["materials"][2]["extensions"] = json!({});
+            }),
+            "/extensionsUsed",
+        ),
+    ];
+    for (mutate, pointer) in cases {
+        let mut doc = dispersion_document();
+        mutate(&mut doc);
+        let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
+        assert!(
+            errors.iter().any(|e| {
+                e.code == "ASSET_INVALID_MATERIAL" && e.json_pointer.as_deref() == Some(pointer)
             }),
             "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
         );

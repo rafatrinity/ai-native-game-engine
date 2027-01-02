@@ -190,6 +190,27 @@ rede de autoria). O crate nunca toca disco ou rede.
   PBR por fragmento sobem de 17 para 19 (bindings 5–42),
   uniform do material de 64 para 72 floats, com o limite de
   sampled textures/samplers pedido ao adapter (19).
+  Dispersion na fatia 27 da #185 (`IMPORTER_VERSION` 18):
+  dependência normativa de `KHR_materials_volume` validada no
+  mesmo material (inclusive quando `dispersion=0`); a presença
+  da extensão de volume é preservada separadamente da espessura,
+  pois `thicknessFactor=0` continua sendo um volume válido.
+  `KHR_materials_dispersion` (`dispersion` finito >= 0, default
+  0, sem textura; 20/número de Abbe), exclusão com
+  unlit/specular-glossiness, declaração nos dois sentidos e
+  `extensionsRequired` suportado; CPU/Vulkan calculam a
+  aproximação declarada sem framebuffer de refração: IOR por
+  canal `[max(nd-δ,1), nd, nd+δ]` com `δ=(nd-1)·dispersion/40`
+  (dispersão efetiva clampada a [0,20], `nd` clampado a [1,10]
+  só para a derivação, declarados), efeito só com transmissão
+  especular ativa e `ior > 1` (fora disso, legado exato), F0
+  dielétrico por canal e peso do BTDF de transmissão por canal
+  `clamp((ior_canal-1)/(nd-1),0,2)` — separação angular como
+  redistribuição de energia entre canais, sem separação
+  espacial (limite declarado); transmissão difusa não modulada;
+  dispersion 0 é o legado byte a byte. Sem slot GPU novo (19
+  slots/bindings 5–42 e uniform de 72 floats inalterados;
+  dispersion no pad `transmissionParams.z`).
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
