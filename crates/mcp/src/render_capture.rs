@@ -988,6 +988,43 @@ struct MeshSpec {
     entity_index: usize,
 }
 
+/// Diretório exclusivo por invocação para os shaders Slang.
+struct VulkanShaderTempDir(std::path::PathBuf);
+
+impl VulkanShaderTempDir {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        // create_dir é exclusivo/atômico: chamadas simultâneas nunca
+        // compartilham arquivos; colisões residuais avançam o contador.
+        for _ in 0..128 {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "não foi possível reservar diretório temporário exclusivo para shaders",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for VulkanShaderTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Frame Vulkan PBR opt-in (fatia 19 da #169). Sem a feature
 /// `vulkan`, ou sem vista perspectiva compatível, reprova
 /// estruturado antes de publicar PNG — nunca cai para CPU.
@@ -1007,17 +1044,16 @@ fn render_vulkan_pbr(
         .file(scene_path.to_owned())
         .pointer("/entities".to_owned())
     })?;
-    let work = std::env::temp_dir().join(format!("engine-mcp-vulkan-pbr-{}", std::process::id()));
-    std::fs::create_dir_all(&work).map_err(|error| {
+    let work = VulkanShaderTempDir::create("engine-mcp-vulkan-pbr").map_err(|error| {
         ToolError::new(
             "RENDER_MESH_FAILED",
-            format!("Diretório temporário de shaders inacessível: {error}."),
+            format!("Diretório temporário exclusivo de shaders inacessível: {error}."),
             None,
         )
         .file(scene_path.to_owned())
     })?;
-    let result = engine_render::compile_mesh_pbr_shaders(&work).and_then(
-        |(vertex_spirv, fragment_spirv)| {
+    engine_render::compile_mesh_pbr_shaders(work.path())
+        .and_then(|(vertex_spirv, fragment_spirv)| {
             engine_render::render_meshes_vulkan_pbr(
                 draws,
                 view,
@@ -1025,17 +1061,15 @@ fn render_vulkan_pbr(
                 &vertex_spirv,
                 &fragment_spirv,
             )
-        },
-    );
-    let _ = std::fs::remove_dir_all(&work);
-    result.map_err(|error| {
-        ToolError::new(
-            "RENDER_MESH_FAILED",
-            error.to_string(),
-            Some("Corrija câmera/transform/mesh da cena ou o ambiente Vulkan/slangc."),
-        )
-        .file(scene_path.to_owned())
-    })
+        })
+        .map_err(|error| {
+            ToolError::new(
+                "RENDER_MESH_FAILED",
+                error.to_string(),
+                Some("Corrija câmera/transform/mesh da cena ou o ambiente Vulkan/slangc."),
+            )
+            .file(scene_path.to_owned())
+        })
 }
 
 #[cfg(not(feature = "vulkan"))]
@@ -2258,6 +2292,20 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn vulkan_shader_temp_dirs_are_unique_under_concurrency_and_cleaned() {
+        let workers: Vec<_> = (0..16)
+            .map(|_| std::thread::spawn(|| VulkanShaderTempDir::create("engine-mcp-test").unwrap()))
+            .collect();
+        let dirs: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let paths: std::collections::HashSet<_> =
+            dirs.iter().map(|dir| dir.path().to_path_buf()).collect();
+        assert_eq!(paths.len(), dirs.len(), "cada captura precisa de diretório próprio");
+        assert!(paths.iter().all(|path| path.is_dir()));
+        drop(dirs);
+        assert!(paths.iter().all(|path| !path.exists()), "diretórios devem ser removidos no drop");
+    }
 
     static NONCE: AtomicUsize = AtomicUsize::new(0);
 
