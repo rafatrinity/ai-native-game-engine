@@ -33,8 +33,9 @@
 //! da #175, `KHR_materials_sheen` na fatia 23 da #177,
 //! `KHR_materials_transmission`/`KHR_materials_volume` na
 //! fatia 24 da #179, `KHR_materials_anisotropy`/
-//! `KHR_materials_iridescence` na fatia 25 da #181 e
-//! `KHR_materials_diffuse_transmission` na fatia 26 da #183.
+//! `KHR_materials_iridescence` na fatia 25 da #181,
+//! `KHR_materials_diffuse_transmission` na fatia 26 da #183 e
+//! `KHR_materials_dispersion` na fatia 27 da #185.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
@@ -44,8 +45,9 @@
 //! `KHR_materials_specular`, `KHR_materials_clearcoat`,
 //! `KHR_materials_sheen`, `KHR_materials_transmission`,
 //! `KHR_materials_volume`, `KHR_materials_anisotropy`,
-//! `KHR_materials_iridescence` e
-//! `KHR_materials_diffuse_transmission`, suportadas).
+//! `KHR_materials_iridescence`,
+//! `KHR_materials_diffuse_transmission` e
+//! `KHR_materials_dispersion`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,7 +66,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 17;
+pub const IMPORTER_VERSION: u32 = 18;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -367,6 +369,11 @@ pub struct PbrMaterial {
     /// colorFactor), se declarada.
     #[serde(default)]
     pub diffuse_transmission_color_texture: Option<TextureRef>,
+    /// `KHR_materials_dispersion.dispersion` (default 0, finito
+    /// >= 0; 20/número de Abbe, sem textura): separação cromática
+    /// do volume transmissivo. 0 = sem dispersão.
+    #[serde(default)]
+    pub dispersion_factor: f32,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -2346,6 +2353,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_anisotropy"
                         | "KHR_materials_iridescence"
                         | "KHR_materials_diffuse_transmission"
+                        | "KHR_materials_dispersion"
                 )
             ) {
                 continue;
@@ -2729,6 +2737,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut anisotropy_used = false;
     let mut iridescence_used = false;
     let mut diffuse_transmission_used = false;
+    let mut dispersion_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2889,6 +2898,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                     "extras",
                                 ][..],
                             ),
+                            (
+                                "KHR_materials_dispersion",
+                                &["dispersion", "extensions", "extras"][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2912,7 +2925,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_iridescence" => {
                                     iridescence_used = true;
                                 }
-                                _ => diffuse_transmission_used = true,
+                                "KHR_materials_diffuse_transmission" => {
+                                    diffuse_transmission_used = true;
+                                }
+                                _ => dispersion_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -3186,6 +3202,25 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             }
                                         }
                                     }
+                                    if name == "KHR_materials_dispersion" {
+                                        if let Some(dispersion) = object.get("dispersion") {
+                                            let ok = dispersion.as_f64().is_some_and(|v| {
+                                                v.is_finite()
+                                                    && v >= 0.0
+                                                    && v <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/dispersion"),
+                                                    "dispersion deve ser finito e >= 0".into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
                                     if name == "KHR_materials_volume" {
                                         if let Some(thickness) = object.get("thicknessFactor") {
                                             let ok = thickness.as_f64().is_some_and(|v| {
@@ -3292,6 +3327,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                 "KHR_materials_anisotropy",
                 "KHR_materials_iridescence",
                 "KHR_materials_diffuse_transmission",
+                "KHR_materials_dispersion",
             ] {
                 if material
                     .get("extensions")
@@ -3476,6 +3512,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             "KHR_materials_diffuse_transmission",
             diffuse_transmission_used,
         ),
+        ("KHR_materials_dispersion", dispersion_used),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -4664,6 +4701,12 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("diffuseTransmissionColorTexture")),
                     None,
                 ),
+                dispersion_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_dispersion"))
+                    .and_then(|e| e.get("dispersion"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
             }
         })
         .collect()

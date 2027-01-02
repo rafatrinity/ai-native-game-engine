@@ -1443,6 +1443,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .diffuse_transmission_color_factor
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && material.dispersion_factor.is_finite()
+            && material.dispersion_factor >= 0.0
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1479,7 +1481,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.diffuse_transmission_factor != 0.0
                     || material.diffuse_transmission_texture.is_some()
                     || material.diffuse_transmission_color_factor != [1.0, 1.0, 1.0]
-                    || material.diffuse_transmission_color_texture.is_some()))
+                    || material.diffuse_transmission_color_texture.is_some()
+                    || material.dispersion_factor != 0.0))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1540,6 +1543,7 @@ fn default_material() -> PbrMaterial {
         diffuse_transmission_texture: None,
         diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
         diffuse_transmission_color_texture: None,
+        dispersion_factor: 0.0,
     }
 }
 
@@ -2365,9 +2369,33 @@ fn shade(
     // `1 - max(F_dielétrico)` (conservação de energia); sem isso o
     // difuso somaria energia já refletida especularmente.
     let ior = f64::from(material.ior);
-    let dielectric_reflectance = ((ior - 1.0) / (ior + 1.0)).powi(2);
-    let dielectric_f0 =
-        specular_color.map(|c| (dielectric_reflectance * c).min(1.0) * specular_factor);
+    // KHR_materials_dispersion (declarado na #185, aproximação
+    // honesta sem framebuffer de refração): IOR por canal pela
+    // fórmula da spec — dispersão efetiva clampada a [0,20],
+    // IOR central nd clampado a [1,10] só para a derivação,
+    // meia-abertura δ=(nd-1)·dispersion/40, IOR RGB =
+    // [max(nd-δ,1), nd, nd+δ]. Efeito só com transmissão
+    // especular ativa e nd > 1; fora disso, legado exato.
+    // F0 dielétrico por canal e peso do BTDF de transmissão
+    // por canal clamp((ior_canal-1)/(nd-1),0,2) (vermelho
+    // reduzido, verde intacto, azul aumentado): a separação
+    // angular vira redistribuição de energia entre canais no
+    // BTDF wrap, sem separação espacial (limite declarado).
+    let dispersion = f64::from(material.dispersion_factor).clamp(0.0, 20.0);
+    let dispersion_active = dispersion > 0.0 && transmission > 0.0 && ior > 1.0;
+    let (channel_ior, dispersion_weight) = if dispersion_active {
+        let nd = ior.clamp(1.0, 10.0);
+        let half_spread = (nd - 1.0) * dispersion / 40.0;
+        let channel_ior = [(nd - half_spread).max(1.0), nd, nd + half_spread];
+        let weight = channel_ior.map(|c| ((c - 1.0) / (nd - 1.0)).clamp(0.0, 2.0));
+        (channel_ior, weight)
+    } else {
+        ([ior; 3], [1.0; 3])
+    };
+    let dielectric_f0 = [0, 1, 2].map(|i| {
+        let ratio = (channel_ior[i] - 1.0) / (channel_ior[i] + 1.0);
+        (ratio * ratio * specular_color[i]).min(1.0) * specular_factor
+    });
     // KHR_materials_iridescence: thin-film Fresnel aproximado
     // (declarado). Interferência de filme fino por canal
     // (lambda RGB 650/550/450 nm): fase
@@ -2592,6 +2620,7 @@ fn shade(
                 for i in 0..3 {
                     rgb[i] += albedo[i]
                         * transmitted_weight
+                        * dispersion_weight[i]
                         * volume_attenuation[i]
                         * back_dot_l
                         * diffuse_weight
@@ -3554,6 +3583,8 @@ pub struct MeshPbrMaterial {
     pub diffuse_transmission_factor: f32,
     /// Cor da luz difusa transmitida (RGB linear).
     pub diffuse_transmission_color_factor: [f32; 3],
+    /// Dispersão cromática (`KHR_materials_dispersion`, 20/Abbe).
+    pub dispersion_factor: f32,
     /// Texturas por slot (ordem documentada acima).
     pub textures: [Option<MeshPbrTexture>; 19],
 }
@@ -3869,6 +3900,7 @@ fn pbr_material(
         iridescence_thickness_maximum: resolved.material.iridescence_thickness_maximum,
         diffuse_transmission_factor: resolved.material.diffuse_transmission_factor,
         diffuse_transmission_color_factor: resolved.material.diffuse_transmission_color_factor,
+        dispersion_factor: resolved.material.dispersion_factor,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,

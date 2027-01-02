@@ -67,6 +67,7 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         diffuse_transmission_texture: None,
         diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
         diffuse_transmission_color_texture: None,
+        dispersion_factor: 0.0,
     }
 }
 
@@ -5090,4 +5091,116 @@ fn texturas_diffuse_transmission_controlam_cpu() {
         srgb_red[0] > 80 && srgb_red[0] < 160,
         "cor da textura é sRGB convertida: {srgb_red:?}"
     );
+}
+
+#[test]
+fn dispersion_separa_canais_na_transmissao_cpu() {
+    let back_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 0.5,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let render_back = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[back_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let render_front = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let mut base = material([1.0, 1.0, 1.0, 1.0]);
+    base.specular_factor = 0.0;
+    base.transmission_factor = 1.0;
+    let plain_back = render_back(base.clone());
+    assert!(
+        (i16::from(plain_back[0]) - i16::from(plain_back[2])).abs() <= 1,
+        "sem dispersion o BTDF é cinza: {plain_back:?}"
+    );
+    // Dispersion máxima efetiva (clamp 20): pesos por canal
+    // [0.5, 1, 1.5] separam R < G < B na luz de trás.
+    let mut dispersed = base.clone();
+    dispersed.dispersion_factor = 20.0;
+    let dispersed_back = render_back(dispersed);
+    assert!(
+        dispersed_back[0] + 20 < dispersed_back[1] && dispersed_back[1] + 20 < dispersed_back[2],
+        "dispersion separa canais R<G<B: {dispersed_back:?}"
+    );
+    assert!(
+        plain_back[0] > dispersed_back[0] + 20 && dispersed_back[2] > plain_back[2] + 20,
+        "vermelho reduz e azul aumenta vs legado: {dispersed_back:?} vs {plain_back:?}"
+    );
+    // Sem transmissão, dispersion é legado exato (declarado).
+    let mut opaque = material([1.0, 1.0, 1.0, 1.0]);
+    let opaque_front = render_front(opaque.clone());
+    opaque.dispersion_factor = 2.04;
+    assert_eq!(render_front(opaque), opaque_front);
+    // IOR 1 com dispersion também é legado exato (declarado).
+    let mut ior_one = base.clone();
+    ior_one.ior = 1.0;
+    let ior_one_back = render_back(ior_one.clone());
+    ior_one.dispersion_factor = 20.0;
+    assert_eq!(render_back(ior_one), ior_one_back);
+    // Asset direto inválido / unlit+dispersion reprova estruturado.
+    for mutate in [
+        (|m: &mut PbrMaterial| m.dispersion_factor = -1.0) as fn(&mut PbrMaterial),
+        |m: &mut PbrMaterial| m.dispersion_factor = f32::NAN,
+        |m: &mut PbrMaterial| {
+            m.unlit = true;
+            m.dispersion_factor = 0.36;
+        },
+    ] {
+        let mut bad = material([1.0, 1.0, 1.0, 1.0]);
+        mutate(&mut bad);
+        let asset = quad_asset(bad);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(matches!(
+            render_meshes_ortho(&[draw], view()),
+            Err(MeshRenderError::InvalidDraw { .. })
+        ));
+    }
+    // Cena GPU preparada carrega o escalar; slots seguem 19.
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.dispersion_factor = 0.36;
+    let asset = quad_asset(mat);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].dispersion_factor, 0.36);
+    assert_eq!(scene.materials[0].textures.len(), 19);
 }
