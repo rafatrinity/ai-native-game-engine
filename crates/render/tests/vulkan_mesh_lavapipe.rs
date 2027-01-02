@@ -705,6 +705,7 @@ fn pbr_transmission_volume_no_lavapipe() -> Result<(), Box<dyn std::error::Error
     // Luz frontal default: transmissão apaga o difuso branco.
     let mut opaque_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
     opaque_asset.materials[0].specular_factor = 0.0;
+    opaque_asset.materials[0].thickness_factor = 1.0;
     let opaque = render_meshes_vulkan_pbr(
         &[draw(&opaque_asset, 0.0)],
         view(),
