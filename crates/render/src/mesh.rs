@@ -1717,7 +1717,7 @@ mod shadow_clip_tests {
         }
         assert!(
             clip_spot_triangle_frustum(
-                [[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [3.0, 1.0, 2.0]]
+                [[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [3.0, 1.0, 2.0]],
                 origin,
                 forward,
                 right,
@@ -1730,7 +1730,7 @@ mod shadow_clip_tests {
         );
         assert!(
             clip_spot_triangle_frustum(
-                [[0.0, 0.0, 4.0], [0.2, 0.0, 4.0], [0.0, 0.2, 4.0]]
+                [[0.0, 0.0, 4.0], [0.2, 0.0, 4.0], [0.0, 0.2, 4.0]],
                 origin,
                 forward,
                 right,
@@ -1743,7 +1743,7 @@ mod shadow_clip_tests {
         );
         assert!(
             clip_spot_triangle_frustum(
-                [[0.0, 0.0, -3.0], [0.2, 0.0, -2.0], [0.0, 0.2, -1.0]]
+                [[0.0, 0.0, -3.0], [0.2, 0.0, -2.0], [0.0, 0.2, -1.0]],
                 origin,
                 forward,
                 right,

@@ -1634,7 +1634,8 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
                 position: [4.5, 4.5, 0.0],
                 scale: [0.5, 0.5, 1.0],
                 ..Transform::default()
-            }.into(),
+            }
+            .into(),
         },
     ];
     let light = MeshLight {
