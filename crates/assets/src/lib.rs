@@ -29,16 +29,16 @@
 //! `KHR_lights_punctual` na fatia 16 da #163. Materiais
 //! `KHR_materials_emissive_strength`/`KHR_materials_unlit` na
 //! fatia 20 da #171, `KHR_materials_ior`/`KHR_materials_specular`
-//! na fatia 21 da #173 e `KHR_materials_clearcoat` na fatia 22
-//! da #175.
+//! na fatia 21 da #173, `KHR_materials_clearcoat` na fatia 22
+//! da #175 e `KHR_materials_sheen` na fatia 23 da #177.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
 //! sparse e `extensionsRequired` não suportadas (exceto
 //! `KHR_lights_punctual`, `KHR_materials_emissive_strength`,
 //! `KHR_materials_unlit`, `KHR_materials_ior`,
-//! `KHR_materials_specular` e `KHR_materials_clearcoat`,
-//! suportadas).
+//! `KHR_materials_specular`, `KHR_materials_clearcoat` e
+//! `KHR_materials_sheen`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,7 +57,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 13;
+pub const IMPORTER_VERSION: u32 = 14;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -272,6 +272,19 @@ pub struct PbrMaterial {
     /// Normal map da camada clearcoat (linear, `scale`), se declarado.
     #[serde(default)]
     pub clearcoat_normal_texture: Option<TextureRef>,
+    /// `KHR_materials_sheen.sheenColorFactor` (RGB linear,
+    /// default preto, [0,1] por canal; zero desliga a camada).
+    #[serde(default)]
+    pub sheen_color_factor: [f32; 3],
+    /// Textura de cor sheen (RGB sRGB), se declarada.
+    #[serde(default)]
+    pub sheen_color_texture: Option<TextureRef>,
+    /// `KHR_materials_sheen.sheenRoughnessFactor` (default 0, [0,1]).
+    #[serde(default)]
+    pub sheen_roughness_factor: f32,
+    /// Textura de rugosidade sheen (canal A), se declarada.
+    #[serde(default)]
+    pub sheen_roughness_texture: Option<TextureRef>,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -2225,6 +2238,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_ior"
                         | "KHR_materials_specular"
                         | "KHR_materials_clearcoat"
+                        | "KHR_materials_sheen"
                 )
             ) {
                 continue;
@@ -2602,6 +2616,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut ior_used = false;
     let mut specular_used = false;
     let mut clearcoat_used = false;
+    let mut sheen_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2697,6 +2712,17 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                     "extras",
                                 ][..],
                             ),
+                            (
+                                "KHR_materials_sheen",
+                                &[
+                                    "sheenColorFactor",
+                                    "sheenColorTexture",
+                                    "sheenRoughnessFactor",
+                                    "sheenRoughnessTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2708,7 +2734,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_unlit" => unlit_used = true,
                                 "KHR_materials_ior" => ior_used = true,
                                 "KHR_materials_specular" => specular_used = true,
-                                _ => clearcoat_used = true,
+                                "KHR_materials_clearcoat" => clearcoat_used = true,
+                                _ => sheen_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -2797,6 +2824,38 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             }
                                         }
                                     }
+                                    if name == "KHR_materials_sheen" {
+                                        if let Some(color) = object.get("sheenColorFactor") {
+                                            let ok = color.as_array().is_some_and(|values| {
+                                                values.len() == 3
+                                                    && values.iter().all(|v| {
+                                                        v.as_f64().is_some_and(|v| {
+                                                            v.is_finite()
+                                                                && (0.0..=1.0).contains(&v)
+                                                        })
+                                                    })
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/sheenColorFactor"),
+                                                    "sheenColorFactor deve ser RGB linear em [0,1]"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                        if let Some(factor) = object.get("sheenRoughnessFactor") {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                factor,
+                                                &format!("{ext_pointer}/sheenRoughnessFactor"),
+                                            );
+                                        }
+                                    }
                                     if name == "KHR_materials_specular" {
                                         if let Some(factor) = object.get("specularFactor") {
                                             validate_unit_factor(
@@ -2840,6 +2899,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                 "KHR_materials_specular",
                 "KHR_materials_ior",
                 "KHR_materials_clearcoat",
+                "KHR_materials_sheen",
             ] {
                 if material
                     .get("extensions")
@@ -2865,6 +2925,9 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             let clearcoat_ext = material
                 .get("extensions")
                 .and_then(|e| e.get("KHR_materials_clearcoat"));
+            let sheen_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_sheen"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
@@ -2895,6 +2958,16 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     "clearcoatNormalTexture",
                     clearcoat_ext,
                     "/extensions/KHR_materials_clearcoat",
+                ),
+                (
+                    "sheenColorTexture",
+                    sheen_ext,
+                    "/extensions/KHR_materials_sheen",
+                ),
+                (
+                    "sheenRoughnessTexture",
+                    sheen_ext,
+                    "/extensions/KHR_materials_sheen",
                 ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
@@ -2952,6 +3025,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         ("KHR_materials_ior", ior_used),
         ("KHR_materials_specular", specular_used),
         ("KHR_materials_clearcoat", clearcoat_used),
+        ("KHR_materials_sheen", sheen_used),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -3989,6 +4063,33 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("KHR_materials_clearcoat"))
                         .and_then(|e| e.get("clearcoatNormalTexture")),
                     Some("scale"),
+                ),
+                sheen_color_factor: factor_array(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_sheen"))
+                        .and_then(|e| e.get("sheenColorFactor")),
+                    [0.0, 0.0, 0.0],
+                ),
+                sheen_color_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_sheen"))
+                        .and_then(|e| e.get("sheenColorTexture")),
+                    None,
+                ),
+                sheen_roughness_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_sheen"))
+                    .and_then(|e| e.get("sheenRoughnessFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                sheen_roughness_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_sheen"))
+                        .and_then(|e| e.get("sheenRoughnessTexture")),
+                    None,
                 ),
             }
         })

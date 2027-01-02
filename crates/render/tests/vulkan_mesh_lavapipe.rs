@@ -317,6 +317,10 @@ fn textured_quad_asset(
             clearcoat_roughness_factor: 0.0,
             clearcoat_roughness_texture: None,
             clearcoat_normal_texture: None,
+            sheen_color_factor: [0.0, 0.0, 0.0],
+            sheen_color_texture: None,
+            sheen_roughness_factor: 0.0,
+            sheen_roughness_texture: None,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -606,6 +610,46 @@ fn pbr_clearcoat_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         bright_px, other_ior_px,
         "F0 clearcoat no Vulkan independe do IOR da base"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_sheen_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-sheen-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    let mut dark_asset = quad_asset([0.0, 0.0, 0.0, 1.0]);
+    dark_asset.materials[0].specular_factor = 0.0;
+    let dark = render_meshes_vulkan_pbr(
+        &[draw(&dark_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut sheened = dark_asset.clone();
+    sheened.materials[0].sheen_color_factor = [1.0, 0.0, 0.0];
+    sheened.materials[0].sheen_roughness_factor = 1.0;
+    let bright = render_meshes_vulkan_pbr(
+        &[draw(&sheened, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let dark_px = pixel(&dark.frame, 32, 32)?;
+    let bright_px = pixel(&bright.frame, 32, 32)?;
+    assert!(
+        bright_px[0] > dark_px[0] + 10 && bright_px[0] > bright_px[1] + 10,
+        "sheen vermelho no Vulkan: {bright_px:?} vs {dark_px:?}"
     );
     Ok(())
 }

@@ -117,7 +117,17 @@ rede de autoria). O crate nunca toca disco ou rede.
   dois sentidos e `extensionsRequired` suportado; CPU/Vulkan somam
   a camada GGX própria (IOR fixo 1.5, F0=0.04) pesada por
   `clearcoat·F` com a base pesada por `1 - clearcoat·F`
-  (`fresnel_coat`); clearcoat 0 é o legado.
+  (`fresnel_coat`); clearcoat 0 é o legado. Sheen na fatia 23
+  da #177 (`IMPORTER_VERSION` 14): `KHR_materials_sheen`
+  (`sheenColorFactor` RGB linear [0,1] default preto,
+  `sheenColorTexture` RGB sRGB, `sheenRoughnessFactor` [0,1]
+  default 0, `sheenRoughnessTexture` canal A, fatores × texturas),
+  exclusão com unlit/specular-glossiness, declaração nos dois
+  sentidos e `extensionsRequired` suportado; CPU/Vulkan somam a
+  camada Charlie (visibilidade Ashikhmin-Premoze declarada) sobre
+  a base e sob o clearcoat, com albedo-scaling simplificado só
+  VdotN (`1 - max(sheenColor)·(1-NdotV)`, E aproximado declarado);
+  cor sheen zero é o legado.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
