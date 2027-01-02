@@ -702,10 +702,10 @@ fn wrap_repeat_e_bilinear_sao_deterministicos() {
 }
 
 #[test]
-fn textura_jpeg_e_normal_geram_warning_explicito() {
+fn textura_ktx2_e_normal_geram_warning_explicito() {
     let mut asset = textured_asset(Sampler::default(), 1.0);
     asset.textures[0].image = TextureImage::Unsupported {
-        format: "image/jpeg".into(),
+        format: "image/ktx2".into(),
     };
     asset.materials[0].normal_texture = Some(TextureRef {
         texture: 0,
@@ -722,7 +722,7 @@ fn textura_jpeg_e_normal_geram_warning_explicito() {
     )
     .unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.warnings.len(), 2, "{:?}", out.warnings);
-    assert!(out.warnings.iter().any(|w| w.contains("image/jpeg")));
+    assert!(out.warnings.iter().any(|w| w.contains("image/ktx2")));
     assert!(out.warnings.iter().any(|w| w.contains("normal map")));
 }
 
