@@ -728,7 +728,9 @@ fn clip_spot_triangle_near(points: [V3; 3], origin: V3, forward: V3) -> Vec<[V3;
         let next_t = dot(sub(next, origin), forward);
         let current_inside = current_t >= NEAR;
         let next_inside = next_t >= NEAR;
-        if current_inside { polygon.push(current); }
+        if current_inside {
+            polygon.push(current);
+        }
         if current_inside != next_inside {
             let denominator = next_t - current_t;
             if denominator.is_finite() && denominator.abs() > f64::EPSILON {
@@ -737,8 +739,12 @@ fn clip_spot_triangle_near(points: [V3; 3], origin: V3, forward: V3) -> Vec<[V3;
             }
         }
     }
-    if polygon.len() < 3 { return Vec::new(); }
-    (1..polygon.len() - 1).map(|i| [polygon[0], polygon[i], polygon[i + 1]]).collect()
+    if polygon.len() < 3 {
+        return Vec::new();
+    }
+    (1..polygon.len() - 1)
+        .map(|i| [polygon[0], polygon[i], polygon[i + 1]])
+        .collect()
 }
 
 fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<ShadowMap> {
@@ -785,7 +791,30 @@ fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<Shado
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
         for tri in casters {
-        let clipped = if perspective { clip_spot_triangle_near(tri.points, map.origin, map.forward) } else { vec![tri.points] };
+            for point in tri.points {
+                let (uv, _) = map.project(point)?;
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(uv[axis]);
+                    max[axis] = max[axis].max(uv[axis]);
+                }
+            }
+        }
+        if !min[0].is_finite() {
+            return None;
+        }
+        for axis in 0..2 {
+            let pad = ((max[axis] - min[axis]) * 0.01).max(1e-6);
+            map.min[axis] = min[axis] - pad;
+            map.extent[axis] = (max[axis] - min[axis] + 2.0 * pad).max(1e-9);
+        }
+        map.bias = map.extent[0].max(map.extent[1]) / SHADOW_RESOLUTION as f64 * 2.0;
+    }
+    for tri in casters {
+        let clipped = if perspective {
+            clip_spot_triangle_near(tri.points, map.origin, map.forward)
+        } else {
+            vec![tri.points]
+        };
         for points in clipped {
             let mut proj = [[0.0; 2]; 3];
             let mut depths = [0.0; 3];
@@ -793,31 +822,57 @@ fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<Shado
             for (i, point) in points.iter().enumerate() {
                 match map.project(*point) {
                     Some((uv, depth)) => {
-                        proj[i] = [(uv[0] - map.min[0]) / map.extent[0] * SHADOW_RESOLUTION as f64,
-                                   (uv[1] - map.min[1]) / map.extent[1] * SHADOW_RESOLUTION as f64];
+                        proj[i] = [
+                            (uv[0] - map.min[0]) / map.extent[0] * SHADOW_RESOLUTION as f64,
+                            (uv[1] - map.min[1]) / map.extent[1] * SHADOW_RESOLUTION as f64,
+                        ];
                         depths[i] = depth;
                     }
                     None => valid = false,
                 }
             }
-            if !valid { continue; }
+            if !valid {
+                continue;
+            }
             let area = (proj[1][0] - proj[0][0]) * (proj[2][1] - proj[0][1])
                 - (proj[1][1] - proj[0][1]) * (proj[2][0] - proj[0][0]);
-            if area == 0.0 || !area.is_finite() { continue; }
-            let lo = |axis: usize| proj.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min)
-                .floor().clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize;
-            let hi = |axis: usize| proj.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max)
-                .ceil().clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize;
+            if area == 0.0 || !area.is_finite() {
+                continue;
+            }
+            let lo = |axis: usize| {
+                proj.iter()
+                    .map(|p| p[axis])
+                    .fold(f64::INFINITY, f64::min)
+                    .floor()
+                    .clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize
+            };
+            let hi = |axis: usize| {
+                proj.iter()
+                    .map(|p| p[axis])
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .ceil()
+                    .clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize
+            };
             for row in lo(1)..=hi(1) {
                 for col in lo(0)..=hi(0) {
                     let (px, py) = (col as f64 + 0.5, row as f64 + 0.5);
-                    let w0 = ((proj[1][0] - px) * (proj[2][1] - py) - (proj[1][1] - py) * (proj[2][0] - px)) / area;
-                    let w1 = ((proj[2][0] - px) * (proj[0][1] - py) - (proj[2][1] - py) * (proj[0][0] - px)) / area;
+                    let w0 = ((proj[1][0] - px) * (proj[2][1] - py)
+                        - (proj[1][1] - py) * (proj[2][0] - px))
+                        / area;
+                    let w1 = ((proj[2][0] - px) * (proj[0][1] - py)
+                        - (proj[2][1] - py) * (proj[0][0] - px))
+                        / area;
                     let w2 = 1.0 - w0 - w1;
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue; }
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
                     let depth = w0 * depths[0] + w1 * depths[1] + w2 * depths[2];
                     let texel = &mut map.depth[row * SHADOW_RESOLUTION + col];
-                    if perspective { *texel = texel.max(depth); } else { *texel = texel.min(depth); }
+                    if perspective {
+                        *texel = texel.max(depth);
+                    } else {
+                        *texel = texel.min(depth);
+                    }
                 }
             }
         }
@@ -1580,11 +1635,7 @@ mod shadow_clip_tests {
     fn spot_shadow_clips_crossing_triangle_instead_of_dropping_it() {
         let origin: V3 = [0.0; 3];
         let forward: V3 = [0.0, 0.0, 1.0];
-        let crossing = [
-            [-1.0, 0.0, -1.0],
-            [1.0, 0.0, 2.0],
-            [0.0, 1.0, 2.0],
-        ];
+        let crossing = [[-1.0, 0.0, -1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]];
         let clipped = clip_spot_triangle_near(crossing, origin, forward);
         assert_eq!(clipped.len(), 2, "um vértice fora gera quad clipado/fan");
         for triangle in &clipped {
@@ -1595,18 +1646,23 @@ mod shadow_clip_tests {
         // O polígono recortado permanece no plano original (z = função linear de x).
         for triangle in &clipped {
             for point in triangle {
-                assert!((point[2] - (1.5 * point[0] + 2.0 * point[1] + 0.5)).abs() < 1e-9);
+                assert!((point[2] - (1.5 * point[0] + 1.5 * point[1] + 0.5)).abs() < 1e-9);
             }
         }
         assert!(clip_spot_triangle_near(
             [[0.0, 0.0, -3.0], [1.0, 0.0, -2.0], [0.0, 1.0, -1.0]],
             origin,
             forward,
-        ).is_empty());
-        assert_eq!(clip_spot_triangle_near(
-            [[0.0, 0.0, 1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 3.0]],
-            origin,
-            forward,
-        ).len(), 1);
+        )
+        .is_empty());
+        assert_eq!(
+            clip_spot_triangle_near(
+                [[0.0, 0.0, 1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 3.0]],
+                origin,
+                forward,
+            )
+            .len(),
+            1
+        );
     }
 }

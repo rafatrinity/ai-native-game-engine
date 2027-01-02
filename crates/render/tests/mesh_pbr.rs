@@ -1574,6 +1574,33 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
         center_pixel(&spot_shadowed.frame)
     );
 
+    // Fora do cone: cast_shadow não pode escurecer (nem gerar warning).
+    let outside = MeshLight {
+        kind: MeshLightKind::Spot,
+        position: [1.2, 1.2, 2.0],
+        direction: [0.8, 0.8, -1.0],
+        angle_deg: Some(30.0),
+        ..base
+    };
+    let outside_lit = render_meshes_ortho_with_lights(&draws, view(), &[outside])
+        .unwrap_or_else(|_| std::process::abort());
+    let outside_shadowed = render_meshes_ortho_with_lights(
+        &draws,
+        view(),
+        &[MeshLight {
+            cast_shadow: true,
+            ..outside
+        }],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(
+        center_pixel(&outside_lit.frame),
+        center_pixel(&outside_shadowed.frame),
+        "fora do cone não escurece"
+    );
+    assert_eq!(outside_lit.frame.pixels, outside_shadowed.frame.pixels);
+    assert!(outside_shadowed.warnings.is_empty());
+
     let point = MeshLight {
         kind: MeshLightKind::Point,
         position: [1.2, 1.2, 2.0],
