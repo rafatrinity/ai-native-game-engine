@@ -299,3 +299,20 @@ fn matriz_de_invalidos_cobre_ramos() {
         assert!(import(&doc).is_err(), "deveria reprovar: {doc}");
     }
 }
+#[test]
+fn canais_duplicados_para_mesmo_no_e_path_reprovam() {
+    let mut doc = document();
+    let duplicate = doc["animations"][0]["channels"][0].clone();
+    doc["animations"][0]["channels"]
+        .as_array_mut()
+        .expect("channels deve ser array")
+        .push(duplicate);
+
+    let diagnostics = import(&doc).expect_err("canal duplicado deveria reprovar");
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "ASSET_INVALID_ANIMATION"
+            && diagnostic.json_pointer.as_deref()
+                == Some("/animations/0/channels/1/target")
+            && diagnostic.message.contains("canal duplicado")
+    }), "diagnóstico preciso esperado; obtido: {diagnostics:?}");
+}
