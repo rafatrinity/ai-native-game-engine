@@ -22,8 +22,11 @@
 //! [`ImportedAsset::ktx2_textures`], com plano de transcodificação por
 //! suporte real do dispositivo em [`ktx2`]. PNG e JPEG são
 //! decodificados para RGBA8 com tetos de pixels conferidos no header
-//! antes de alocar (fatia 2 da #135 e fatia 10 da #151; KTX2 segue
-//! plano de transcodificação). Skinning e animação TRS são importados
+//! antes de alocar (fatia 2 da #135 e fatia 10 da #151). Na fatia 29
+//! da #189, KTX2 concreto RGBA8/BGRA8 2D sem supercompressão também
+//! decodifica o nível base para RGBA8 (Basis/comprimido/
+//! supercomprimido/cubemap/array/3D/1D seguem plano +
+//! `Unsupported` explícito). Skinning e animação TRS são importados
 //! na fatia 12 da #155; morph targets e canal `weights` na fatia 14
 //! da #159. Câmeras na fatia 15 da #161 e luzes
 //! `KHR_lights_punctual` na fatia 16 da #163. Materiais
@@ -35,8 +38,9 @@
 //! fatia 24 da #179, `KHR_materials_anisotropy`/
 //! `KHR_materials_iridescence` na fatia 25 da #181,
 //! `KHR_materials_diffuse_transmission` na fatia 26 da #183,
-//! `KHR_materials_dispersion` na fatia 27 da #185 e
-//! `KHR_materials_pbrSpecularGlossiness` na fatia 28 da #187.
+//! `KHR_materials_dispersion` na fatia 27 da #185,
+//! `KHR_materials_pbrSpecularGlossiness` na fatia 28 da #187 e
+//! KTX2 RGBA8/BGRA8 Basis-free na fatia 29 da #189.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
@@ -68,7 +72,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 19;
+pub const IMPORTER_VERSION: u32 = 20;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -84,9 +88,9 @@ pub const MAX_DEPENDENCY_BYTES_TOTAL: usize = MAX_BUFFER_BYTES_TOTAL;
 /// Teto de elementos por accessor (protege contra accessor sem bufferView
 /// declarando contagem absurda e forçando alocação).
 pub const MAX_ACCESSOR_COUNT: u64 = 16_777_216;
-/// Teto de pixels por imagem decodificada (PNG/JPEG, RGBA8).
+/// Teto de pixels por imagem decodificada (PNG/JPEG/KTX2 RGBA8).
 pub const MAX_IMAGE_PIXELS: usize = 16_777_216;
-/// Teto somado de pixels decodificados (PNG + JPEG) por asset.
+/// Teto somado de pixels decodificados (PNG + JPEG + KTX2) por asset.
 pub const MAX_DECODED_IMAGE_PIXELS_TOTAL: usize = 33_554_432;
 
 const CONTENT_HASH_DOMAIN: &[u8] = b"engine-asset-content-v1\0";
@@ -178,7 +182,8 @@ impl Default for Sampler {
     }
 }
 
-/// Imagem decodificada para RGBA8 (PNG/JPEG; linha 0 = topo, como no glTF).
+/// Imagem decodificada para RGBA8 (PNG/JPEG/KTX2 RGBA8/BGRA8;
+/// linha 0 = topo, como no glTF; bytes sRGB/linear preservados).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedImage {
     /// Largura em pixels.
@@ -189,13 +194,14 @@ pub struct DecodedImage {
     pub pixels: Vec<u8>,
 }
 
-/// Estado da imagem de uma textura: decodificada (PNG/JPEG) ou
-/// explicitamente não decodificada nesta fatia (KTX2/sem source) —
-/// nunca fallback silencioso; o consumidor gera warning.
+/// Estado da imagem de uma textura: decodificada
+/// (PNG/JPEG/KTX2 RGBA8/BGRA8) ou explicitamente não decodificada
+/// (KTX2 Basis/comprimido/supercomprimido/sem source) — nunca
+/// fallback silencioso; o consumidor gera warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TextureImage {
-    /// PNG/JPEG decodificado para RGBA8.
+    /// PNG/JPEG/KTX2 RGBA8/BGRA8 decodificado para RGBA8.
     Decoded(DecodedImage),
     /// Formato reconhecido mas não decodificado nesta fatia.
     Unsupported {
@@ -757,8 +763,9 @@ pub struct ImportedAsset {
     #[serde(default)]
     pub ktx2_textures: Vec<Ktx2Texture>,
     /// Texturas na ordem de `textures[]` (fatia 2 da #135, JPEG na
-    /// fatia 10 da #151): PNG/JPEG decodificados; KTX2 como estado
-    /// explícito.
+    /// fatia 10 da #151, KTX2 RGBA8/BGRA8 na fatia 29 da #189):
+    /// PNG/JPEG/KTX2 concreto decodificados; KTX2
+    /// Basis/comprimido/supercomprimido como estado explícito.
     #[serde(default)]
     pub textures: Vec<Texture>,
     /// Nós importados na ordem de `nodes[]` (fatia 8 da #147).
@@ -877,6 +884,7 @@ impl GltfImporter {
             buffers: resolved.buffers,
             dependencies: resolved.dependencies,
             ktx2_textures: resolved.ktx2_textures,
+            ktx2_by_image: resolved.ktx2_by_image,
             image_bytes: resolved.image_bytes,
             provenance,
             content_hash,
@@ -1010,6 +1018,10 @@ struct Prepared {
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
     ktx2_textures: Vec<Ktx2Texture>,
+    /// Contêiner validado por índice de `images[]` (fatia 29 da
+    /// #189): a decodificação RGBA8/BGRA8 usa o parse da resolução,
+    /// sem reparsear/rehashear o arquivo.
+    ktx2_by_image: Vec<Option<Ktx2Texture>>,
     image_bytes: Vec<Option<Vec<u8>>>,
     provenance: ArtifactProvenance,
     content_hash: String,
@@ -1020,6 +1032,7 @@ struct Resolved {
     buffers: Vec<Vec<u8>>,
     dependencies: Vec<ResolvedDependency>,
     ktx2_textures: Vec<Ktx2Texture>,
+    ktx2_by_image: Vec<Option<Ktx2Texture>>,
     image_bytes: Vec<Option<Vec<u8>>>,
 }
 
@@ -1307,22 +1320,26 @@ fn validate_ktx2_image(
     data: &[u8],
     ktx2_textures: &mut Vec<Ktx2Texture>,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> Option<Ktx2Texture> {
     let mime_ktx2 = image.get("mimeType").and_then(Value::as_str) == Some("image/ktx2");
     let uri_ktx2 = image
         .get("uri")
         .and_then(Value::as_str)
         .is_some_and(|uri| uri.to_ascii_lowercase().ends_with(".ktx2"));
     if !mime_ktx2 && !uri_ktx2 {
-        return;
+        return None;
     }
     match Ktx2Texture::parse(source_path, data) {
-        Ok(texture) => ktx2_textures.push(texture),
+        Ok(texture) => {
+            ktx2_textures.push(texture.clone());
+            Some(texture)
+        }
         Err(mut errors) => {
             for error in &mut errors {
                 error.json_pointer = Some(pointer.to_string());
             }
             diagnostics.extend(errors);
+            None
         }
     }
 }
@@ -1599,6 +1616,8 @@ fn resolve_dependencies_with_limit(
     // Sem tamanho declarado, a cobrança é pelos bytes devolvidos, antes
     // de registrar/reter qualquer coisa.
     let mut ktx2_textures: Vec<Ktx2Texture> = Vec::new();
+    let mut ktx2_by_image: Vec<Option<Ktx2Texture>> =
+        vec![None; as_array(document, "images").map_or(0, Vec::len)];
     let mut image_bytes: Vec<Option<Vec<u8>>> =
         vec![None; as_array(document, "images").map_or(0, Vec::len)];
     if !limit_exceeded {
@@ -1613,7 +1632,7 @@ fn resolve_dependencies_with_limit(
                         match decode_data_uri(uri, limit.saturating_sub(total_dependency_bytes)) {
                             Ok(data) => {
                                 if charge!(data.len(), format!("{pointer}/uri")) {
-                                    validate_ktx2_image(
+                                    ktx2_by_image[index] = validate_ktx2_image(
                                         source_path,
                                         image,
                                         &pointer,
@@ -1651,7 +1670,7 @@ fn resolve_dependencies_with_limit(
                                         &format!("{pointer}/uri"),
                                         &mut diagnostics,
                                     );
-                                    validate_ktx2_image(
+                                    ktx2_by_image[index] = validate_ktx2_image(
                                         source_path,
                                         image,
                                         &pointer,
@@ -1701,7 +1720,7 @@ fn resolve_dependencies_with_limit(
                             })();
                             match slice {
                                 Some(data) => {
-                                    validate_ktx2_image(
+                                    ktx2_by_image[index] = validate_ktx2_image(
                                         source_path,
                                         image,
                                         &pointer,
@@ -1757,6 +1776,7 @@ fn resolve_dependencies_with_limit(
             buffers,
             dependencies: dependencies.into_values().collect(),
             ktx2_textures,
+            ktx2_by_image,
             image_bytes,
         })
     } else {
@@ -4462,6 +4482,51 @@ fn decode_jpeg_image(
     })
 }
 
+/// KTX2 no importador (fatia 29 da #189): concreto RGBA8/BGRA8 2D
+/// sem supercompressão decodifica o nível base para RGBA8, com os
+/// tetos cobrados antes de alocar/copiar — acima do teto reprova
+/// fail-closed `ASSET_INVALID_IMAGE` no pointer da imagem, nunca
+/// `Unsupported` silencioso para formato decodificável. Basis
+/// ETC1S/UASTC, comprimido/desconhecido, supercomprimido e
+/// cubemap/array/3D/1D seguem `Unsupported image/ktx2` explícito
+/// (o contêiner validado e o plano continuam em `ktx2_textures`).
+fn decode_ktx2_image(
+    source_path: &str,
+    pointer: &str,
+    texture: &Ktx2Texture,
+    data: &[u8],
+    budget: &mut usize,
+) -> Result<TextureImage, Box<Diagnostic>> {
+    if !texture.is_rgba8_decodable() {
+        return Ok(TextureImage::Unsupported {
+            format: "image/ktx2".into(),
+        });
+    }
+    let invalid = |message: String| {
+        Box::new(diag(
+            "ASSET_INVALID_IMAGE",
+            source_path,
+            Some(pointer.to_string()),
+            message,
+            Some("Forneça KTX2 RGBA8/BGRA8 válido dentro dos tetos de pixels.".into()),
+        ))
+    };
+    let (width, height) = (texture.width, texture.height);
+    charge_image_pixels(width, height, budget).ok_or_else(|| {
+        invalid(format!(
+            "imagem {width}x{height} excede o teto de pixels ({MAX_IMAGE_PIXELS}/imagem, {MAX_DECODED_IMAGE_PIXELS_TOTAL}/asset)"
+        ))
+    })?;
+    let decoded = texture
+        .decode_rgba8(data)
+        .ok_or_else(|| invalid("KTX2 RGBA8/BGRA8 decodificável com nível incoerente".into()))?;
+    Ok(TextureImage::Decoded(DecodedImage {
+        width: decoded.width,
+        height: decoded.height,
+        pixels: decoded.pixels,
+    }))
+}
+
 fn decode_textures(prepared: &Prepared) -> Result<Vec<Texture>, Vec<Diagnostic>> {
     let document = &prepared.document;
     let mut diagnostics = Vec::new();
@@ -4484,15 +4549,67 @@ fn decode_textures(prepared: &Prepared) -> Result<Vec<Texture>, Vec<Diagnostic>>
             let declared_jpeg = mime == Some("image/jpeg")
                 || uri_lower.ends_with(".jpg")
                 || uri_lower.ends_with(".jpeg");
-            let format = if png_magic || (!jpeg_magic && declared_png) {
+            let declared_ktx2 = mime == Some("image/ktx2") || uri_lower.ends_with(".ktx2");
+            let ktx2_magic = data.is_some_and(|d| d.starts_with(&ktx2::KTX2_IDENTIFIER));
+            // KTX2 declarado já foi validado como contêiner na
+            // resolução (`ktx2_by_image`); magic KTX2 sem declaração
+            // valida aqui — inválido reprova com os diagnósticos do
+            // contêiner no pointer, como o declarado.
+            let ktx2_image = if !png_magic && !jpeg_magic && (declared_ktx2 || ktx2_magic) {
+                match (
+                    prepared.ktx2_by_image.get(index).and_then(Option::as_ref),
+                    data,
+                ) {
+                    (Some(texture), Some(data)) => Some(decode_ktx2_image(
+                        &prepared.source_path,
+                        &pointer,
+                        texture,
+                        data,
+                        &mut budget,
+                    )),
+                    (None, Some(data)) if ktx2_magic => {
+                        match Ktx2Texture::parse(&prepared.source_path, data) {
+                            Ok(texture) => Some(decode_ktx2_image(
+                                &prepared.source_path,
+                                &pointer,
+                                &texture,
+                                data,
+                                &mut budget,
+                            )),
+                            Err(mut errors) => {
+                                for error in &mut errors {
+                                    error.json_pointer = Some(pointer.clone());
+                                }
+                                diagnostics.extend(errors);
+                                Some(Ok(TextureImage::Unsupported {
+                                    format: "image/ktx2".into(),
+                                }))
+                            }
+                        }
+                    }
+                    _ => Some(Ok(TextureImage::Unsupported {
+                        format: "image/ktx2".into(),
+                    })),
+                }
+            } else {
+                None
+            };
+            let format = if png_magic || (!jpeg_magic && !ktx2_magic && declared_png) {
                 Some(("image/png", decode_png_image as DecodeImageFn))
-            } else if jpeg_magic || declared_jpeg {
+            } else if jpeg_magic || (!ktx2_magic && declared_jpeg) {
                 Some(("image/jpeg", decode_jpeg_image as DecodeImageFn))
             } else {
                 None
             };
-            let decoded = match (format, data) {
-                (Some((name, decode)), Some(data)) => {
+            let decoded = match (ktx2_image, format, data) {
+                (Some(Ok(image)), _, _) => image,
+                (Some(Err(diagnostic)), _, _) => {
+                    diagnostics.push(*diagnostic);
+                    TextureImage::Unsupported {
+                        format: "image/ktx2".into(),
+                    }
+                }
+                (None, Some((name, decode)), Some(data)) => {
                     match decode(&prepared.source_path, &pointer, data, &mut budget) {
                         Ok(image) => TextureImage::Decoded(image),
                         Err(diagnostic) => {
@@ -6595,5 +6712,48 @@ mod tests {
         let document = json!({"images": [{"uri": "data:image/png;base64,QUJD"}]});
         let result = resolve_dependencies_with_limit("hero.gltf", &document, None, &resolver, 10);
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn ktx2_rgba8_teto_e_budget_reprovam_antes_de_decodificar() {
+        // Fatia 29 da #189: formato decodificável acima do teto por
+        // imagem ou do budget somado reprova ASSET_INVALID_IMAGE no
+        // pointer — nunca Unsupported silencioso — e a cobrança é
+        // antes de decode_rgba8 (os bytes nem precisam ser o arquivo).
+        let texture = |width: u32, height: u32| Ktx2Texture {
+            content_hash: "sha256:00".into(),
+            storage: ktx2::Ktx2Storage::Vulkan(ktx2::VK_FORMAT_RGBA8_SRGB),
+            supercompression: ktx2::Supercompression::None,
+            width,
+            height,
+            depth: 0,
+            layers: 0,
+            faces: 1,
+            declared_level_count: 1,
+            levels: vec![ktx2::Ktx2Level {
+                byte_offset: 0,
+                byte_length: u64::from(width) * u64::from(height) * 4,
+                uncompressed_byte_length: u64::from(width) * u64::from(height) * 4,
+            }],
+            srgb: true,
+        };
+        // Acima de MAX_IMAGE_PIXELS com budget cheio.
+        let big = texture(u32::try_from(MAX_IMAGE_PIXELS).unwrap_or(u32::MAX) + 1, 1);
+        let mut budget = MAX_DECODED_IMAGE_PIXELS_TOTAL;
+        let err = decode_ktx2_image("scene.gltf", "/images/0", &big, &[], &mut budget)
+            .err()
+            .unwrap_or_else(|| Box::new(diag("X", "x", None, String::new(), None)));
+        assert_eq!(err.code, "ASSET_INVALID_IMAGE");
+        assert_eq!(err.json_pointer.as_deref(), Some("/images/0"));
+        assert_eq!(budget, MAX_DECODED_IMAGE_PIXELS_TOTAL, "sem cobrança");
+        // Dentro do teto por imagem, acima do budget restante somado.
+        let small = texture(8, 8);
+        let mut budget = 63;
+        let err = decode_ktx2_image("scene.gltf", "/images/1", &small, &[], &mut budget)
+            .err()
+            .unwrap_or_else(|| Box::new(diag("X", "x", None, String::new(), None)));
+        assert_eq!(err.code, "ASSET_INVALID_IMAGE");
+        assert_eq!(err.json_pointer.as_deref(), Some("/images/1"));
+        assert_eq!(budget, 63, "sem cobrança");
     }
 }

@@ -332,18 +332,35 @@ são validadas na resolução — via URI, data URI ou `bufferView`
 (mesmo conteúdo ⇒ mesmo hash); KTX2 inválido reprova a importação com
 diagnóstico no pointer da imagem.
 
+Decode Basis-free na fatia 29 da #189 (`IMPORTER_VERSION` 20): KTX2
+concreto RGBA8/BGRA8 (`VkFormat` 37/43/44/50), supercompressão None e
+2D (`height > 0`, `depth = 0`, `faces = 1`, `layers` 0 ou 1) decodifica
+o nível base para `DecodedImage` RGBA8 no importador
+(`Ktx2Texture::decode_rgba8`, fail-closed sem panic, hash/tamanhos/
+offsets conferidos com `checked`; BGRA troca os canais R/B; bytes
+sRGB/linear preservados como PNG/JPEG — o renderer converte por slot),
+com os mesmos tetos de PNG/JPEG cobrados antes de alocar/copiar
+(`MAX_IMAGE_PIXELS` por imagem e budget somado do asset; acima do teto
+reprova `ASSET_INVALID_IMAGE` no pointer da imagem, nunca `Unsupported`
+silencioso para formato decodificável). O contêiner continua exposto em
+`ktx2_textures` com o plano intacto. Basis ETC1S/UASTC, `VkFormat`
+comprimido/desconhecido, supercompressão Zstd/Zlib/BasisLZ e
+cubemap/array/3D/1D seguem `TextureImage::Unsupported` `image/ktx2`
+explícito. Sem dependência nova; schema IR/MCP intacto.
+
 Limite honesto: a transcodificação Basis em si (ETC1S/UASTC →
-BC7/ASTC/ETC2/RGBA8) exige o decodificador Basis Universal, que não é
-dependência deste crate. O `TranscodePlan` é o contrato determinístico
-(alvo, variante sRGB, flags de transcodificação/supercompressão) que o
-consumidor executa com o decodificador da plataforma.
+BC7/ASTC/ETC2/RGBA8) continua exigindo o decodificador Basis Universal,
+que não é dependência deste crate. O `TranscodePlan` é o contrato
+determinístico (alvo, variante sRGB, flags de
+transcodificação/supercompressão) que o consumidor executa com o
+decodificador da plataforma.
 
 ## Limites e próximos passos
 - Consumo (fatia 1 da #127): o `mesh_renderer` da cena referencia o
   glTF por path (+ `sha256` opcional conferido pelo player); export e
   MCP empacotam mesh + dependências externas declaradas
   (`declared_dependency_paths`, relativas ao mesh, sem escapar do
-  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler — `magFilter`/`minFilter` pelo footprint UV por pixel (sem mipmaps: minificação amostra o nível base), baseColor/emissive convertidos sRGB→linear por texel antes de interpolar; PNG de qualquer variante (grayscale, grayscale-alpha, RGB, indexed, RGBA) e JPEG (baseline/progressive, grayscale/YCbCr/CMYK; fatia 10 da #151, `zune-jpeg` puro Rust MIT/Apache-2.0/Zlib sem features SIMD, saída determinística cross-arch) normalizados para RGBA8 no `engine-assets` com tetos de pixels conferidos no header antes de alocar (por imagem e budget somado do asset; inválido/acima do teto reprova fail-closed com `ASSET_INVALID_IMAGE`, altura DNL e codificação aritmética SOF9/10 inclusos), KTX2 gera warning explícito; normal mapping tangente-espaço na fatia 3 da #137: atributo TANGENT somente FLOAT VEC4 — quantizado exige `KHR_mesh_quantization`, não suportada — validado (handedness w exatamente ±1, na importação e no renderer), TBN com handedness e scale (backface `doubleSided`: normal invertida, handedness original mantido), RGB linear, sem TANGENT/UV0 warning + normal geométrica)
+  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler — `magFilter`/`minFilter` pelo footprint UV por pixel (sem mipmaps: minificação amostra o nível base), baseColor/emissive convertidos sRGB→linear por texel antes de interpolar; PNG de qualquer variante (grayscale, grayscale-alpha, RGB, indexed, RGBA) e JPEG (baseline/progressive, grayscale/YCbCr/CMYK; fatia 10 da #151, `zune-jpeg` puro Rust MIT/Apache-2.0/Zlib sem features SIMD, saída determinística cross-arch) normalizados para RGBA8 no `engine-assets` com tetos de pixels conferidos no header antes de alocar (por imagem e budget somado do asset; inválido/acima do teto reprova fail-closed com `ASSET_INVALID_IMAGE`, altura DNL e codificação aritmética SOF9/10 inclusos), KTX2 concreto RGBA8/BGRA8 2D sem supercompressão decodificado para RGBA8 na fatia 29 da #189 (mesmos tetos/budget, BGRA com canais trocados, sRGB/linear preservados), KTX2 Basis/comprimido/supercomprimido gera warning explícito; normal mapping tangente-espaço na fatia 3 da #137: atributo TANGENT somente FLOAT VEC4 — quantizado exige `KHR_mesh_quantization`, não suportada — validado (handedness w exatamente ±1, na importação e no renderer), TBN com handedness e scale (backface `doubleSided`: normal invertida, handedness original mantido), RGB linear, sem TANGENT/UV0 warning + normal geométrica)
   no tier CPU (`engine-render::render_meshes_ortho` e, para câmera
   perspectiva da cena, `render_meshes_perspective` — fatia 4 da #139:
   FOV vertical/`near`/`far` reais, clipping near/far com atributos
@@ -353,7 +370,7 @@ consumidor executa com o decodificador da plataforma.
   `frame_hash` e PNG via `--frame`. Normais sob escala não-uniforme
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
   (posição + orientação) gira o mundo para o espaço de câmera
-  (`MeshView`). Basis/KTX2 decodificado,
+  (`MeshView`). Basis decodificado,
   mipmaps são fatia seguinte.
   Render no MCP: fatia 5 da #141 — `render_capture color` importa o
   glTF contido no projeto e desenha o mesmo frame PBR (debug segue

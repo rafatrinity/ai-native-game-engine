@@ -43,7 +43,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 19);
+    assert_eq!(IMPORTER_VERSION, 20);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);

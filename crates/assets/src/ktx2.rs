@@ -15,11 +15,15 @@
 //!    nunca assume BC7 nem cai em fallback silencioso.
 //!
 //! Escopo honesto: este módulo valida o contêiner (header, índice de
-//! níveis, DFD, faixas e tamanhos esperados dos formatos conhecidos) e
-//! decide o plano. A transcodificação Basis em si (ETC1S/UASTC →
-//! BC7/ASTC/ETC2/RGBA8) exige o decodificador Basis Universal, que não
-//! é dependência deste crate; o plano é o contrato que o consumidor
-//! (render/runtime) executa com o decodificador da plataforma.
+//! níveis, DFD, faixas e tamanhos esperados dos formatos conhecidos),
+//! decide o plano e — fatia 29 da #189 — decodifica o subconjunto
+//! Basis-free concreto RGBA8/BGRA8 2D sem supercompressão para RGBA8
+//! ([`Ktx2Texture::decode_rgba8`]). A transcodificação Basis em si
+//! (ETC1S/UASTC → BC7/ASTC/ETC2/RGBA8) continua exigindo o
+//! decodificador Basis Universal, que não é dependência deste crate;
+//! para Basis/comprimido/supercomprimido o plano é o contrato que o
+//! consumidor (render/runtime) executa com o decodificador da
+//! plataforma, e o importador expõe `Unsupported` explícito.
 
 use engine_ir::pak::sha256_prefixed;
 use engine_ir::{Diagnostic, Severity};
@@ -120,6 +124,19 @@ pub struct Ktx2Texture {
     pub levels: Vec<Ktx2Level>,
     /// Transferência sRGB declarada no DFD.
     pub srgb: bool,
+}
+
+/// Nível base decodificado para RGBA8 (fatia 29 da #189): bytes
+/// sRGB/linear preservados como armazenados — quem converte por slot
+/// é o renderer, como em PNG/JPEG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ktx2DecodedRgba8 {
+    /// Largura em pixels.
+    pub width: u32,
+    /// Altura em pixels.
+    pub height: u32,
+    /// Pixels RGBA8, `width * height * 4` bytes.
+    pub pixels: Vec<u8>,
 }
 
 /// Suporte real de formatos comprimidos do dispositivo alvo, declarado
@@ -837,6 +854,68 @@ impl Ktx2Texture {
             out.sort_by(|a, b| a.code.cmp(&b.code).then_with(|| a.message.cmp(&b.message)));
             Err(out)
         }
+    }
+
+    /// Subconjunto Basis-free decodificável sem decodificador externo
+    /// (fatia 29 da #189): `VkFormat` concreto RGBA8/BGRA8
+    /// (37/43/44/50), sem supercompressão, 2D (`height > 0`,
+    /// `depth = 0`, `faces = 1`, `layers` 0 ou 1). Basis
+    /// ETC1S/UASTC, formato comprimido/desconhecido, supercompressão
+    /// Zstd/Zlib/BasisLZ e cubemap/array/3D/1D não são decodificáveis
+    /// aqui — seguem plano/`Unsupported` explícito no importador.
+    pub fn is_rgba8_decodable(&self) -> bool {
+        matches!(
+            self.storage,
+            Ktx2Storage::Vulkan(
+                VK_FORMAT_RGBA8_UNORM
+                    | VK_FORMAT_RGBA8_SRGB
+                    | VK_FORMAT_BGRA8_UNORM
+                    | VK_FORMAT_BGRA8_SRGB
+            )
+        ) && self.supercompression == Supercompression::None
+            && self.width > 0
+            && self.height > 0
+            && self.depth == 0
+            && self.faces == 1
+            && self.layers <= 1
+            && !self.levels.is_empty()
+    }
+
+    /// Decodifica o nível base para RGBA8 (BGRA troca os canais R/B;
+    /// bytes sRGB/linear preservados). `None` fail-closed, sem panic,
+    /// para não-decodificável ([`Self::is_rgba8_decodable`]), bytes
+    /// que não são os do contêiner validado (hash divergente) ou
+    /// nível com tamanho/faixa incoerentes — toda conta de
+    /// tamanho/offset é `checked` e a alocação é exatamente o nível
+    /// presente nos bytes. Tetos de pixels são do chamador: o
+    /// importador cobra `MAX_IMAGE_PIXELS`/budget antes de chamar.
+    pub fn decode_rgba8(&self, bytes: &[u8]) -> Option<Ktx2DecodedRgba8> {
+        if !self.is_rgba8_decodable() || sha256_prefixed(bytes) != self.content_hash {
+            return None;
+        }
+        let level = self.levels.first()?;
+        let expected = u64::from(self.width)
+            .checked_mul(u64::from(self.height))?
+            .checked_mul(4)?;
+        if level.byte_length != expected || level.uncompressed_byte_length != expected {
+            return None;
+        }
+        let start = usize::try_from(level.byte_offset).ok()?;
+        let end = start.checked_add(usize::try_from(expected).ok()?)?;
+        let mut pixels = bytes.get(start..end)?.to_vec();
+        if matches!(
+            self.storage,
+            Ktx2Storage::Vulkan(VK_FORMAT_BGRA8_UNORM | VK_FORMAT_BGRA8_SRGB)
+        ) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Some(Ktx2DecodedRgba8 {
+            width: self.width,
+            height: self.height,
+            pixels,
+        })
     }
 
     /// Escolhe o alvo a partir do suporte real do dispositivo.
