@@ -2475,7 +2475,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–14 texturas/samplers dos cinco slots.
+/// 4 material, 5–18 texturas/samplers dos sete slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2497,6 +2497,8 @@ struct Material {
     float4 slotFlags;
     float4 modeFlags;
     float4 extensionFlags;
+    float4 specularColor;
+    float4 slotFlags2;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2513,6 +2515,10 @@ struct Material {
 [[vk::binding(12, 0)]] SamplerState occlusionSampler;
 [[vk::binding(13, 0)]] Texture2D<float4> emissiveTex;
 [[vk::binding(14, 0)]] SamplerState emissiveSampler;
+[[vk::binding(15, 0)]] Texture2D<float4> specularTex;
+[[vk::binding(16, 0)]] SamplerState specularSampler;
+[[vk::binding(17, 0)]] Texture2D<float4> specularColorTex;
+[[vk::binding(18, 0)]] SamplerState specularColorSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2559,6 +2565,8 @@ float4 main(FSIn input) : SV_Target
     float3 emissive = max(material.emissiveMetallic.rgb, 0.0)
         * max(material.extensionFlags.x, 0.0);
     float occlusion = 1.0;
+    float specularFactor = clamp(material.extensionFlags.z, 0.0, 1.0);
+    float3 specularColor = max(material.specularColor.rgb, 0.0);
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
@@ -2582,6 +2590,14 @@ float4 main(FSIn input) : SV_Target
     if (useTextures && material.slotFlags.w > 0.5) {
         float4 texel = emissiveTex.Sample(emissiveSampler, input.uv);
         emissive *= texel.rgb;
+    }
+    if (useTextures && material.slotFlags2.x > 0.5) {
+        float4 texel = specularTex.Sample(specularSampler, input.uv);
+        specularFactor *= texel.a;
+    }
+    if (useTextures && material.slotFlags2.y > 0.5) {
+        float4 texel = specularColorTex.Sample(specularColorSampler, input.uv);
+        specularColor *= texel.rgb;
     }
     if (useTextures && material.slotFlags.z > 0.5) {
         // slotFlags.z is occlusion presence; normal presence is modeFlags.z
@@ -2660,10 +2676,15 @@ float4 main(FSIn input) : SV_Target
             float nDotH = max(dot(n, halfVec), 0.0);
             float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
             float distribution = a2 / (3.141592653589793 * denom * denom);
-            float3 f0 = 0.04 + (albedo - 0.04) * metallic;
+            float ior = max(material.extensionFlags.y, 0.0);
+            float ratio = (ior - 1.0) / (ior + 1.0);
+            float3 dielectricF0 = min(ratio * ratio * specularColor, 1.0)
+                * specularFactor;
+            float3 f0 = dielectricF0 + (albedo - dielectricF0) * metallic;
+            float f90 = specularFactor + (1.0 - specularFactor) * metallic;
             float omv = 1.0 - nDotV;
             float omv2 = omv * omv;
-            float3 fresnel = f0 + (1.0 - f0) * (omv2 * omv2 * omv);
+            float3 fresnel = f0 + (f90 - f0) * (omv2 * omv2 * omv);
             float3 specular = distribution * fresnel * nDotL
                 / (4.0 * max(nDotV, 0.001) + 0.001);
             float3 diffuse = albedo * (1.0 - metallic) * nDotL;
@@ -2994,7 +3015,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–14 textura+sampler dos cinco slots.
+    // 4 material, 5–18 textura+sampler dos sete slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3042,7 +3063,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..5u32 {
+    for slot in 0..7u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3064,7 +3085,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 24] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 32] {
     let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => 0.0,
         AlphaMode::Mask => 1.0,
@@ -3101,7 +3122,15 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         if batch.use_normal_map { 1.0 } else { 0.0 },
         if material.unlit { 1.0 } else { 0.0 },
         material.emissive_strength,
+        material.ior,
+        material.specular_factor,
         0.0,
+        material.specular_color_factor[0],
+        material.specular_color_factor[1],
+        material.specular_color_factor[2],
+        0.0,
+        slot_flag(5),
+        slot_flag(6),
         0.0,
         0.0,
     ]
@@ -3321,7 +3350,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..5)
+            (0..7)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })

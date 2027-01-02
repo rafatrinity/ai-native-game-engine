@@ -98,7 +98,15 @@ rede de autoria). O crate nunca toca disco ou rede.
   `ASSET_INVALID_MATERIAL` e pointer exato, declaração em
   `extensionsUsed` obrigatória nos dois sentidos e
   `extensionsRequired` com as duas suportado; CPU e Vulkan PBR
-  com a mesma semântica.
+  com a mesma semântica. IOR/specular na fatia 21 da #173
+  (`IMPORTER_VERSION` 12): `KHR_materials_ior` (`ior` finito
+  >= 0, default 1.5, 0 = F0=1) e `KHR_materials_specular`
+  (`specularFactor` [0,1] default 1, `specularColorFactor` RGB
+  linear >= 0 default branco, texturas A/RGB multiplicando),
+  exclusão com unlit, declaração nos dois sentidos e
+  `extensionsRequired` suportado; CPU/Vulkan calculam o F0
+  dielétrico `min(((ior-1)/(ior+1))²·specularColor,1)·specular`
+  e F90 `specular`, misturados ao metal pelo metallic.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo

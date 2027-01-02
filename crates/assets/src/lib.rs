@@ -28,13 +28,15 @@
 //! da #159. Câmeras na fatia 15 da #161 e luzes
 //! `KHR_lights_punctual` na fatia 16 da #163. Materiais
 //! `KHR_materials_emissive_strength`/`KHR_materials_unlit` na
-//! fatia 20 da #171.
+//! fatia 20 da #171 e `KHR_materials_ior`/`KHR_materials_specular`
+//! na fatia 21 da #173.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
 //! sparse e `extensionsRequired` não suportadas (exceto
-//! `KHR_lights_punctual`, `KHR_materials_emissive_strength` e
-//! `KHR_materials_unlit`, suportadas).
+//! `KHR_lights_punctual`, `KHR_materials_emissive_strength`,
+//! `KHR_materials_unlit`, `KHR_materials_ior` e
+//! `KHR_materials_specular`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,7 +55,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 11;
+pub const IMPORTER_VERSION: u32 = 12;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -235,10 +237,39 @@ pub struct PbrMaterial {
     /// `KHR_materials_unlit`: sem iluminação (só base color).
     #[serde(default)]
     pub unlit: bool,
+    /// `KHR_materials_ior.ior` (default 1.5, finito >= 0; 0 é o
+    /// caso especial F0=1 da conversão specular-glossiness).
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    /// `KHR_materials_specular.specularFactor` (default 1, [0,1]).
+    #[serde(default = "default_specular_factor")]
+    pub specular_factor: f32,
+    /// `KHR_materials_specular.specularColorFactor` (RGB linear,
+    /// default branco, finito >= 0, pode passar de 1).
+    #[serde(default = "default_specular_color_factor")]
+    pub specular_color_factor: [f32; 3],
+    /// Textura de força especular (canal A), se declarada.
+    #[serde(default)]
+    pub specular_texture: Option<TextureRef>,
+    /// Textura de cor especular (RGB sRGB), se declarada.
+    #[serde(default)]
+    pub specular_color_texture: Option<TextureRef>,
 }
 
 fn default_emissive_strength() -> f32 {
     1.0
+}
+
+fn default_ior() -> f32 {
+    1.5
+}
+
+fn default_specular_factor() -> f32 {
+    1.0
+}
+
+fn default_specular_color_factor() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 /// Morph target importado (`primitives[].targets[]`, fatia 14 da
@@ -2173,6 +2204,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     "KHR_lights_punctual"
                         | "KHR_materials_emissive_strength"
                         | "KHR_materials_unlit"
+                        | "KHR_materials_ior"
+                        | "KHR_materials_specular"
                 )
             ) {
                 continue;
@@ -2547,6 +2580,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     // materials: fatores em faixa e referências de textura.
     let mut emissive_strength_used = false;
     let mut unlit_used = false;
+    let mut ior_used = false;
+    let mut specular_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2618,14 +2653,29 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 &["emissiveStrength", "extensions", "extras"][..],
                             ),
                             ("KHR_materials_unlit", &["extensions", "extras"][..]),
+                            ("KHR_materials_ior", &["ior", "extensions", "extras"][..]),
+                            (
+                                "KHR_materials_specular",
+                                &[
+                                    "specularFactor",
+                                    "specularTexture",
+                                    "specularColorFactor",
+                                    "specularColorTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
                             };
-                            if name == "KHR_materials_emissive_strength" {
-                                emissive_strength_used = true;
-                            } else {
-                                unlit_used = true;
+                            match name {
+                                "KHR_materials_emissive_strength" => {
+                                    emissive_strength_used = true;
+                                }
+                                "KHR_materials_unlit" => unlit_used = true,
+                                "KHR_materials_ior" => ior_used = true,
+                                _ => specular_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -2682,18 +2732,100 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             }
                                         }
                                     }
+                                    if name == "KHR_materials_ior" {
+                                        if let Some(ior) = object.get("ior") {
+                                            let ok = ior.as_f64().is_some_and(|v| {
+                                                v.is_finite()
+                                                    && v >= 0.0
+                                                    && v <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/ior"),
+                                                    "ior deve ser finito e >= 0".into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if name == "KHR_materials_specular" {
+                                        if let Some(factor) = object.get("specularFactor") {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                factor,
+                                                &format!("{ext_pointer}/specularFactor"),
+                                            );
+                                        }
+                                        if let Some(color) = object.get("specularColorFactor") {
+                                            let ok = color.as_array().is_some_and(|values| {
+                                                values.len() == 3
+                                                    && values.iter().all(|v| {
+                                                        v.as_f64().is_some_and(|v| {
+                                                            v.is_finite()
+                                                                && v >= 0.0
+                                                                && v <= f64::from(f32::MAX)
+                                                        })
+                                                    })
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/specularColorFactor"),
+                                                    "specularColorFactor deve ser RGB linear finito >= 0"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            if material
+                .get("extensions")
+                .is_some_and(|e| e.get("KHR_materials_specular").is_some())
+                && material.get("extensions").is_some_and(|e| {
+                    e.get("KHR_materials_unlit").is_some()
+                        || e.get("KHR_materials_pbrSpecularGlossiness").is_some()
+                })
+            {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_MATERIAL",
+                    format!("{pointer}/extensions/KHR_materials_specular"),
+                    "KHR_materials_specular não combina com unlit/specular-glossiness".into(),
+                    None,
+                );
+            }
+            let specular_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_specular"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
                 ("normalTexture", Some(material), ""),
                 ("occlusionTexture", Some(material), ""),
                 ("emissiveTexture", Some(material), ""),
+                (
+                    "specularTexture",
+                    specular_ext,
+                    "/extensions/KHR_materials_specular",
+                ),
+                (
+                    "specularColorTexture",
+                    specular_ext,
+                    "/extensions/KHR_materials_specular",
+                ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
                     let slot_pointer = format!("{pointer}{prefix}/{slot}");
@@ -2747,6 +2879,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     for (name, used) in [
         ("KHR_materials_emissive_strength", emissive_strength_used),
         ("KHR_materials_unlit", unlit_used),
+        ("KHR_materials_ior", ior_used),
+        ("KHR_materials_specular", specular_used),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -3719,6 +3853,39 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                     .get("extensions")
                     .and_then(|e| e.get("KHR_materials_unlit"))
                     .is_some(),
+                ior: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_ior"))
+                    .and_then(|e| e.get("ior"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.5, |v| v as f32),
+                specular_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_specular"))
+                    .and_then(|e| e.get("specularFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.0, |v| v as f32),
+                specular_color_factor: factor_array(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_specular"))
+                        .and_then(|e| e.get("specularColorFactor")),
+                    [1.0, 1.0, 1.0],
+                ),
+                specular_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_specular"))
+                        .and_then(|e| e.get("specularTexture")),
+                    None,
+                ),
+                specular_color_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_specular"))
+                        .and_then(|e| e.get("specularColorTexture")),
+                    None,
+                ),
             }
         })
         .collect()
