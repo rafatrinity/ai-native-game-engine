@@ -285,10 +285,7 @@ impl VulkanShaderTempDir {
         // (p.ex. PID reutilizado após crash) avançam para o próximo ID.
         for _ in 0..128 {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "{prefix}-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
