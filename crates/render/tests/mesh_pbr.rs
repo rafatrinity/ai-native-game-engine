@@ -1620,7 +1620,7 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
         MeshDraw {
             asset: &receiver,
             transform: Transform {
-                position: [0.0, 0.0, -1.0],
+                position: [0.0, 0.0, -2.0],
                 scale: [2.0, 2.0, 1.0],
                 ..Transform::default()
             }
@@ -1628,10 +1628,10 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
         },
         MeshDraw {
             asset: &occluder,
-            // Fora do frustum ortográfico da câmera; alinhado com o
-            // receiver ao longo da direção de emissão da luz.
+            // Atrás da câmera perspectiva: fora do near/frustum, mas
+            // entre a luz direcional e o receiver no espaço de sombra.
             transform: Transform {
-                position: [4.5, 4.5, 0.0],
+                position: [0.0, 0.0, 1.0],
                 scale: [0.5, 0.5, 1.0],
                 ..Transform::default()
             }
@@ -1641,18 +1641,18 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
     let light = MeshLight {
         kind: MeshLightKind::Directional,
         position: [0.0; 3],
-        direction: [-0.9, -0.9, -0.2],
+        direction: [0.0, 0.0, -1.0],
         color: [1.0; 3],
         intensity: 2.0,
         range: None,
         angle_deg: None,
         cast_shadow: false,
     };
-    let lit = render_meshes_ortho_with_lights(&draws, view(), &[light])
+    let lit = render_meshes_perspective_with_lights(&draws, perspective_view(), &[light])
         .unwrap_or_else(|_| std::process::abort());
-    let shadowed = render_meshes_ortho_with_lights(
+    let shadowed = render_meshes_perspective_with_lights(
         &draws,
-        view(),
+        perspective_view(),
         &[MeshLight {
             cast_shadow: true,
             ..light
@@ -1661,7 +1661,7 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
     .unwrap_or_else(|_| std::process::abort());
     assert!(
         u16::from(center_pixel(&lit.frame)[0]) > u16::from(center_pixel(&shadowed.frame)[0]) + 30,
-        "caster fora da câmera deve sombrear: lit={:?}, shadow={:?}",
+        "caster atrás da câmera deve sombrear: lit={:?}, shadow={:?}",
         center_pixel(&lit.frame),
         center_pixel(&shadowed.frame)
     );
