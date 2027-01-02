@@ -1001,6 +1001,7 @@ fn pbr_dispersion_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
     // Sem transmissão, dispersion é legado (mesmo pixel do opaco).
     let mut opaque_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
     opaque_asset.materials[0].specular_factor = 0.0;
+    opaque_asset.materials[0].volume_extension_present = true;
     opaque_asset.materials[0].thickness_factor = 1.0;
     let opaque = render_meshes_vulkan_pbr(
         &[draw(&opaque_asset, 0.0)],
