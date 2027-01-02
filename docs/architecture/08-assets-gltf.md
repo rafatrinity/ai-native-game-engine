@@ -73,8 +73,8 @@ rede de autoria). O crate nunca toca disco ou rede.
   entre canais do mesmo tipo/contagem. Câmeras na fatia 15 da #161
   (`IMPORTER_VERSION` 9): `cameras[]` perspectiva (`yfov` em
   `(0, π)`, `znear > 0`, `aspectRatio > 0` e `zfar > znear`
-  opcionais) e ortográfica (`xmag`/`ymag` não-nulos finitos com
-  sinal/flip, `znear >= 0`, `zfar > znear`), objeto correspondente
+  opcionais) e ortográfica (`xmag`/`ymag` positivos e finitos,
+  `znear >= 0`, `zfar > znear`), objeto correspondente
   obrigatório e o outro proibido, campo desconhecido ou
   `extensions` não-vazia reprovam fail-closed com
   `ASSET_INVALID_CAMERA` e pointer exato; `nodes[].camera`
@@ -259,7 +259,7 @@ consumidor executa com o decodificador da plataforma.
   entidade × cadeia de nós e pose animada da seleção
   `engine:animation`; perspectiva honra `aspectRatio` declarado
   (ou o do frame) e `zfar` opcional (ausente = sem clipping
-  distante), ortográfica honra `xmag`/`ymag` com flip por sinal e
+  distante), ortográfica exige `xmag`/`ymag` positivos e
   clipping near/far. Conforme glTF 2.0 §3.10.2, a escala
   global do nó da câmera é ignorada ao derivar a matriz de
   visualização; posição e orientação são preservadas sem escalar
