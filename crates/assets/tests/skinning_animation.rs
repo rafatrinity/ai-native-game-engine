@@ -102,7 +102,16 @@ fn document() -> Value {
         false,
     );
     let rotations = add(
-        &f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.7071068, 0.7071068]),
+        &f32s(&[
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ]),
         5126,
         2,
         "VEC4",
