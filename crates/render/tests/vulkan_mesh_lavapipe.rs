@@ -321,6 +321,12 @@ fn textured_quad_asset(
             sheen_color_texture: None,
             sheen_roughness_factor: 0.0,
             sheen_roughness_texture: None,
+            transmission_factor: 0.0,
+            transmission_texture: None,
+            thickness_factor: 0.0,
+            thickness_texture: None,
+            attenuation_distance: None,
+            attenuation_color: [1.0, 1.0, 1.0],
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -650,6 +656,75 @@ fn pbr_sheen_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         bright_px[0] > dark_px[0] + 10 && bright_px[0] > bright_px[1] + 10,
         "sheen vermelho no Vulkan: {bright_px:?} vs {dark_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_transmission_volume_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-transmission-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    // Luz frontal default: transmissão apaga o difuso branco.
+    let mut opaque_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
+    opaque_asset.materials[0].specular_factor = 0.0;
+    let opaque = render_meshes_vulkan_pbr(
+        &[draw(&opaque_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut transmitted_asset = opaque_asset.clone();
+    transmitted_asset.materials[0].transmission_factor = 1.0;
+    let transmitted = render_meshes_vulkan_pbr(
+        &[draw(&transmitted_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let opaque_px = pixel(&opaque.frame, 32, 32)?;
+    let transmitted_px = pixel(&transmitted.frame, 32, 32)?;
+    assert!(
+        opaque_px[0] > transmitted_px[0] + 20,
+        "transmissão apaga difuso frontal no Vulkan: {transmitted_px:?} vs {opaque_px:?}"
+    );
+    // Volume: thickness = attenuationDistance e cor vermelha =>
+    // verde/azul absorvidos na luz de trás atravessando.
+    let back_light = engine_render::MeshLight {
+        kind: engine_render::MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let mut volumed_asset = transmitted_asset.clone();
+    volumed_asset.materials[0].thickness_factor = 1.0;
+    volumed_asset.materials[0].attenuation_distance = Some(1.0);
+    volumed_asset.materials[0].attenuation_color = [1.0, 0.0, 0.0];
+    let volumed = render_meshes_vulkan_pbr(
+        &[draw(&volumed_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let volume_px = pixel(&volumed.frame, 32, 32)?;
+    assert!(
+        volume_px[0] > volume_px[1] + 20,
+        "volume atenua verde/azul no Vulkan: {volume_px:?}"
     );
     Ok(())
 }

@@ -2475,7 +2475,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–28 texturas/samplers dos doze slots.
+/// 4 material, 5–32 texturas/samplers dos catorze slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2502,6 +2502,8 @@ struct Material {
     float4 clearcoatFlags;
     float4 sheenColor;
     float4 slotFlags3;
+    float4 transmissionParams;
+    float4 attenuationSigma;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2532,6 +2534,10 @@ struct Material {
 [[vk::binding(26, 0)]] SamplerState sheenColorSampler;
 [[vk::binding(27, 0)]] Texture2D<float4> sheenRoughnessTex;
 [[vk::binding(28, 0)]] SamplerState sheenRoughnessSampler;
+[[vk::binding(29, 0)]] Texture2D<float4> transmissionTex;
+[[vk::binding(30, 0)]] SamplerState transmissionSampler;
+[[vk::binding(31, 0)]] Texture2D<float4> thicknessTex;
+[[vk::binding(32, 0)]] SamplerState thicknessSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2584,6 +2590,8 @@ float4 main(FSIn input) : SV_Target
     float clearcoatRoughness = clamp(material.clearcoatFlags.y, 0.0, 1.0);
     float3 sheenColor = clamp(material.sheenColor.rgb, 0.0, 1.0);
     float sheenRoughness = clamp(material.sheenColor.w, 0.0, 1.0);
+    float transmission = clamp(material.transmissionParams.x, 0.0, 1.0);
+    float thickness = max(material.transmissionParams.y, 0.0);
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
@@ -2631,6 +2639,14 @@ float4 main(FSIn input) : SV_Target
     if (useTextures && material.slotFlags3.y > 0.5) {
         float4 texel = sheenRoughnessTex.Sample(sheenRoughnessSampler, input.uv);
         sheenRoughness *= texel.a;
+    }
+    if (useTextures && material.slotFlags3.z > 0.5) {
+        float4 texel = transmissionTex.Sample(transmissionSampler, input.uv);
+        transmission *= texel.r;
+    }
+    if (useTextures && material.slotFlags3.w > 0.5) {
+        float4 texel = thicknessTex.Sample(thicknessSampler, input.uv);
+        thickness *= texel.g;
     }
     if (useTextures && material.slotFlags.z > 0.5) {
         // slotFlags.z is occlusion presence; normal presence is modeFlags.z
@@ -2717,7 +2733,16 @@ float4 main(FSIn input) : SV_Target
     float sheenAlphaG = sheenR * sheenR;
     float3 sheenRgb = float3(0.0, 0.0, 0.0);
     float3 coatRgb = float3(0.0, 0.0, 0.0);
-    float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive;
+    // KHR_materials_transmission/volume, mesma semantica declarada
+    // do CPU: difuso substituido, BTDF de tras aproximado e
+    // atenuacao Beer-Lambert exp(-thickness * sigma) por canal
+    // (sigma precomputado no uniform; espessura zero => 1).
+    float transmittedWeight = transmission * (1.0 - metallic);
+    float3 volumeAttenuation = thickness <= 0.0
+        ? float3(1.0, 1.0, 1.0)
+        : exp(-min(thickness * material.attenuationSigma.rgb, 100.0));
+    float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5)
+        * (1.0 - transmittedWeight) * occlusion + emissive;
     // Sem `continue` aninhado no loop: a forma com desvios travava o
     // llvmpipe (observado localmente); flags/fatores clampados dão a
     // mesma matemática do `shade` CPU.
@@ -2768,8 +2793,15 @@ float4 main(FSIn input) : SV_Target
             float3 fresnel = f0 + (f90 - f0) * omv5;
             float3 specular = distribution * fresnel * nDotL
                 / (4.0 * max(nDotV, 0.001) + 0.001);
-            float3 diffuse = albedo * (1.0 - metallic) * nDotL * diffuseWeight;
+            float3 diffuse = albedo * (1.0 - metallic) * nDotL
+                * diffuseWeight * (1.0 - transmission);
             rgb += (diffuse + specular) * light.radianceCosOuter.rgb * attenuation;
+        }
+        float backDotL = max(dot(-n, toLight), 0.0);
+        if (active && transmittedWeight > 0.0 && backDotL > 0.0) {
+            rgb += albedo * transmittedWeight * volumeAttenuation
+                * backDotL * diffuseWeight
+                * light.radianceCosOuter.rgb * attenuation;
         }
         float coatNDotL = max(dot(clearcoatN, toLight), 0.0);
         if (active && coatWeight > 0.0 && coatNDotL > 0.0) {
@@ -3128,7 +3160,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–28 textura+sampler dos doze slots.
+    // 4 material, 5–32 textura+sampler dos catorze slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3176,7 +3208,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..12u32 {
+    for slot in 0..14u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3198,7 +3230,26 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 44] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 52] {
+    // Sigma Beer-Lambert por canal: -ln(attenuationColor) /
+    // attenuationDistance; distância infinita ou cor branca => 0,
+    // cor zero com distância finita => infinito (shader limita o
+    // expoente e espessura zero devolve atenuação 1).
+    let sigma = material.attenuation_color.map(|color| {
+        let color = color.clamp(0.0, 1.0);
+        match material.attenuation_distance {
+            None => 0.0,
+            Some(distance) => {
+                if color >= 1.0 {
+                    0.0
+                } else if color <= 0.0 {
+                    f32::INFINITY
+                } else {
+                    -color.ln() / distance
+                }
+            }
+        }
+    });
     let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => 0.0,
         AlphaMode::Mask => 1.0,
@@ -3256,7 +3307,15 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         material.sheen_roughness_factor,
         slot_flag(10),
         slot_flag(11),
+        slot_flag(12),
+        slot_flag(13),
+        material.transmission_factor,
+        material.thickness_factor,
         0.0,
+        0.0,
+        sigma[0],
+        sigma[1],
+        sigma[2],
         0.0,
     ]
 }
@@ -3475,7 +3534,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..12)
+            (0..14)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })

@@ -48,6 +48,12 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         sheen_color_texture: None,
         sheen_roughness_factor: 0.0,
         sheen_roughness_texture: None,
+        transmission_factor: 0.0,
+        transmission_texture: None,
+        thickness_factor: 0.0,
+        thickness_texture: None,
+        attenuation_distance: None,
+        attenuation_color: [1.0, 1.0, 1.0],
     }
 }
 
@@ -3889,7 +3895,7 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].ior, 0.0);
     assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
-    assert_eq!(scene.materials[0].textures.len(), 12);
+    assert_eq!(scene.materials[0].textures.len(), 14);
     let mut bad = material([1.0, 0.0, 0.0, 1.0]);
     bad.specular_factor = 2.0;
     let bad_asset = quad_asset(bad);
@@ -4100,7 +4106,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         render_meshes_ortho(&[draw], view()),
         Err(MeshRenderError::InvalidDraw { .. })
     ));
-    // Cena GPU preparada carrega fatores e os doze slots.
+    // Cena GPU preparada carrega fatores e os catorze slots.
     let mut coated = material([0.0, 0.0, 0.0, 1.0]);
     coated.clearcoat_factor = 0.75;
     coated.clearcoat_roughness_factor = 0.3;
@@ -4123,7 +4129,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].clearcoat_factor, 0.75);
     assert_eq!(scene.materials[0].clearcoat_roughness_factor, 0.3);
-    assert_eq!(scene.materials[0].textures.len(), 12);
+    assert_eq!(scene.materials[0].textures.len(), 14);
 }
 
 #[test]
@@ -4301,7 +4307,7 @@ fn sheen_reflete_sobre_base_escura_cpu() {
         render_meshes_ortho(&[draw], view()),
         Err(MeshRenderError::InvalidDraw { .. })
     ));
-    // Cena GPU preparada carrega fatores sheen e os doze slots.
+    // Cena GPU preparada carrega fatores sheen e os catorze slots.
     let mut sheened = material([0.0, 0.0, 0.0, 1.0]);
     sheened.sheen_color_factor = [0.9, 0.5, 0.25];
     sheened.sheen_roughness_factor = 0.6;
@@ -4324,7 +4330,7 @@ fn sheen_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].sheen_color_factor, [0.9, 0.5, 0.25]);
     assert_eq!(scene.materials[0].sheen_roughness_factor, 0.6);
-    assert_eq!(scene.materials[0].textures.len(), 12);
+    assert_eq!(scene.materials[0].textures.len(), 14);
 }
 
 #[test]
@@ -4378,5 +4384,196 @@ fn texturas_sheen_multiplicam_fatores_cpu() {
     assert!(
         px[0] > center_pixel(&dark.frame)[0] + 10,
         "sheenColorTexture controla a camada"
+    );
+}
+
+#[test]
+fn transmission_substitui_difuso_e_volume_atenua_cpu() {
+    let render_front = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let back_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let render_back = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[back_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let mut base = material([1.0, 1.0, 1.0, 1.0]);
+    base.specular_factor = 0.0;
+    let opaque_front = render_front(base.clone());
+    let mut transmitted = base.clone();
+    transmitted.transmission_factor = 1.0;
+    let transmitted_front = render_front(transmitted.clone());
+    assert!(
+        opaque_front[0] > transmitted_front[0] + 20,
+        "transmissão apaga o difuso frontal: {transmitted_front:?} vs {opaque_front:?}"
+    );
+    let opaque_back = render_back(base.clone());
+    let transmitted_back = render_back(transmitted.clone());
+    assert!(
+        transmitted_back[0] > opaque_back[0] + 20,
+        "luz de trás atravessa o material: {transmitted_back:?} vs {opaque_back:?}"
+    );
+    // Volume Beer-Lambert: thickness = attenuationDistance =>
+    // atenuação por canal = attenuationColor (vermelho passa).
+    let mut volumed = transmitted.clone();
+    volumed.thickness_factor = 1.0;
+    volumed.attenuation_distance = Some(1.0);
+    volumed.attenuation_color = [1.0, 0.0, 0.0];
+    let volume_px = render_back(volumed);
+    assert!(
+        volume_px[0] > volume_px[1] + 20 && volume_px[0] > opaque_back[0] + 20,
+        "volume atenua verde/azul e deixa o vermelho: {volume_px:?}"
+    );
+    // Asset direto inválido / unlit+transmission reprova sem panic.
+    for mutate in [
+        (|m: &mut PbrMaterial| m.transmission_factor = 2.0) as fn(&mut PbrMaterial),
+        |m: &mut PbrMaterial| m.thickness_factor = -1.0,
+        |m: &mut PbrMaterial| m.attenuation_distance = Some(0.0),
+        |m: &mut PbrMaterial| m.attenuation_color = [2.0, 1.0, 1.0],
+        |m: &mut PbrMaterial| {
+            m.unlit = true;
+            m.transmission_factor = 0.5;
+        },
+    ] {
+        let mut bad = material([1.0, 1.0, 1.0, 1.0]);
+        mutate(&mut bad);
+        let asset = quad_asset(bad);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(matches!(
+            render_meshes_ortho(&[draw], view()),
+            Err(MeshRenderError::InvalidDraw { .. })
+        ));
+    }
+    // Cena GPU preparada carrega fatores e os catorze slots.
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.transmission_factor = 0.8;
+    mat.thickness_factor = 2.5;
+    mat.attenuation_distance = Some(4.0);
+    mat.attenuation_color = [0.9, 0.5, 0.25];
+    let asset = quad_asset(mat);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].transmission_factor, 0.8);
+    assert_eq!(scene.materials[0].thickness_factor, 2.5);
+    assert_eq!(scene.materials[0].attenuation_distance, Some(4.0));
+    assert_eq!(scene.materials[0].attenuation_color, [0.9, 0.5, 0.25]);
+    assert_eq!(scene.materials[0].textures.len(), 14);
+}
+
+#[test]
+fn texturas_transmission_thickness_multiplicam_fatores_cpu() {
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.specular_factor = 0.0;
+    mat.transmission_factor = 1.0;
+    mat.transmission_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    mat.thickness_factor = 10.0;
+    mat.thickness_texture = Some(TextureRef {
+        texture: 1,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    mat.attenuation_distance = Some(1.0);
+    mat.attenuation_color = [0.0, 1.0, 1.0];
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let back_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let render = |asset: &ImportedAsset| {
+        let draw = MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[back_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // R=255 mantém transmissão; G=0 zera a espessura (sem atenuação).
+    asset.textures = vec![tex(vec![255, 0, 0, 255]), tex(vec![0, 0, 0, 255])];
+    let bright = render(&asset);
+    assert!(
+        bright[0] > 20,
+        "transmissão texturizada atravessa: {bright:?}"
+    );
+    // G=255 mantém espessura 10: vermelho totalmente absorvido.
+    asset.textures[1] = tex(vec![0, 255, 0, 255]);
+    let absorbed = render(&asset);
+    assert!(
+        bright[0] > absorbed[0] + 20 && absorbed[1] > absorbed[0] + 20,
+        "thicknessTexture controla a atenuação: {absorbed:?} vs {bright:?}"
+    );
+    // R=0 apaga a transmissão: luz de trás não atravessa.
+    asset.textures = vec![tex(vec![0, 0, 0, 255]), tex(vec![0, 0, 0, 255])];
+    let opaque = render(&asset);
+    assert!(
+        bright[0] > opaque[0] + 20,
+        "transmissionTexture controla a transmissão: {opaque:?} vs {bright:?}"
     );
 }

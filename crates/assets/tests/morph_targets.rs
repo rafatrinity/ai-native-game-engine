@@ -150,7 +150,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn morph_targets_pesos_e_canal_weights_importados() {
-    assert_eq!(IMPORTER_VERSION, 14);
+    assert_eq!(IMPORTER_VERSION, 15);
     assert_eq!(MAX_MORPH_TARGETS, 64);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     let prim = &asset.meshes[0].primitives[0];

@@ -127,7 +127,21 @@ rede de autoria). O crate nunca toca disco ou rede.
   camada Charlie (visibilidade Ashikhmin-Premoze declarada) sobre
   a base e sob o clearcoat, com albedo-scaling simplificado só
   VdotN (`1 - max(sheenColor)·(1-NdotV)`, E aproximado declarado);
-  cor sheen zero é o legado.
+  cor sheen zero é o legado. Transmission/volume na fatia 24
+  da #179 (`IMPORTER_VERSION` 15): `KHR_materials_transmission`
+  (`transmissionFactor` [0,1] default 0, `transmissionTexture`
+  canal R linear) e `KHR_materials_volume` (`thicknessFactor`
+  finito >= 0 default 0, `thicknessTexture` canal G linear,
+  `attenuationDistance` finito > 0 default infinito,
+  `attenuationColor` RGB linear [0,1] default branco), exclusão
+  com unlit/specular-glossiness, declaração nos dois sentidos e
+  `extensionsRequired` suportado; CPU/Vulkan substituem a parcela
+  difusa dielétrica pela transmissão (difuso × `1-transmission`) e,
+  sem framebuffer de transmissão/refração nesta fatia, aproximam o
+  BTDF de forma declarada por luz de trás (wrap) tingida por
+  baseColor e atenuada pelo volume Beer-Lambert
+  `exp(-thickness·(-ln(attenuationColor)/attenuationDistance))`
+  por canal; transmission 0 é o legado.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
