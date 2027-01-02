@@ -127,7 +127,6 @@ pub enum FilterMode {
     /// `NEAREST` (9728) e variantes mipmap nearest.
     Nearest,
     /// `LINEAR` (9729, default) e variantes mipmap linear.
-    /// Interpola (slerp em rotação).
     Linear,
 }
 
