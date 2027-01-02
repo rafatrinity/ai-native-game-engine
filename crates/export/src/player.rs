@@ -25,6 +25,8 @@
 //! perspectiva reprova estruturado, sem fallback silencioso.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use engine_artifact::ArtifactToolchain;
 use engine_assets::{GltfImporter, ImportedAsset};
@@ -272,6 +274,44 @@ fn join_pak_path(dir: &str, uri: &str) -> Option<String> {
     }
 }
 
+/// Diretório exclusivo por invocação para os shaders Slang.
+struct VulkanShaderTempDir(std::path::PathBuf);
+
+impl VulkanShaderTempDir {
+    fn create(prefix: &str) -> io::Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        // create_dir é exclusivo/atômico: mesmo PID nunca compartilha
+        // diretório entre chamadas concorrentes. Colisões residuais
+        // (p.ex. PID reutilizado após crash) avançam para o próximo ID.
+        for _ in 0..128 {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "não foi possível reservar diretório temporário exclusivo para shaders",
+        ))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for VulkanShaderTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Frame Vulkan PBR opt-in (fatia 19 da #169). Sem a feature
 /// `vulkan`, ou sem vista perspectiva compatível, reprova
 /// estruturado — nunca cai para o raster CPU em silêncio. Com a
@@ -290,16 +330,14 @@ fn render_vulkan_pbr(
             "engine:render vulkan-pbr exige câmera perspectiva da cena ou câmera glTF perspectiva com far e aspecto do frame.",
         )
     })?;
-    let work =
-        std::env::temp_dir().join(format!("engine-player-vulkan-pbr-{}", std::process::id()));
-    std::fs::create_dir_all(&work).map_err(|error| {
+    let work = VulkanShaderTempDir::create("engine-player-vulkan-pbr").map_err(|error| {
         PlayerError::invalid(
             "EXPORT_PLAYER_RENDER_FAILED",
-            format!("Diretório temporário de shaders inacessível: {error}."),
+            format!("Diretório temporário exclusivo de shaders inacessível: {error}."),
         )
     })?;
-    let result = engine_render::compile_mesh_pbr_shaders(&work).and_then(
-        |(vertex_spirv, fragment_spirv)| {
+    engine_render::compile_mesh_pbr_shaders(work.path())
+        .and_then(|(vertex_spirv, fragment_spirv)| {
             engine_render::render_meshes_vulkan_pbr(
                 draws,
                 view,
@@ -307,10 +345,8 @@ fn render_vulkan_pbr(
                 &vertex_spirv,
                 &fragment_spirv,
             )
-        },
-    );
-    let _ = std::fs::remove_dir_all(&work);
-    result.map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))
+        })
+        .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))
 }
 
 #[cfg(not(feature = "vulkan"))]
@@ -875,6 +911,20 @@ pub fn run_pak(
 mod tests {
     use super::*;
     use engine_ir::pak::write_pak;
+
+    #[test]
+    fn vulkan_shader_temp_dirs_are_unique_under_concurrency_and_cleaned() {
+        let workers: Vec<_> = (0..16)
+            .map(|_| std::thread::spawn(|| VulkanShaderTempDir::create("engine-player-test").unwrap()))
+            .collect();
+        let dirs: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let paths: std::collections::HashSet<_> =
+            dirs.iter().map(|dir| dir.path().to_path_buf()).collect();
+        assert_eq!(paths.len(), dirs.len(), "cada invocação precisa de diretório próprio");
+        assert!(paths.iter().all(|path| path.is_dir()));
+        drop(dirs);
+        assert!(paths.iter().all(|path| !path.exists()), "diretórios devem ser removidos no drop");
+    }
 
     const MANIFEST: &str = "schema_version = 1\nentry_scene = \"main_hall\"\n[[scenes]]\nid = \"main_hall\"\npath = \"scenes/main.scene.json\"\n[project]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\n[determinism]\ntick_rate_hz = 60\ndefault_seed = 42\n";
     const SCENE: &str = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"ground","transform":{"position":[0.0,-0.5,0.0]},"components":[{"type":"rigid_body","body_type":"static","shape":{"kind":"box","size":[10.0,1.0,1.0]}}]},{"id":"hero","transform":{"position":[0.0,2.0,0.0]},"components":[{"type":"rigid_body","body_type":"dynamic","mass_kg":1.0,"shape":{"kind":"sphere","radius":0.5}}]}]}"#;
