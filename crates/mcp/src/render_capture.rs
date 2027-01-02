@@ -2257,6 +2257,47 @@ mod tests {
         }
     }
 
+    /// JPEG baseline 16x16 verde sólido (0,200,0), qualidade 95
+    /// (mesmo fixture de `crates/assets/tests/textures.rs`).
+    fn jpeg_green_bytes() -> Vec<u8> {
+        let text = concat!(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDA",
+            "sKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAQ",
+            "ABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhBy",
+            "JxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKT",
+            "lJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAA",
+            "AAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRom",
+            "JygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExc",
+            "bHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDk6KKK/wA9z/K8/9k="
+        );
+        let value = |byte: u8| -> u32 {
+            match byte {
+                b'A'..=b'Z' => u32::from(byte - b'A'),
+                b'a'..=b'z' => u32::from(byte - b'a') + 26,
+                b'0'..=b'9' => u32::from(byte - b'0') + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        };
+        let bytes: Vec<u8> = text.bytes().filter(|b| *b != b'=').collect();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(4) {
+            let mut acc = 0u32;
+            for (i, b) in chunk.iter().enumerate() {
+                acc |= value(*b) << (18 - 6 * i);
+            }
+            out.push((acc >> 16) as u8);
+            if chunk.len() > 2 {
+                out.push((acc >> 8) as u8);
+            }
+            if chunk.len() > 3 {
+                out.push(acc as u8);
+            }
+        }
+        out
+    }
+
     fn write_quad_mesh(fixture: &Fixture) {
         let mut bin = Vec::new();
         for position in [
@@ -2611,18 +2652,74 @@ mod tests {
             .unwrap_or_default()
             .replace(
                 r#""baseColorFactor":[1.0,0.0,0.0,1.0]"#,
-                r#""baseColorFactor":[1.0,0.0,0.0,1.0],"baseColorTexture":{"index":0}"#,
+                r#""baseColorFactor":[1.0,0.0,0.0,1.0],"baseColorTexture":{"index":0,"texCoord":1}"#,
             )
             .replace(
                 r#""buffers""#,
                 r#""textures":[{"source":0}],"images":[{"uri":"hero.jpg","mimeType":"image/jpeg"}],"buffers""#,
             );
         assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
-        assert!(fs::write(fixture.root.join("assets/hero.jpg"), [255, 216, 255, 217]).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.jpg"), jpeg_green_bytes()).is_ok());
         let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
         let value = fixture.capture(json!({})).unwrap_or(Value::Null);
         assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+    }
+
+    #[test]
+    fn mesh_jpeg_texture_samples_in_capture() {
+        // Fatia 10 da #151: textura JPEG decodifica no import e é
+        // amostrada no frame PBR (antes: Unsupported + warning, só
+        // fatores). Quad com UV0 e baseColor branco: o centro tem de
+        // sair verde do JPEG, sem diagnóstico de warning.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let mut bin = Vec::new();
+        for position in [
+            [-0.5f32, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [-0.5, 0.5, 0.0],
+        ] {
+            for component in position {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for _ in 0..4 {
+            for component in [0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for uv in [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]] {
+            for component in uv {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for index in [0u16, 1, 2, 0, 2, 3] {
+            bin.extend_from_slice(&index.to_le_bytes());
+        }
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,1.0,1.0,1.0],"baseColorTexture":{{"index":0}},"metallicFactor":0.0,"roughnessFactor":0.9}}}}],"textures":[{{"source":0}}],"images":[{{"uri":"hero.jpg","mimeType":"image/jpeg"}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":32}},{{"buffer":0,"byteOffset":128,"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}},{{"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}}]}}"#,
+            bin.len()
+        );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.bin"), bin).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.jpg"), jpeg_green_bytes()).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+        let second = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(!codes(&first).contains(&"RENDER_MESH_WARNING"), "{first}");
+        assert_eq!(first["images"][0]["sha256"], second["images"][0]["sha256"]);
+        let path = first["images"][0]["path"].as_str().unwrap_or_default();
+        let bytes = fs::read(fixture.root.join(path)).unwrap_or_default();
+        let frame = engine_render::decode_png(&bytes).unwrap_or_else(|_| std::process::abort());
+        let center = ((48 * 128) + 64) * 4;
+        let px = &frame.pixels[center..center + 4];
+        assert!(
+            px[1] > 80 && px[1] > px[0] && px[1] > px[2],
+            "centro verde da textura JPEG: {px:?}"
+        );
     }
 
     #[test]

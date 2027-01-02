@@ -21,9 +21,10 @@
 //! validadas como contêiner e expostas em
 //! [`ImportedAsset::ktx2_textures`], com plano de transcodificação por
 //! suporte real do dispositivo em [`ktx2`]. Fora do escopo (explícito,
-//! nunca silencioso): decodificação Basis/JPEG em si (PNG é decodificado
-//! para RGBA8 com tetos de pixels, fatia 2 da #135; KTX2 segue plano
-//! de transcodificação), animação/skinning
+//! nunca silencioso): decodificação Basis em si (PNG e JPEG são
+//! decodificados para RGBA8 com tetos de pixels conferidos no header
+//! antes de alocar — fatia 2 da #135 e fatia 10 da #151; KTX2 segue
+//! plano de transcodificação), animação/skinning
 //! (referências são
 //! validadas, dados não são importados), primitivas não triangulares,
 //! accessors sparse e qualquer `extensionsRequired`.
@@ -45,7 +46,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 5;
+pub const IMPORTER_VERSION: u32 = 6;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -58,9 +59,9 @@ pub const MAX_DEPENDENCY_BYTES_TOTAL: usize = MAX_BUFFER_BYTES_TOTAL;
 /// Teto de elementos por accessor (protege contra accessor sem bufferView
 /// declarando contagem absurda e forçando alocação).
 pub const MAX_ACCESSOR_COUNT: u64 = 16_777_216;
-/// Teto de pixels por imagem PNG decodificada (RGBA8).
+/// Teto de pixels por imagem decodificada (PNG/JPEG, RGBA8).
 pub const MAX_IMAGE_PIXELS: usize = 16_777_216;
-/// Teto somado de pixels PNG decodificados por asset.
+/// Teto somado de pixels decodificados (PNG + JPEG) por asset.
 pub const MAX_DECODED_IMAGE_PIXELS_TOTAL: usize = 33_554_432;
 
 const CONTENT_HASH_DOMAIN: &[u8] = b"engine-asset-content-v1\0";
@@ -152,7 +153,7 @@ impl Default for Sampler {
     }
 }
 
-/// Imagem PNG decodificada para RGBA8 (linha 0 = topo, como no glTF).
+/// Imagem decodificada para RGBA8 (PNG/JPEG; linha 0 = topo, como no glTF).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedImage {
     /// Largura em pixels.
@@ -163,17 +164,17 @@ pub struct DecodedImage {
     pub pixels: Vec<u8>,
 }
 
-/// Estado da imagem de uma textura: decodificada ou explicitamente
-/// não decodificada nesta fatia (JPEG/KTX2/sem source) — nunca
-/// fallback silencioso; o consumidor gera warning.
+/// Estado da imagem de uma textura: decodificada (PNG/JPEG) ou
+/// explicitamente não decodificada nesta fatia (KTX2/sem source) —
+/// nunca fallback silencioso; o consumidor gera warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TextureImage {
-    /// PNG decodificado.
+    /// PNG/JPEG decodificado para RGBA8.
     Decoded(DecodedImage),
     /// Formato reconhecido mas não decodificado nesta fatia.
     Unsupported {
-        /// Formato declarado/detectado (ex.: `image/jpeg`, `image/ktx2`).
+        /// Formato declarado/detectado (ex.: `image/ktx2`).
         format: String,
     },
 }
@@ -292,8 +293,9 @@ pub struct ImportedAsset {
     /// na ordem de `images[]`; imagens não-KTX2 não entram aqui.
     #[serde(default)]
     pub ktx2_textures: Vec<Ktx2Texture>,
-    /// Texturas na ordem de `textures[]` (fatia 2 da #135): PNG
-    /// decodificado; JPEG/KTX2 como estado explícito.
+    /// Texturas na ordem de `textures[]` (fatia 2 da #135, JPEG na
+    /// fatia 10 da #151): PNG/JPEG decodificados; KTX2 como estado
+    /// explícito.
     #[serde(default)]
     pub textures: Vec<Texture>,
     /// Nós importados na ordem de `nodes[]` (fatia 8 da #147).
@@ -2399,6 +2401,9 @@ fn sampler_of(document: &Value, texture: &Value) -> Sampler {
     sampler
 }
 
+/// Assinatura comum dos decodificadores de imagem (PNG/JPEG).
+type DecodeImageFn = fn(&str, &str, &[u8], &mut usize) -> Result<DecodedImage, Box<Diagnostic>>;
+
 /// Decodifica PNG (RGBA8) com teto de pixels conferido no header,
 /// antes de alocar a saída. Erro vira diagnóstico no pointer da imagem.
 fn decode_png_image(
@@ -2427,15 +2432,11 @@ fn decode_png_image(
         .read_info()
         .map_err(|e| invalid(format!("PNG inválido: {e}")))?;
     let (width, height) = (reader.info().width, reader.info().height);
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .filter(|p| *p > 0 && *p <= MAX_IMAGE_PIXELS && *p <= *budget)
-        .ok_or_else(|| {
-            invalid(format!(
-                "imagem {width}x{height} excede o teto de pixels ({MAX_IMAGE_PIXELS}/imagem, {MAX_DECODED_IMAGE_PIXELS_TOTAL}/asset)"
-            ))
-        })?;
-    *budget -= pixels;
+    let pixels = charge_image_pixels(width, height, budget).ok_or_else(|| {
+        invalid(format!(
+            "imagem {width}x{height} excede o teto de pixels ({MAX_IMAGE_PIXELS}/imagem, {MAX_DECODED_IMAGE_PIXELS_TOTAL}/asset)"
+        ))
+    })?;
     // EXPAND+ALPHA+STRIP_16 não garantem 4 canais: grayscale vira
     // grayscale-alpha (2 canais). Normaliza explicitamente p/ RGBA8
     // conforme o color type de saída, qualquer variante válida.
@@ -2477,6 +2478,85 @@ fn decode_png_image(
     })
 }
 
+/// Cobra `width * height` do budget somado do asset se dentro dos
+/// tetos (por imagem e somado); `None` sem cobrar se fora. Chamado
+/// com as dimensões do header, antes de alocar qualquer saída.
+fn charge_image_pixels(width: u32, height: u32, budget: &mut usize) -> Option<usize> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|p| *p > 0 && *p <= MAX_IMAGE_PIXELS && *p <= *budget)?;
+    *budget -= pixels;
+    Some(pixels)
+}
+
+/// Decodifica JPEG para RGBA8 (fatia 10 da #151) com o mesmo contrato
+/// do PNG: dimensões do header (SOF) conferidas contra os tetos antes
+/// de alocar a saída, inválido/acima do teto reprova fail-closed com
+/// `ASSET_INVALID_IMAGE` — nunca `Unsupported` silencioso. O decoder
+/// é o `zune-jpeg` puro Rust sem features SIMD (saída determinística
+/// cross-arch); baseline/progressive e grayscale/YCbCr/CMYK viram
+/// RGBA8 com alpha 255. Altura 0 (DNL, definida só após o scan) e
+/// codificação aritmética (SOF9/10) reprovam explicitamente: sem
+/// dimensões conhecidas no header não há como impor o teto antes de
+/// alocar.
+fn decode_jpeg_image(
+    source_path: &str,
+    pointer: &str,
+    data: &[u8],
+    budget: &mut usize,
+) -> Result<DecodedImage, Box<Diagnostic>> {
+    let invalid = |message: String| {
+        Box::new(diag(
+            "ASSET_INVALID_IMAGE",
+            source_path,
+            Some(pointer.to_string()),
+            message,
+            Some("Forneça JPEG válido dentro dos tetos de pixels.".into()),
+        ))
+    };
+    let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA)
+        .set_max_width(MAX_IMAGE_PIXELS)
+        .set_max_height(MAX_IMAGE_PIXELS)
+        .set_use_unsafe(false);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+        zune_jpeg::zune_core::bytestream::ZCursor::new(data),
+        options,
+    );
+    decoder
+        .decode_headers()
+        .map_err(|e| invalid(format!("JPEG inválido: {e}")))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| invalid("JPEG sem header decodificável".into()))?;
+    if info.pixel_density != 8 {
+        return Err(invalid(format!(
+            "JPEG com precisão de {} bits não suportada (só 8)",
+            info.pixel_density
+        )));
+    }
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    let pixels = charge_image_pixels(width, height, budget).ok_or_else(|| {
+        invalid(format!(
+            "imagem {width}x{height} excede o teto de pixels ({MAX_IMAGE_PIXELS}/imagem, {MAX_DECODED_IMAGE_PIXELS_TOTAL}/asset)"
+        ))
+    })?;
+    if decoder.output_buffer_size() != Some(pixels * 4) {
+        return Err(invalid(
+            "JPEG com tamanho de saída divergente do header".into(),
+        ));
+    }
+    let mut buf = vec![0u8; pixels * 4];
+    decoder
+        .decode_into(&mut buf)
+        .map_err(|e| invalid(format!("JPEG inválido: {e}")))?;
+    Ok(DecodedImage {
+        width,
+        height,
+        pixels: buf,
+    })
+}
+
 fn decode_textures(prepared: &Prepared) -> Result<Vec<Texture>, Vec<Diagnostic>> {
     let document = &prepared.document;
     let mut diagnostics = Vec::new();
@@ -2488,18 +2568,32 @@ fn decode_textures(prepared: &Prepared) -> Result<Vec<Texture>, Vec<Diagnostic>>
             let pointer = format!("/images/{index}");
             let mime = image.get("mimeType").and_then(Value::as_str);
             let uri = image.get("uri").and_then(Value::as_str).unwrap_or("");
+            let uri_lower = uri.to_ascii_lowercase();
             let data = prepared.image_bytes.get(index).and_then(Option::as_deref);
-            let is_png = mime == Some("image/png")
-                || uri.to_ascii_lowercase().ends_with(".png")
-                || data.is_some_and(|d| d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
-            let decoded = match (is_png, data) {
-                (true, Some(data)) => {
-                    match decode_png_image(&prepared.source_path, &pointer, data, &mut budget) {
+            // Magic bytes mandam; sem magic reconhecível, vale o
+            // declarado (mime/URI) e o decoder reprova fail-closed se
+            // os bytes não forem daquele formato.
+            let png_magic = data.is_some_and(|d| d.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            let jpeg_magic = data.is_some_and(|d| d.starts_with(&[0xff, 0xd8, 0xff]));
+            let declared_png = mime == Some("image/png") || uri_lower.ends_with(".png");
+            let declared_jpeg = mime == Some("image/jpeg")
+                || uri_lower.ends_with(".jpg")
+                || uri_lower.ends_with(".jpeg");
+            let format = if png_magic || (!jpeg_magic && declared_png) {
+                Some(("image/png", decode_png_image as DecodeImageFn))
+            } else if jpeg_magic || declared_jpeg {
+                Some(("image/jpeg", decode_jpeg_image as DecodeImageFn))
+            } else {
+                None
+            };
+            let decoded = match (format, data) {
+                (Some((name, decode)), Some(data)) => {
+                    match decode(&prepared.source_path, &pointer, data, &mut budget) {
                         Ok(image) => TextureImage::Decoded(image),
                         Err(diagnostic) => {
                             diagnostics.push(*diagnostic);
                             TextureImage::Unsupported {
-                                format: "image/png".into(),
+                                format: name.into(),
                             }
                         }
                     }
@@ -2507,11 +2601,9 @@ fn decode_textures(prepared: &Prepared) -> Result<Vec<Texture>, Vec<Diagnostic>>
                 _ => TextureImage::Unsupported {
                     format: mime.map_or_else(
                         || {
-                            if uri.to_ascii_lowercase().ends_with(".ktx2") {
+                            if uri_lower.ends_with(".ktx2") {
                                 "image/ktx2".to_string()
-                            } else if uri.to_ascii_lowercase().ends_with(".jpg")
-                                || uri.to_ascii_lowercase().ends_with(".jpeg")
-                            {
+                            } else if uri_lower.ends_with(".jpg") || uri_lower.ends_with(".jpeg") {
                                 "image/jpeg".to_string()
                             } else {
                                 "desconhecido".to_string()
