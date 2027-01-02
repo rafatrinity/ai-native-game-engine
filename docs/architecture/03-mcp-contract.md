@@ -210,8 +210,9 @@ ele não expressa são estas:
   incluída) e o diagnóstico é `RENDER_GLTF_CAMERA_USED` (info) no
   lugar do warning; passes de debug seguem na vista AABB legada e
   o intervalo de `depth` segue o declarado sem componente. Pose
-  glTF inválida (shear/escala não-uniforme) é
-  `RENDER_INVALID_CAMERA` sem PNG parcial.
+  glTF inválida (shear que impeça extrair rotação ortogonal) é
+  `RENDER_INVALID_CAMERA` sem PNG parcial; escala global é ignorada
+  conforme glTF 2.0 §3.10.2.
 - **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula
   viram AABB pela mesma conversão do C1 (`shape_half_extents`),
   meia-extensões multiplicadas por `|scale|`; pintados estáticos →
