@@ -3428,8 +3428,10 @@ fn render_meshes_pbr_with_device(
 mod tests {
     use super::{
         build_vertices, padded_bytes_per_row, render_bodies_vulkan, spirv_words,
-        validate_adapter_info, validate_input, VulkanError, MAX_VULKAN_DIMENSION,
+        validate_adapter_info, validate_input, validate_pbr_shadow_inputs, VulkanError,
+        MAX_VULKAN_DIMENSION,
     };
+    use crate::mesh::{MeshLightKind, MeshPbrLight, MeshPbrScene, MeshPbrShadow};
     use crate::raster::{OrthoView, SnapshotBody, SnapshotBodyKind, DYNAMIC_RGBA, STATIC_RGBA};
 
     fn view() -> OrthoView {
@@ -3566,6 +3568,62 @@ mod tests {
             transient_saves_memory: None,
             limit_bucket: None,
         }
+    }
+
+    fn pbr_shadow_scene(shadow_index: Option<usize>, depth: Vec<f32>) -> MeshPbrScene {
+        let lights = vec![MeshPbrLight {
+            kind: MeshLightKind::Directional,
+            position: [0.0; 3],
+            direction: [0.0, 0.0, -1.0],
+            radiance: [1.0; 3],
+            range: None,
+            cos_outer: 1.0,
+            cos_inner: 1.0,
+            shadow_index,
+        }];
+        let shadows = if depth.is_empty() {
+            Vec::new()
+        } else {
+            vec![MeshPbrShadow {
+                right: [1.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                forward: [0.0, 0.0, -1.0],
+                origin: [0.0; 3],
+                min: [0.0; 2],
+                extent: [1.0; 2],
+                bias: 0.0,
+                perspective: false,
+                tan_half: 1.0,
+                depth,
+            }]
+        };
+        MeshPbrScene {
+            vertices: Vec::new(),
+            materials: Vec::new(),
+            batches: Vec::new(),
+            lights,
+            shadows,
+            warnings: Vec::new(),
+            triangles: 0,
+        }
+    }
+
+    #[test]
+    fn pbr_shadow_indices_and_layer_lengths_fail_closed_before_upload() {
+        let invalid_index = pbr_shadow_scene(Some(0), Vec::new());
+        assert!(matches!(
+            validate_pbr_shadow_inputs(&invalid_index),
+            Err(VulkanError::InvalidMesh(message)) if message.contains("referencia shadow map")
+        ));
+
+        let invalid_layer = pbr_shadow_scene(Some(0), vec![0.0]);
+        assert!(matches!(
+            validate_pbr_shadow_inputs(&invalid_layer),
+            Err(VulkanError::InvalidMesh(message)) if message.contains("texels; esperado")
+        ));
+
+        let valid_layer = pbr_shadow_scene(Some(0), vec![0.0; 256 * 256]);
+        assert_eq!(validate_pbr_shadow_inputs(&valid_layer), Ok(()));
     }
 
     #[test]
