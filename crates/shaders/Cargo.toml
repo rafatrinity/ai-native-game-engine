@@ -11,7 +11,7 @@ description = "Pipeline Slang pinado: SPIR-V, reflexão e validação de binding
 # A aresta shaders -> core continua proibida pela política de fronteiras.
 engine-artifact = { path = "../artifact" }
 serde_json = "1.0.157"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 
 [lints]
 workspace = true
