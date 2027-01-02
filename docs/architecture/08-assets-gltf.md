@@ -169,6 +169,27 @@ rede de autoria). O crate nunca toca disco ou rede.
   acima do default wgpu/WebGPU de 16 sampled textures/samplers
   por stage: o limite é pedido explicitamente ao adapter e
   adapter insuficiente reprova estruturado, sem fallback.
+  Diffuse transmission na fatia 26 da #183 (`IMPORTER_VERSION`
+  17): `KHR_materials_diffuse_transmission`
+  (`diffuseTransmissionFactor` [0,1] default 0,
+  `diffuseTransmissionTexture` canal A linear multiplicando o
+  factor, `diffuseTransmissionColorFactor` RGB linear [0,1]
+  default branco, `diffuseTransmissionColorTexture` RGB sRGB
+  multiplicando a cor), exclusão com unlit/specular-glossiness,
+  declaração nos dois sentidos e `extensionsRequired`
+  suportado; CPU/Vulkan calculam o BTDF Lambertiano declarado
+  de luz de trás `max(dot(-N,L),0)` tingido só pela
+  diffuseTransmissionColor (sem multiplicar por baseColor,
+  decisão declarada da fatia), difuso frontal reduzido por
+  `(1-factor)`, peso transmitido
+  `factor·(1-metallic)·(1-transmission)` (metálico e transmissão
+  especular reduzem a parcela difusa, sem dupla contagem),
+  ambiente difuso reduzido pelo mesmo peso e atenuação
+  volumétrica Beer-Lambert também aplicada à luz difusa
+  transmitida; factor 0 é o legado byte a byte. Slots GPU do
+  PBR por fragmento sobem de 17 para 19 (bindings 5–42),
+  uniform do material de 64 para 72 floats, com o limite de
+  sampled textures/samplers pedido ao adapter (19).
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo

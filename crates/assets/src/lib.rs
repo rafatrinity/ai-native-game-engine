@@ -32,8 +32,9 @@
 //! na fatia 21 da #173, `KHR_materials_clearcoat` na fatia 22
 //! da #175, `KHR_materials_sheen` na fatia 23 da #177,
 //! `KHR_materials_transmission`/`KHR_materials_volume` na
-//! fatia 24 da #179 e `KHR_materials_anisotropy`/
-//! `KHR_materials_iridescence` na fatia 25 da #181.
+//! fatia 24 da #179, `KHR_materials_anisotropy`/
+//! `KHR_materials_iridescence` na fatia 25 da #181 e
+//! `KHR_materials_diffuse_transmission` na fatia 26 da #183.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
@@ -42,8 +43,9 @@
 //! `KHR_materials_unlit`, `KHR_materials_ior`,
 //! `KHR_materials_specular`, `KHR_materials_clearcoat`,
 //! `KHR_materials_sheen`, `KHR_materials_transmission`,
-//! `KHR_materials_volume`, `KHR_materials_anisotropy` e
-//! `KHR_materials_iridescence`, suportadas).
+//! `KHR_materials_volume`, `KHR_materials_anisotropy`,
+//! `KHR_materials_iridescence` e
+//! `KHR_materials_diffuse_transmission`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,7 +64,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 16;
+pub const IMPORTER_VERSION: u32 = 17;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -348,6 +350,23 @@ pub struct PbrMaterial {
     /// mínimo..máximo), se declarada.
     #[serde(default)]
     pub iridescence_thickness_texture: Option<TextureRef>,
+    /// `KHR_materials_diffuse_transmission.diffuseTransmissionFactor`
+    /// (default 0, [0,1]): fração do difuso transmitida difusamente.
+    #[serde(default)]
+    pub diffuse_transmission_factor: f32,
+    /// Textura de transmissão difusa (canal A linear multiplica o
+    /// factor), se declarada.
+    #[serde(default)]
+    pub diffuse_transmission_texture: Option<TextureRef>,
+    /// `KHR_materials_diffuse_transmission`
+    /// `.diffuseTransmissionColorFactor` (RGB linear, default
+    /// branco, [0,1] por canal): cor da luz difusa transmitida.
+    #[serde(default = "default_diffuse_transmission_color_factor")]
+    pub diffuse_transmission_color_factor: [f32; 3],
+    /// Textura de cor da transmissão difusa (RGB sRGB multiplica o
+    /// colorFactor), se declarada.
+    #[serde(default)]
+    pub diffuse_transmission_color_texture: Option<TextureRef>,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -380,6 +399,10 @@ fn default_iridescence_thickness_minimum() -> f32 {
 
 fn default_iridescence_thickness_maximum() -> f32 {
     400.0
+}
+
+fn default_diffuse_transmission_color_factor() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 /// Morph target importado (`primitives[].targets[]`, fatia 14 da
@@ -2322,6 +2345,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_volume"
                         | "KHR_materials_anisotropy"
                         | "KHR_materials_iridescence"
+                        | "KHR_materials_diffuse_transmission"
                 )
             ) {
                 continue;
@@ -2704,6 +2728,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut volume_used = false;
     let mut anisotropy_used = false;
     let mut iridescence_used = false;
+    let mut diffuse_transmission_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2853,6 +2878,17 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                     "extras",
                                 ][..],
                             ),
+                            (
+                                "KHR_materials_diffuse_transmission",
+                                &[
+                                    "diffuseTransmissionFactor",
+                                    "diffuseTransmissionTexture",
+                                    "diffuseTransmissionColorFactor",
+                                    "diffuseTransmissionColorTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2873,7 +2909,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_anisotropy" => {
                                     anisotropy_used = true;
                                 }
-                                _ => iridescence_used = true,
+                                "KHR_materials_iridescence" => {
+                                    iridescence_used = true;
+                                }
+                                _ => diffuse_transmission_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -3109,6 +3148,44 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             );
                                         }
                                     }
+                                    if name == "KHR_materials_diffuse_transmission" {
+                                        if let Some(factor) =
+                                            object.get("diffuseTransmissionFactor")
+                                        {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                factor,
+                                                &format!("{ext_pointer}/diffuseTransmissionFactor"),
+                                            );
+                                        }
+                                        if let Some(color) =
+                                            object.get("diffuseTransmissionColorFactor")
+                                        {
+                                            let ok = color.as_array().is_some_and(|values| {
+                                                values.len() == 3
+                                                    && values.iter().all(|v| {
+                                                        v.as_f64().is_some_and(|v| {
+                                                            v.is_finite()
+                                                                && (0.0..=1.0).contains(&v)
+                                                        })
+                                                    })
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!(
+                                                        "{ext_pointer}/diffuseTransmissionColorFactor"
+                                                    ),
+                                                    "diffuseTransmissionColorFactor deve ser RGB linear em [0,1]"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
                                     if name == "KHR_materials_volume" {
                                         if let Some(thickness) = object.get("thicknessFactor") {
                                             let ok = thickness.as_f64().is_some_and(|v| {
@@ -3214,6 +3291,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                 "KHR_materials_volume",
                 "KHR_materials_anisotropy",
                 "KHR_materials_iridescence",
+                "KHR_materials_diffuse_transmission",
             ] {
                 if material
                     .get("extensions")
@@ -3254,6 +3332,9 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             let iridescence_ext = material
                 .get("extensions")
                 .and_then(|e| e.get("KHR_materials_iridescence"));
+            let diffuse_transmission_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_diffuse_transmission"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
@@ -3320,6 +3401,16 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     iridescence_ext,
                     "/extensions/KHR_materials_iridescence",
                 ),
+                (
+                    "diffuseTransmissionTexture",
+                    diffuse_transmission_ext,
+                    "/extensions/KHR_materials_diffuse_transmission",
+                ),
+                (
+                    "diffuseTransmissionColorTexture",
+                    diffuse_transmission_ext,
+                    "/extensions/KHR_materials_diffuse_transmission",
+                ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
                     let slot_pointer = format!("{pointer}{prefix}/{slot}");
@@ -3381,6 +3472,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         ("KHR_materials_volume", volume_used),
         ("KHR_materials_anisotropy", anisotropy_used),
         ("KHR_materials_iridescence", iridescence_used),
+        (
+            "KHR_materials_diffuse_transmission",
+            diffuse_transmission_used,
+        ),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -4540,6 +4635,33 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .get("extensions")
                         .and_then(|e| e.get("KHR_materials_iridescence"))
                         .and_then(|e| e.get("iridescenceThicknessTexture")),
+                    None,
+                ),
+                diffuse_transmission_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_diffuse_transmission"))
+                    .and_then(|e| e.get("diffuseTransmissionFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                diffuse_transmission_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_diffuse_transmission"))
+                        .and_then(|e| e.get("diffuseTransmissionTexture")),
+                    None,
+                ),
+                diffuse_transmission_color_factor: factor_array(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_diffuse_transmission"))
+                        .and_then(|e| e.get("diffuseTransmissionColorFactor")),
+                    [1.0, 1.0, 1.0],
+                ),
+                diffuse_transmission_color_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_diffuse_transmission"))
+                        .and_then(|e| e.get("diffuseTransmissionColorTexture")),
                     None,
                 ),
             }

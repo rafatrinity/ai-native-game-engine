@@ -63,6 +63,10 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         iridescence_thickness_minimum: 100.0,
         iridescence_thickness_maximum: 400.0,
         iridescence_thickness_texture: None,
+        diffuse_transmission_factor: 0.0,
+        diffuse_transmission_texture: None,
+        diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
+        diffuse_transmission_color_texture: None,
     }
 }
 
@@ -3904,7 +3908,7 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].ior, 0.0);
     assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
-    assert_eq!(scene.materials[0].textures.len(), 17);
+    assert_eq!(scene.materials[0].textures.len(), 19);
     let mut bad = material([1.0, 0.0, 0.0, 1.0]);
     bad.specular_factor = 2.0;
     let bad_asset = quad_asset(bad);
@@ -4138,7 +4142,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].clearcoat_factor, 0.75);
     assert_eq!(scene.materials[0].clearcoat_roughness_factor, 0.3);
-    assert_eq!(scene.materials[0].textures.len(), 17);
+    assert_eq!(scene.materials[0].textures.len(), 19);
 }
 
 #[test]
@@ -4339,7 +4343,7 @@ fn sheen_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].sheen_color_factor, [0.9, 0.5, 0.25]);
     assert_eq!(scene.materials[0].sheen_roughness_factor, 0.6);
-    assert_eq!(scene.materials[0].textures.len(), 17);
+    assert_eq!(scene.materials[0].textures.len(), 19);
 }
 
 #[test]
@@ -4508,7 +4512,7 @@ fn transmission_substitui_difuso_e_volume_atenua_cpu() {
     assert_eq!(scene.materials[0].thickness_factor, 2.5);
     assert_eq!(scene.materials[0].attenuation_distance, Some(4.0));
     assert_eq!(scene.materials[0].attenuation_color, [0.9, 0.5, 0.25]);
-    assert_eq!(scene.materials[0].textures.len(), 17);
+    assert_eq!(scene.materials[0].textures.len(), 19);
 }
 
 #[test]
@@ -4725,7 +4729,7 @@ fn anisotropy_alonga_highlight_e_iridescence_tinge_f0_cpu() {
     assert_eq!(scene.materials[0].iridescence_ior, 1.8);
     assert_eq!(scene.materials[0].iridescence_thickness_minimum, 120.0);
     assert_eq!(scene.materials[0].iridescence_thickness_maximum, 480.0);
-    assert_eq!(scene.materials[0].textures.len(), 17);
+    assert_eq!(scene.materials[0].textures.len(), 19);
 }
 
 #[test]
@@ -4825,5 +4829,265 @@ fn texturas_anisotropy_iridescence_controlam_cpu() {
     assert!(
         (i16::from(plain[0]) - i16::from(plain[1])).abs() <= 1,
         "R=0 desliga o filme (cinza legado): {plain:?}"
+    );
+}
+
+#[test]
+fn diffuse_transmission_tinge_luz_de_tras_e_reduz_frontal_cpu() {
+    let back_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let render_front = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let render_back = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[back_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let mut base = material([1.0, 1.0, 1.0, 1.0]);
+    base.specular_factor = 0.0;
+    let opaque_front = render_front(base.clone());
+    let opaque_back = render_back(base.clone());
+    // Factor 1 + cor vermelha: frontal apaga, luz de trás tinge
+    // só de vermelho (BTDF Lambertiano declarado).
+    let mut transmitted = base.clone();
+    transmitted.diffuse_transmission_factor = 1.0;
+    transmitted.diffuse_transmission_color_factor = [1.0, 0.0, 0.0];
+    let transmitted_front = render_front(transmitted.clone());
+    assert!(
+        opaque_front[0] > transmitted_front[0] + 20,
+        "transmissão difusa reduz o difuso frontal: {transmitted_front:?} vs {opaque_front:?}"
+    );
+    let transmitted_back = render_back(transmitted.clone());
+    assert!(
+        transmitted_back[0] > transmitted_back[1] + 20 && transmitted_back[0] > opaque_back[0] + 20,
+        "luz de trás tinge pela diffuseTransmissionColor: {transmitted_back:?} vs {opaque_back:?}"
+    );
+    // Cor transmitida não multiplica por baseColor: albedo preto
+    // com cor verde transmite verde.
+    let mut black = material([0.0, 0.0, 0.0, 1.0]);
+    black.specular_factor = 0.0;
+    black.diffuse_transmission_factor = 1.0;
+    black.diffuse_transmission_color_factor = [0.0, 1.0, 0.0];
+    let green_back = render_back(black);
+    assert!(
+        green_back[1] > 200 && green_back[0] < 20,
+        "cor transmitida independe do baseColor: {green_back:?}"
+    );
+    // Metálico reduz o peso difuso transmitido.
+    let mut metallic = transmitted.clone();
+    metallic.metallic_factor = 1.0;
+    metallic.diffuse_transmission_color_factor = [1.0, 1.0, 1.0];
+    let metallic_back = render_back(metallic);
+    assert!(
+        transmitted_back[0] > metallic_back[0] + 20,
+        "metálico reduz a transmissão difusa: {metallic_back:?} vs {transmitted_back:?}"
+    );
+    // Transmissão especular reduz a parcela difusa (sem dupla
+    // contagem): albedo preto + transmission 1 + diffuse 1 = escuro.
+    let mut both = material([0.0, 0.0, 0.0, 1.0]);
+    both.specular_factor = 0.0;
+    both.transmission_factor = 1.0;
+    both.diffuse_transmission_factor = 1.0;
+    both.diffuse_transmission_color_factor = [1.0, 0.0, 0.0];
+    let both_back = render_back(both);
+    assert!(
+        transmitted_back[0] > both_back[0] + 20,
+        "transmission especular reduz a difusa: {both_back:?} vs {transmitted_back:?}"
+    );
+    // Atenuação volumétrica também se aplica à difusa transmitida.
+    let mut volumed = transmitted.clone();
+    volumed.diffuse_transmission_color_factor = [1.0, 1.0, 1.0];
+    volumed.thickness_factor = 1.0;
+    volumed.attenuation_distance = Some(1.0);
+    volumed.attenuation_color = [1.0, 0.0, 0.0];
+    let volume_px = render_back(volumed);
+    assert!(
+        volume_px[0] > volume_px[1] + 20,
+        "volume atenua a transmissão difusa: {volume_px:?}"
+    );
+    // Factor 0 com cor declarada = legado byte a byte.
+    let mut zero = base.clone();
+    zero.diffuse_transmission_color_factor = [1.0, 0.0, 0.0];
+    assert_eq!(render_front(zero.clone()), opaque_front);
+    assert_eq!(render_back(zero), opaque_back);
+    // Asset direto inválido / unlit+diffuse transmission reprova.
+    for mutate in [
+        (|m: &mut PbrMaterial| m.diffuse_transmission_factor = 2.0) as fn(&mut PbrMaterial),
+        |m: &mut PbrMaterial| m.diffuse_transmission_factor = f32::NAN,
+        |m: &mut PbrMaterial| m.diffuse_transmission_color_factor = [2.0, 1.0, 1.0],
+        |m: &mut PbrMaterial| m.diffuse_transmission_color_factor = [f32::NAN, 1.0, 1.0],
+        |m: &mut PbrMaterial| {
+            m.unlit = true;
+            m.diffuse_transmission_factor = 0.5;
+        },
+        |m: &mut PbrMaterial| {
+            m.unlit = true;
+            m.diffuse_transmission_color_factor = [1.0, 0.0, 0.0];
+        },
+    ] {
+        let mut bad = material([1.0, 1.0, 1.0, 1.0]);
+        mutate(&mut bad);
+        let asset = quad_asset(bad);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(matches!(
+            render_meshes_ortho(&[draw], view()),
+            Err(MeshRenderError::InvalidDraw { .. })
+        ));
+    }
+    // Cena GPU preparada carrega fatores e os dezenove slots.
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.diffuse_transmission_factor = 0.8;
+    mat.diffuse_transmission_color_factor = [0.9, 0.5, 0.25];
+    let asset = quad_asset(mat);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].diffuse_transmission_factor, 0.8);
+    assert_eq!(
+        scene.materials[0].diffuse_transmission_color_factor,
+        [0.9, 0.5, 0.25]
+    );
+    assert_eq!(scene.materials[0].textures.len(), 19);
+}
+
+#[test]
+fn texturas_diffuse_transmission_controlam_cpu() {
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    let slot = |texture: usize| {
+        Some(TextureRef {
+            texture,
+            tex_coord: 0,
+            scale: None,
+            strength: None,
+        })
+    };
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.specular_factor = 0.0;
+    mat.diffuse_transmission_factor = 1.0;
+    mat.diffuse_transmission_texture = slot(0);
+    mat.diffuse_transmission_color_texture = slot(1);
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let back_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let render = |asset: &ImportedAsset| {
+        let draw = MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[back_light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // A=255 mantém o factor; cor vermelha sRGB tinge.
+    asset.textures = vec![tex(vec![0, 0, 0, 255]), tex(vec![255, 0, 0, 255])];
+    let red = render(&asset);
+    assert!(
+        red[0] > red[1] + 20,
+        "diffuseTransmissionColorTexture tinge: {red:?}"
+    );
+    // Cena GPU: slot 17 linear (A), slot 18 sRGB (cor).
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].textures.len(), 19);
+    assert!(scene.materials[0].textures[17]
+        .as_ref()
+        .is_some_and(|t| !t.srgb));
+    assert!(scene.materials[0].textures[18]
+        .as_ref()
+        .is_some_and(|t| t.srgb));
+    // A=0 apaga a transmissão difusa: volta o ambiente cinza.
+    asset.textures[0] = tex(vec![0, 0, 0, 0]);
+    let opaque = render(&asset);
+    assert!(
+        red[0] > opaque[0] + 20 && (i16::from(opaque[0]) - i16::from(opaque[1])).abs() <= 1,
+        "diffuseTransmissionTexture A controla o factor: {opaque:?} vs {red:?}"
+    );
+    // A intermediário reduz proporcionalmente.
+    asset.textures[0] = tex(vec![0, 0, 0, 128]);
+    let half = render(&asset);
+    assert!(
+        red[0] > half[0] + 20 && half[0] > opaque[0] + 20,
+        "A=128 transmite metade: {half:?}"
+    );
+    // Cor sRGB: 128 sRGB vira ~0.216 linear (não 0.5 cru).
+    asset.textures = vec![tex(vec![0, 0, 0, 255]), tex(vec![128, 0, 0, 255])];
+    let srgb_red = render(&asset);
+    assert!(
+        srgb_red[0] > 80 && srgb_red[0] < 160,
+        "cor da textura é sRGB convertida: {srgb_red:?}"
     );
 }

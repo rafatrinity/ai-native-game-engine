@@ -346,6 +346,10 @@ fn textured_quad_asset(
             iridescence_thickness_minimum: 100.0,
             iridescence_thickness_maximum: 400.0,
             iridescence_thickness_texture: None,
+            diffuse_transmission_factor: 0.0,
+            diffuse_transmission_texture: None,
+            diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
+            diffuse_transmission_color_texture: None,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -838,6 +842,97 @@ fn pbr_anisotropy_iridescence_no_lavapipe() -> Result<(), Box<dyn std::error::Er
     assert!(
         tinted_px[0] > tinted_px[1] + 20,
         "thin-film tinge o F0 no Vulkan: {tinted_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_diffuse_transmission_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let _guard = lavapipe_guard();
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-diffuse-transmission-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    // Também prova os 19 slots textura+sampler (bindings 5-42)
+    // acima do default wgpu de 16 por stage.
+    let mut opaque_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
+    opaque_asset.materials[0].specular_factor = 0.0;
+    let opaque = render_meshes_vulkan_pbr(
+        &[draw(&opaque_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    // Luz frontal default: factor 1 apaga o difuso frontal.
+    let mut transmitted_asset = opaque_asset.clone();
+    transmitted_asset.materials[0].diffuse_transmission_factor = 1.0;
+    transmitted_asset.materials[0].diffuse_transmission_color_factor = [1.0, 0.0, 0.0];
+    let transmitted = render_meshes_vulkan_pbr(
+        &[draw(&transmitted_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let opaque_px = pixel(&opaque.frame, 32, 32)?;
+    let transmitted_px = pixel(&transmitted.frame, 32, 32)?;
+    assert!(
+        opaque_px[0] > transmitted_px[0] + 20,
+        "transmissão difusa reduz frontal no Vulkan: {transmitted_px:?} vs {opaque_px:?}"
+    );
+    // Luz de trás: tinge só de vermelho (cor transmitida, sem
+    // baseColor — albedo branco aqui, verde/azul ausentes).
+    let back_light = engine_render::MeshLight {
+        kind: engine_render::MeshLightKind::Directional,
+        position: [0.0, 0.0, -2.0],
+        direction: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let back = render_meshes_vulkan_pbr(
+        &[draw(&transmitted_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let back_px = pixel(&back.frame, 32, 32)?;
+    assert!(
+        back_px[0] > back_px[1] + 20 && back_px[0] > 200,
+        "luz de trás tinge pela diffuseTransmissionColor no Vulkan: {back_px:?}"
+    );
+    // Factor 0 com cor declarada = legado (mesmo pixel do opaco).
+    let mut zero_asset = opaque_asset.clone();
+    zero_asset.materials[0].diffuse_transmission_color_factor = [1.0, 0.0, 0.0];
+    let zero = render_meshes_vulkan_pbr(
+        &[draw(&zero_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let opaque_back = render_meshes_vulkan_pbr(
+        &[draw(&opaque_asset, 0.0)],
+        view(),
+        &[back_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    assert_eq!(
+        pixel(&zero.frame, 32, 32)?,
+        pixel(&opaque_back.frame, 32, 32)?,
+        "factor 0 = legado no Vulkan"
     );
     Ok(())
 }
