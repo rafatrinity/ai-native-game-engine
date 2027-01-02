@@ -4224,3 +4224,29 @@ fn normal_clearcoat_perturba_camada_cpu() {
         "normal clearcoat perturba: {neutral_px:?} vs {tilted_px:?}"
     );
 }
+
+#[test]
+fn clearcoat_f0_independe_do_ior_da_base_cpu() {
+    let render = |ior: f32| {
+        let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+        mat.specular_factor = 0.0;
+        mat.ior = ior;
+        mat.clearcoat_factor = 1.0;
+        mat.clearcoat_roughness_factor = 0.45;
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+
+    let low_base_ior = render(0.0);
+    let high_base_ior = render(2.5);
+    assert_eq!(
+        low_base_ior, high_base_ior,
+        "F0 clearcoat deve permanecer 0.04 independentemente do IOR da base"
+    );
+}
