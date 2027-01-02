@@ -569,6 +569,7 @@ fn pbr_clearcoat_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
     let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
     let mut dark_asset = quad_asset([0.0, 0.0, 0.0, 1.0]);
     dark_asset.materials[0].specular_factor = 0.0;
+    dark_asset.materials[0].ior = 0.0;
     let dark = render_meshes_vulkan_pbr(
         &[draw(&dark_asset, 0.0)],
         view(),
@@ -577,7 +578,6 @@ fn pbr_clearcoat_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
         &fragment_spirv,
     )?;
     let mut coated = dark_asset.clone();
-    coated.materials[0].ior = 0.0;
     coated.materials[0].clearcoat_factor = 1.0;
     coated.materials[0].clearcoat_roughness_factor = 0.5;
     let bright = render_meshes_vulkan_pbr(
@@ -587,11 +587,25 @@ fn pbr_clearcoat_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
         &vertex_spirv,
         &fragment_spirv,
     )?;
+    let mut other_base_ior = coated.clone();
+    other_base_ior.materials[0].ior = 2.5;
+    let other_ior = render_meshes_vulkan_pbr(
+        &[draw(&other_base_ior, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
     let dark_px = pixel(&dark.frame, 32, 32)?;
     let bright_px = pixel(&bright.frame, 32, 32)?;
+    let other_ior_px = pixel(&other_ior.frame, 32, 32)?;
     assert!(
-        bright_px[0] > dark_px[0] + 40,
-        "clearcoat no Vulkan: {bright_px:?} vs {dark_px:?}"
+        bright_px[0] > dark_px[0],
+        "clearcoat deve acrescentar reflexão: {bright_px:?} vs {dark_px:?}"
+    );
+    assert_eq!(
+        bright_px, other_ior_px,
+        "F0 clearcoat no Vulkan independe do IOR da base"
     );
     Ok(())
 }
