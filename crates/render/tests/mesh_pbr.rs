@@ -1895,3 +1895,110 @@ fn skinning_e_animacao_movimentam_frame() {
     };
     assert!(render_meshes_ortho(&[draw], view()).is_err());
 }
+
+#[test]
+fn animacao_rotacao_e_escala_e_invalidos() {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    let node = |mesh, children| Node {
+        name: None,
+        mesh,
+        children,
+        transform: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        skin: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+    };
+    asset.nodes = vec![node(None, vec![1]), node(Some(0), vec![])];
+    asset.scene_roots = vec![0];
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    asset.animations = vec![
+        Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 0,
+                path: AnimationPath::Rotation,
+            }],
+            samplers: vec![AnimationSampler {
+                times: vec![0.0, 1.0],
+                components: 4,
+                interpolation: AnimationInterpolation::Linear,
+                values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, half, half]],
+            }],
+        },
+        Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 0,
+                path: AnimationPath::Scale,
+            }],
+            samplers: vec![AnimationSampler {
+                times: vec![0.0, 1.0],
+                components: 3,
+                interpolation: AnimationInterpolation::Linear,
+                values: vec![[1.0, 1.0, 1.0, 0.0], [0.2, 0.2, 1.0, 0.0]],
+            }],
+        },
+    ];
+    let red = |animation| {
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        out.frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 100)
+            .count()
+    };
+    assert!(red(None) > 0);
+    assert!(
+        red(Some(MeshAnimation {
+            index: 1,
+            time_seconds: 1.0
+        })) * 4
+            < red(None)
+    );
+    // Rotação 90° de quad quadrado: área parecida, frame diferente.
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: Some(MeshAnimation {
+            index: 0,
+            time_seconds: 1.0,
+        }),
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_ok());
+    for bad in [
+        MeshAnimation {
+            index: 9,
+            time_seconds: 0.0,
+        },
+        MeshAnimation {
+            index: 0,
+            time_seconds: -1.0,
+        },
+        MeshAnimation {
+            index: 0,
+            time_seconds: f64::NAN,
+        },
+    ] {
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: Some(bad),
+        };
+        assert!(render_meshes_ortho(&[draw], view()).is_err());
+    }
+}

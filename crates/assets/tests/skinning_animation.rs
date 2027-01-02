@@ -166,3 +166,24 @@ fn skin_animacao_invalidos_reprovam() {
         .map(|a| a.remove("WEIGHTS_0"));
     assert!(import(&doc).is_err());
 }
+
+#[test]
+fn mais_invalidos_de_skin_e_animacao() {
+    let cases: Vec<Box<dyn Fn(&mut Value)>> = vec![
+        Box::new(|d| d["skins"][0]["skeleton"] = json!(9)),
+        Box::new(|d| d["skins"][0]["joints"] = json!([1, 1])),
+        Box::new(|d| d["skins"][0]["inverseBindMatrices"] = json!(0)),
+        Box::new(|d| d["animations"][0]["samplers"][0]["interpolation"] = json!("BOUNCE")),
+        Box::new(|d| d["animations"][0]["channels"][0]["target"]["path"] = json!("rotation")),
+        Box::new(|d| d["animations"][0]["channels"][0]["target"]["node"] = json!(9)),
+        Box::new(|d| d["nodes"][0]["skin"] = json!(9)),
+        Box::new(|d| {
+            d["nodes"][0].as_object_mut().map(|n| n.remove("mesh"));
+        }),
+    ];
+    for mutate in cases {
+        let mut doc = document();
+        mutate(&mut doc);
+        assert!(import(&doc).is_err());
+    }
+}
