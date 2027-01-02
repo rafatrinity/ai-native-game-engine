@@ -171,6 +171,7 @@ fn vertices_resolvidos_e_erros_antes_do_driver() {
         invalid,
         Err(VulkanError::InvalidDimensions { .. })
     ));
+    Ok(())
 }
 
 #[test]
@@ -226,7 +227,10 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
 /// Quad direto (sem importer) com UV/tangentes e os cinco slots de
 /// textura: baseColor 2×1 (vermelho|azul, alpha parametrizado),
 /// metallicRoughness, normal flat, occlusion branca e emissive preta.
-fn textured_quad_asset(alpha_mode: AlphaMode, left_alpha: u8) -> ImportedAsset {
+fn textured_quad_asset(
+    alpha_mode: AlphaMode,
+    left_alpha: u8,
+) -> Result<ImportedAsset, Box<dyn std::error::Error>> {
     let texture = |width: u32, pixels: Vec<u8>| Texture {
         sampler: Sampler {
             mag_filter: FilterMode::Nearest,
@@ -248,7 +252,7 @@ fn textured_quad_asset(alpha_mode: AlphaMode, left_alpha: u8) -> ImportedAsset {
             strength: None,
         })
     };
-    ImportedAsset {
+    Ok(ImportedAsset {
         content_hash: "sha256:00".into(),
         provenance: ArtifactProvenance::new(ArtifactIdentity {
             source: ArtifactInputFile {
@@ -265,8 +269,7 @@ fn textured_quad_asset(alpha_mode: AlphaMode, left_alpha: u8) -> ImportedAsset {
             target: "test".into(),
             options: Default::default(),
             dependencies: vec![],
-        })
-        .expect("proveniência do quad de teste deve ser válida"),
+        })?,
         dependencies: vec![],
         meshes: vec![Mesh {
             name: None,
@@ -317,19 +320,21 @@ fn textured_quad_asset(alpha_mode: AlphaMode, left_alpha: u8) -> ImportedAsset {
         animations: vec![],
         cameras: vec![],
         lights: vec![],
-    }
+    })
 }
 
-fn pixel(frame: &engine_render::Rgba8Frame, x: usize, y: usize) -> [u8; 4] {
+fn pixel(
+    frame: &engine_render::Rgba8Frame,
+    x: usize,
+    y: usize,
+) -> Result<[u8; 4], std::array::TryFromSliceError> {
     let i = ((y * 64) + x) * 4;
-    frame.pixels[i..i + 4]
-        .try_into()
-        .expect("fixture PBR deve ser válido")
+    frame.pixels[i..i + 4].try_into()
 }
 
 #[test]
-fn pbr_erros_antes_do_driver() {
-    let asset = textured_quad_asset(AlphaMode::Opaque, 255);
+fn pbr_erros_antes_do_driver() -> Result<(), Box<dyn std::error::Error>> {
+    let asset = textured_quad_asset(AlphaMode::Opaque, 255)?;
     let bad_spirv =
         render_meshes_vulkan_pbr(&[draw(&asset, 0.0)], view(), &[], &[1, 2, 3], &[0; 4]);
     assert!(matches!(bad_spirv, Err(VulkanError::InvalidSpirv { .. })));
@@ -372,7 +377,7 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
 
     // Textura amostrada por fragmento: mesmo quad, metade esquerda
     // vermelha e direita azul (por vértice seria uma cor só).
-    let mut opaque = textured_quad_asset(AlphaMode::Opaque, 255);
+    let mut opaque = textured_quad_asset(AlphaMode::Opaque, 255)?;
     // A aresta esquerda fica mais distante. No pixel x=33, a
     // interpolação perspectiva correta leva u acima de 0.5 (azul);
     // interpolação affine com W=1 manteria u abaixo de 0.5 (vermelho).
@@ -395,11 +400,11 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
     )?;
     assert_eq!(first.frame, second.frame, "determinismo no mesmo driver");
     assert_eq!(first.triangles_drawn, 2);
-    let left = pixel(&first.frame, 26, 32);
-    let right = pixel(&first.frame, 38, 32);
+    let left = pixel(&first.frame, 26, 32)?;
+    let right = pixel(&first.frame, 38, 32)?;
     assert!(left[0] > left[2], "esquerda vermelha da textura: {left:?}");
     assert!(right[2] > right[0], "direita azul da textura: {right:?}");
-    let perspective_probe = pixel(&first.frame, 33, 32);
+    let perspective_probe = pixel(&first.frame, 33, 32)?;
     assert!(
         perspective_probe[2] > perspective_probe[0],
         "UV precisa de interpolação perspectiva (azul em x=33): {perspective_probe:?}"
@@ -408,7 +413,7 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
 
     // Mask decide por fragmento: metade transparente vira fundo, a
     // outra metade do mesmo quad continua visível.
-    let masked = textured_quad_asset(AlphaMode::Mask, 0);
+    let masked = textured_quad_asset(AlphaMode::Mask, 0)?;
     let masked_draws = [draw(&masked, 0.0)];
     let cut = render_meshes_vulkan_pbr(
         &masked_draws,
@@ -417,8 +422,8 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
         &vertex_spirv,
         &fragment_spirv,
     )?;
-    assert_eq!(pixel(&cut.frame, 26, 32), BACKGROUND_RGBA, "mask recortou");
-    let kept = pixel(&cut.frame, 38, 32);
+    assert_eq!(pixel(&cut.frame, 26, 32)?, BACKGROUND_RGBA, "mask recortou");
+    let kept = pixel(&cut.frame, 38, 32)?;
     assert!(kept[2] > kept[0], "mask manteve o azul: {kept:?}");
     Ok(())
 }
