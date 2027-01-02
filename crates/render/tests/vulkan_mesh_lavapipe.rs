@@ -181,7 +181,7 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
     std::fs::create_dir_all(&work)?;
     let (vertex_spirv, fragment_spirv) = compile_graph_shaders(&work)?;
 
-    let red = quad_asset([1.0, 0.0, 0.0]);
+    let red = quad_asset([1.0, 0.0, 0.0, 1.0]);
     let green = quad_asset([0.0, 1.0, 0.0, 1.0]);
     // Vermelho perto (z=1), verde longe (z=-1): depth decide, não a ordem.
     let draws = [draw(&green, -1.0), draw(&red, 1.0)];
