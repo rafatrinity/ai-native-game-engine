@@ -3225,6 +3225,26 @@ fn camera_gltf_clipping_far_e_vistas_invalidas() {
             camera_position: pos,
             camera_rotation: rot,
         },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: -1.0,
+            ymag: 1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
+        MeshCameraView::Orthographic {
+            width: 32,
+            height: 32,
+            xmag: 1.0,
+            ymag: -1.0,
+            near: 0.0,
+            far: 100.0,
+            camera_position: pos,
+            camera_rotation: rot,
+        },
     ] {
         assert!(render_meshes_camera_view(&[draw], view, &[]).is_err());
     }
