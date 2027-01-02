@@ -50,6 +50,7 @@ use engine_assets::{AlphaMode, FilterMode, WrapMode};
 use crate::mesh::{
     build_mesh_pbr_scene_perspective, build_mesh_vertices_perspective, MeshDraw, MeshLight,
     MeshLightKind, MeshPbrMaterial, MeshPbrScene, MeshPerspectiveView, MeshRender, MeshVertex,
+    MESH_SHADOW_RESOLUTION,
 };
 use crate::raster::{
     OrthoView, SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
@@ -2516,11 +2517,8 @@ struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tange
 
 bool shadowOccluded(int shadowIndex, float3 fragment)
 {
-    // Defense in depth: validate both the shadow-parameter layer and
-    // the exact linear-buffer range before any StructuredBuffer read.
-    if (shadowIndex < 0 || shadowIndex >= int(sceneParams.counts.y)) {
-        return false;
-    }
+    // The Rust entry point validates every light index and exact layer
+    // length before creating GPU buffers; no shader-side silent fallback.
     Shadow shadow = shadows[shadowIndex];
     float3 rel = fragment - shadow.originPad.xyz;
     float t = dot(rel, shadow.forwardTanHalf.xyz);
@@ -2539,13 +2537,7 @@ bool shadowOccluded(int shadowIndex, float3 fragment)
     if (texel.x < 0.0 || texel.x >= 256.0 || texel.y < 0.0 || texel.y >= 256.0) {
         return false;
     }
-    int texelIndex = int(texel.y) * 256 + int(texel.x);
-    int baseIndex = shadowIndex * 65536;
-    int linearIndex = baseIndex + texelIndex;
-    if (texelIndex < 0 || baseIndex < 0 || linearIndex < baseIndex
-        || linearIndex >= int(sceneParams.counts.z)) {
-        return false;
-    }
+    int linearIndex = shadowIndex * 65536 + int(texel.y) * 256 + int(texel.x);
     float stored = shadowMaps[linearIndex];
     if (shadow.upPerspective.w > 0.5) {
         return stored == stored && abs(stored) <= 3.4028234e38
@@ -2622,9 +2614,7 @@ float4 main(FSIn input) : SV_Target
     for (int i = 0; i < lightCount; i++) {
         Light light = lights[i];
         int shadowIndex = int(light.cosInnerShadow.y);
-        bool active = !(shadowIndex >= 0
-            && shadowIndex < int(sceneParams.counts.y)
-            && shadowOccluded(shadowIndex, input.cameraPos));
+        bool active = shadowIndex < 0 || !shadowOccluded(shadowIndex, input.cameraPos);
         float kind = light.positionKind.w;
         float3 toLight = -light.directionRange.xyz;
         float attenuation = 1.0;
@@ -2726,6 +2716,7 @@ pub fn render_meshes_vulkan_pbr(
     let fragment_words = spirv_words(fragment_spirv, "fragment")?;
     let scene = build_mesh_pbr_scene_perspective(draws, view, lights)
         .map_err(|e| VulkanError::InvalidMesh(e.to_string()))?;
+    validate_pbr_shadow_inputs(&scene)?;
     let triangles = scene.triangles;
     let warnings = scene.warnings.clone();
     let frame = run_with_device(|device, queue| {
@@ -3253,6 +3244,44 @@ fn pbr_vertex_buffer(
         &f32_bytes(&vertex_values),
         wgpu::BufferUsages::VERTEX,
     )
+}
+
+/// Valida a integridade estrutural dos índices e camadas de shadow map
+/// antes do upload. O shader não tenta recuperar índices inválidos: a
+/// entrada é rejeitada aqui, evitando fallback silencioso para "sem sombra".
+fn validate_pbr_shadow_inputs(scene: &MeshPbrScene) -> Result<(), VulkanError> {
+    let layer_len = MESH_SHADOW_RESOLUTION
+        .checked_mul(MESH_SHADOW_RESOLUTION)
+        .ok_or_else(|| VulkanError::InvalidMesh("dimensão de shadow map excedeu usize".into()))?;
+    let total_len = scene
+        .shadows
+        .len()
+        .checked_mul(layer_len)
+        .ok_or_else(|| VulkanError::InvalidMesh("buffer de shadow maps excedeu usize".into()))?;
+    if total_len > i32::MAX as usize {
+        return Err(VulkanError::InvalidMesh(
+            "buffer de shadow maps excede o índice máximo do shader".into(),
+        ));
+    }
+    for (index, shadow) in scene.shadows.iter().enumerate() {
+        if shadow.depth.len() != layer_len {
+            return Err(VulkanError::InvalidMesh(format!(
+                "shadow map {index} tem {} texels; esperado {layer_len}",
+                shadow.depth.len()
+            )));
+        }
+    }
+    for (index, light) in scene.lights.iter().enumerate() {
+        if let Some(shadow_index) = light.shadow_index {
+            if shadow_index >= scene.shadows.len() {
+                return Err(VulkanError::InvalidMesh(format!(
+                    "luz {index} referencia shadow map {shadow_index}, mas há {} camadas",
+                    scene.shadows.len()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Executor Vulkan do PBR por fragmento: um descriptor set (cena +
