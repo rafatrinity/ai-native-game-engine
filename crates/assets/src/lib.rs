@@ -20,14 +20,15 @@
 //! Fatia 2 da #12: imagens KTX2 (`image/ktx2` ou URI `.ktx2`) são
 //! validadas como contêiner e expostas em
 //! [`ImportedAsset::ktx2_textures`], com plano de transcodificação por
-//! suporte real do dispositivo em [`ktx2`]. Fora do escopo (explícito,
-//! nunca silencioso): decodificação Basis em si (PNG e JPEG são
+//! suporte real do dispositivo em [`ktx2`]. PNG e JPEG são
 //! decodificados para RGBA8 com tetos de pixels conferidos no header
-//! antes de alocar — fatia 2 da #135 e fatia 10 da #151; KTX2 segue
-//! plano de transcodificação), animação/skinning
-//! (referências são
-//! validadas, dados não são importados), primitivas não triangulares,
-//! accessors sparse e qualquer `extensionsRequired`.
+//! antes de alocar (fatia 2 da #135 e fatia 10 da #151; KTX2 segue
+//! plano de transcodificação). Skinning e animação TRS são importados
+//! na fatia 12 da #155.
+//!
+//! Fora do escopo (explícito, nunca silencioso): decodificação Basis
+//! em si, morph/`weights` (reprova explicitamente), primitivas não
+//! triangulares, accessors sparse e qualquer `extensionsRequired`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,7 +47,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 6;
+pub const IMPORTER_VERSION: u32 = 7;
 /// Teto de bytes da fonte (`.gltf`/`.glb`) aceita nesta fatia.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// Teto de bytes somados dos buffers resolvidos.
@@ -237,6 +238,12 @@ pub struct Primitive {
     pub indices: Vec<u32>,
     /// Índice em [`ImportedAsset::materials`], se a primitiva declara material.
     pub material: Option<usize>,
+    /// `JOINTS_0`: índices na lista de juntas da skin do nó.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints: Option<Vec<[u16; 4]>>,
+    /// `WEIGHTS_0`: pesos correspondentes (soma ~1 por vértice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<[f32; 4]>>,
 }
 
 /// Malha importada (`meshes[]` do documento, na ordem declarada).
@@ -260,6 +267,101 @@ pub struct Node {
     pub children: Vec<usize>,
     /// Transform local: linhas `[a b c tx]`, `[d e f ty]`, `[g h i tz]`.
     pub transform: [[f64; 4]; 3],
+    /// Índice em [`ImportedAsset::skins`], se o nó é skinned mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<usize>,
+    /// TRS local materializado (defaults glTF); base da animação.
+    #[serde(default)]
+    pub translation: [f64; 3],
+    /// Quaternion local `[x,y,z,w]` materializado.
+    #[serde(default = "default_rotation")]
+    pub rotation: [f64; 4],
+    /// Escala local materializada.
+    #[serde(default = "default_scale")]
+    pub scale: [f64; 3],
+    /// `true` se o transform veio de `matrix` (animação TRS não se aplica).
+    #[serde(default)]
+    pub has_matrix: bool,
+}
+
+fn default_rotation() -> [f64; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+fn default_scale() -> [f64; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+/// Skin importada (`skins[]`): juntas são nós; inverse bind na mesma ordem.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Skin {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// Nós-junta, na ordem declarada (índices de `JOINTS_0` apontam aqui).
+    pub joints: Vec<usize>,
+    /// Matrizes inverse-bind afins 3x4 (identidade se ausentes no glTF).
+    pub inverse_bind_matrices: Vec<[[f64; 4]; 3]>,
+    /// Nó skeleton declarado, se houver.
+    pub skeleton: Option<usize>,
+}
+
+/// Interpolação de sampler de animação glTF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationInterpolation {
+    /// Mantém keyframe anterior.
+    Step,
+    /// Interpola (slerp em rotação).
+    Linear,
+    /// Hermite com tangentes.
+    CubicSpline,
+}
+
+/// Propriedade animada de um nó (morph `weights` fora desta fatia).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationPath {
+    /// Translação do nó.
+    Translation,
+    /// Rotação quaternion do nó.
+    Rotation,
+    /// Escala do nó.
+    Scale,
+}
+
+/// Sampler: tempos crescentes e valores (VEC3 ou VEC4 no 4º componente).
+/// Cubic spline guarda [in-tangent, valor, out-tangent] por keyframe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnimationSampler {
+    /// Tempos em segundos, estritamente crescentes.
+    pub times: Vec<f32>,
+    /// Valores por keyframe (3x em cubic spline).
+    pub values: Vec<[f32; 4]>,
+    /// Componentes úteis por valor (3 ou 4).
+    pub components: usize,
+    /// Interpolação declarada.
+    pub interpolation: AnimationInterpolation,
+}
+
+/// Canal: sampler aplicado a uma propriedade de um nó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnimationChannel {
+    /// Índice do sampler na animação.
+    pub sampler: usize,
+    /// Nó alvo.
+    pub node: usize,
+    /// Propriedade alvo.
+    pub path: AnimationPath,
+}
+
+/// Animação importada (`animations[]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Animation {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// Canais na ordem declarada.
+    pub channels: Vec<AnimationChannel>,
+    /// Samplers na ordem declarada.
+    pub samplers: Vec<AnimationSampler>,
 }
 
 /// Dependência externa resolvida (buffer `.bin` ou imagem), endereçada
@@ -305,6 +407,12 @@ pub struct ImportedAsset {
     /// `nodes`/`scenes`: render legado desenha todas as meshes.
     #[serde(default)]
     pub scene_roots: Vec<usize>,
+    /// Skins na ordem de `skins[]` (fatia 12 da #155).
+    #[serde(default)]
+    pub skins: Vec<Skin>,
+    /// Animações na ordem de `animations[]` (fatia 12 da #155).
+    #[serde(default)]
+    pub animations: Vec<Animation>,
 }
 
 /// Importador glTF com a identidade de toolchain/target exigida pelo
@@ -417,6 +525,9 @@ impl GltfImporter {
         let textures = decode_textures(&prepared)?;
         let meshes = decode_meshes(&prepared)?;
         let (nodes, scene_roots) = decode_nodes(&prepared.document);
+        let skins = decode_skins(&prepared)?;
+        let animations = decode_animations(&prepared)?;
+        validate_skinning(&prepared, &meshes, &nodes, &skins)?;
         Ok(ImportedAsset {
             content_hash: prepared.content_hash,
             provenance: prepared.provenance,
@@ -427,6 +538,8 @@ impl GltfImporter {
             textures,
             nodes,
             scene_roots,
+            skins,
+            animations,
         })
     }
 }
@@ -1396,6 +1509,14 @@ fn decode_nodes(document: &Value) -> (Vec<Node>, Vec<usize>) {
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
             ]),
+            skin: node
+                .get("skin")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok()),
+            translation: number_array::<3>(node.get("translation")).unwrap_or([0.0; 3]),
+            rotation: number_array::<4>(node.get("rotation")).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            scale: number_array::<3>(node.get("scale")).unwrap_or([1.0; 3]),
+            has_matrix: node.get("matrix").is_some(),
         })
         .collect();
     let scene_index = document
@@ -3212,6 +3333,7 @@ fn decode_primitive(
         ));
     }
 
+    let (joints, weights) = decode_skin_attributes(prepared, primitive, pointer, positions.len())?;
     Ok(Primitive {
         positions,
         normals,
@@ -3222,7 +3344,583 @@ fn decode_primitive(
             .get("material")
             .and_then(Value::as_u64)
             .and_then(|i| usize::try_from(i).ok()),
+        joints,
+        weights,
     })
+}
+
+type SkinAttributes = (Option<Vec<[u16; 4]>>, Option<Vec<[f32; 4]>>);
+
+fn decode_skin_attributes(
+    prepared: &Prepared,
+    primitive: &Value,
+    pointer: &str,
+    vertex_count: usize,
+) -> Result<SkinAttributes, Vec<Diagnostic>> {
+    let invalid = |at: String, message: String| {
+        vec![diag(
+            "ASSET_INVALID_GEOMETRY",
+            &prepared.source_path,
+            Some(at),
+            message,
+            None,
+        )]
+    };
+    // Esta fatia suporta apenas o primeiro conjunto de influências. Não
+    // ignorar conjuntos adicionais: isso descartaria pesos/juntas válidos
+    // e produziria uma pose visualmente incorreta sem erro.
+    if let Some(attributes) = primitive.get("attributes").and_then(Value::as_object) {
+        if let Some(name) = attributes.keys().find(|name| {
+            (name.starts_with("JOINTS_") || name.starts_with("WEIGHTS_"))
+                && name.as_str() != "JOINTS_0"
+                && name.as_str() != "WEIGHTS_0"
+        }) {
+            return Err(invalid(
+                format!("{pointer}/attributes/{name}"),
+                format!("{name} não é suportado; apenas JOINTS_0/WEIGHTS_0 são aceitos"),
+            ));
+        }
+    }
+    let joints_accessor = attribute_accessor(primitive, "JOINTS_0");
+    let weights_accessor = attribute_accessor(primitive, "WEIGHTS_0");
+    if joints_accessor.is_none() && weights_accessor.is_none() {
+        return Ok((None, None));
+    }
+    let (Some(joints_accessor), Some(weights_accessor)) = (joints_accessor, weights_accessor)
+    else {
+        return Err(invalid(
+            format!("{pointer}/attributes"),
+            "JOINTS_0 e WEIGHTS_0 devem vir juntos".into(),
+        ));
+    };
+    if !matches!(
+        accessor_shape(prepared, joints_accessor),
+        Some(("VEC4", 5121 | 5123, false))
+    ) {
+        return Err(invalid(
+            format!("{pointer}/attributes/JOINTS_0"),
+            "JOINTS_0 deve ser VEC4 ubyte/ushort".into(),
+        ));
+    }
+    if !matches!(
+        accessor_shape(prepared, weights_accessor),
+        Some(("VEC4", 5126, false) | ("VEC4", 5121 | 5123, true))
+    ) {
+        return Err(invalid(
+            format!("{pointer}/attributes/WEIGHTS_0"),
+            "WEIGHTS_0 deve ser VEC4 float ou ubyte/ushort normalized".into(),
+        ));
+    }
+    let raw_joints = read_accessor_f32(
+        prepared,
+        joints_accessor,
+        &format!("{pointer}/attributes/JOINTS_0"),
+    )?;
+    let raw_weights = read_accessor_f32(
+        prepared,
+        weights_accessor,
+        &format!("{pointer}/attributes/WEIGHTS_0"),
+    )?;
+    if raw_joints.len() != vertex_count || raw_weights.len() != vertex_count {
+        return Err(invalid(
+            format!("{pointer}/attributes"),
+            "JOINTS_0/WEIGHTS_0 devem ter a contagem de POSITION".into(),
+        ));
+    }
+    let mut joints = Vec::with_capacity(vertex_count);
+    for value in &raw_joints {
+        let mut joint = [0u16; 4];
+        for (i, component) in value.iter().enumerate() {
+            if !component.is_finite()
+                || *component < 0.0
+                || *component > f32::from(u16::MAX)
+                || component.fract() != 0.0
+            {
+                return Err(invalid(
+                    format!("{pointer}/attributes/JOINTS_0"),
+                    "índice de junta inválido".into(),
+                ));
+            }
+            joint[i] = *component as u16;
+        }
+        joints.push(joint);
+    }
+    let mut weights = Vec::with_capacity(vertex_count);
+    for value in &raw_weights {
+        let weight = [value[0], value[1], value[2], value[3]];
+        let sum: f32 = weight.iter().sum();
+        if !weight.iter().all(|w| w.is_finite() && *w >= 0.0) || !(0.99..=1.01).contains(&sum) {
+            return Err(invalid(
+                format!("{pointer}/attributes/WEIGHTS_0"),
+                format!("pesos devem ser finitos, não-negativos e somar ~1 (soma {sum})"),
+            ));
+        }
+        weights.push(weight);
+    }
+    Ok((Some(joints), Some(weights)))
+}
+
+fn decode_skins(prepared: &Prepared) -> Result<Vec<Skin>, Vec<Diagnostic>> {
+    let invalid = |at: String, message: String| {
+        vec![diag(
+            "ASSET_INVALID_SKIN",
+            &prepared.source_path,
+            Some(at),
+            message,
+            None,
+        )]
+    };
+    let Some(declared) = as_array(&prepared.document, "skins") else {
+        return Ok(Vec::new());
+    };
+    let nodes_len = as_array(&prepared.document, "nodes").map_or(0, Vec::len);
+    let mut skins = Vec::new();
+    for (index, skin) in declared.iter().enumerate() {
+        let pointer = format!("/skins/{index}");
+        let joints: Vec<usize> = skin
+            .get("joints")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid(format!("{pointer}/joints"), "skin sem joints[]".into()))?
+            .iter()
+            .map(|j| j.as_u64().and_then(|i| usize::try_from(i).ok()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                invalid(
+                    format!("{pointer}/joints"),
+                    "junta não é índice válido".into(),
+                )
+            })?;
+        if joints.is_empty() || joints.iter().any(|j| *j >= nodes_len) {
+            return Err(invalid(
+                format!("{pointer}/joints"),
+                "joints vazio ou fora de nodes[]".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        if joints.iter().any(|j| !seen.insert(*j)) {
+            return Err(invalid(
+                format!("{pointer}/joints"),
+                "junta duplicada na skin".into(),
+            ));
+        }
+        let skeleton = match skin.get("skeleton") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| *i < nodes_len)
+                    .ok_or_else(|| {
+                        invalid(
+                            format!("{pointer}/skeleton"),
+                            "skeleton fora de nodes[]".into(),
+                        )
+                    })?,
+            ),
+        };
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let inverse_bind_matrices = match skin.get("inverseBindMatrices") {
+            None => vec![identity; joints.len()],
+            Some(v) => {
+                let accessor = v
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| {
+                        invalid(
+                            format!("{pointer}/inverseBindMatrices"),
+                            "accessor inválido".into(),
+                        )
+                    })?;
+                if !matches!(
+                    accessor_shape(prepared, accessor),
+                    Some(("MAT4", 5126, false))
+                ) {
+                    return Err(invalid(
+                        format!("{pointer}/inverseBindMatrices"),
+                        "inverseBindMatrices deve ser MAT4 float".into(),
+                    ));
+                }
+                let raw = read_accessor_f32(
+                    prepared,
+                    accessor,
+                    &format!("{pointer}/inverseBindMatrices"),
+                )?;
+                if raw.len() != joints.len() {
+                    return Err(invalid(
+                        format!("{pointer}/inverseBindMatrices"),
+                        "contagem deve igualar joints[]".into(),
+                    ));
+                }
+                let mut matrices = Vec::new();
+                for m in &raw {
+                    if !m.iter().all(|c| c.is_finite())
+                        || m[3] != 0.0
+                        || m[7] != 0.0
+                        || m[11] != 0.0
+                        || m[15] != 1.0
+                    {
+                        return Err(invalid(
+                            format!("{pointer}/inverseBindMatrices"),
+                            "matriz não-afim ou não-finita".into(),
+                        ));
+                    }
+                    let matrix = [
+                        [
+                            f64::from(m[0]),
+                            f64::from(m[4]),
+                            f64::from(m[8]),
+                            f64::from(m[12]),
+                        ],
+                        [
+                            f64::from(m[1]),
+                            f64::from(m[5]),
+                            f64::from(m[9]),
+                            f64::from(m[13]),
+                        ],
+                        [
+                            f64::from(m[2]),
+                            f64::from(m[6]),
+                            f64::from(m[10]),
+                            f64::from(m[14]),
+                        ],
+                    ];
+                    let determinant = matrix[0][0]
+                        * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+                        - matrix[0][1]
+                            * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+                        + matrix[0][2]
+                            * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+                    if !determinant.is_finite() || determinant <= 0.0 {
+                        return Err(invalid(
+                            format!("{pointer}/inverseBindMatrices"),
+                            "inverse bind singular ou com determinante <= 0".into(),
+                        ));
+                    }
+                    matrices.push(matrix);
+                }
+                matrices
+            }
+        };
+        skins.push(Skin {
+            name: skin.get("name").and_then(Value::as_str).map(str::to_string),
+            joints,
+            inverse_bind_matrices,
+            skeleton,
+        });
+    }
+    Ok(skins)
+}
+
+fn validate_skinning(
+    prepared: &Prepared,
+    meshes: &[Mesh],
+    nodes: &[Node],
+    skins: &[Skin],
+) -> Result<(), Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let Some(skin_index) = node.skin else {
+            if let Some(mesh) = node.mesh.and_then(|m| meshes.get(m)) {
+                if mesh
+                    .primitives
+                    .iter()
+                    .any(|prim| prim.joints.is_some() || prim.weights.is_some())
+                {
+                    diagnostics.push(diag(
+                        "ASSET_INVALID_SKIN",
+                        &prepared.source_path,
+                        Some(format!("/nodes/{index}/skin")),
+                        "nó referencia mesh com JOINTS_0/WEIGHTS_0 mas não declara skin".into(),
+                        None,
+                    ));
+                }
+            }
+            continue;
+        };
+        let Some(skin) = skins.get(skin_index) else {
+            diagnostics.push(diag(
+                "ASSET_INVALID_SKIN",
+                &prepared.source_path,
+                Some(format!("/nodes/{index}/skin")),
+                "skin fora de skins[]".into(),
+                None,
+            ));
+            continue;
+        };
+        let Some(mesh) = node.mesh.and_then(|m| meshes.get(m)) else {
+            diagnostics.push(diag(
+                "ASSET_INVALID_SKIN",
+                &prepared.source_path,
+                Some(format!("/nodes/{index}")),
+                "nó com skin sem mesh".into(),
+                None,
+            ));
+            continue;
+        };
+        for prim in &mesh.primitives {
+            match &prim.joints {
+                None => diagnostics.push(diag(
+                    "ASSET_INVALID_SKIN",
+                    &prepared.source_path,
+                    Some(format!("/nodes/{index}/skin")),
+                    "mesh skinned sem JOINTS_0/WEIGHTS_0".into(),
+                    None,
+                )),
+                Some(joints)
+                    if joints
+                        .iter()
+                        .flatten()
+                        .any(|j| usize::from(*j) >= skin.joints.len()) =>
+                {
+                    diagnostics.push(diag(
+                        "ASSET_INVALID_SKIN",
+                        &prepared.source_path,
+                        Some(format!("/nodes/{index}/skin")),
+                        "JOINTS_0 fora das juntas da skin".into(),
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        sort_diagnostics(&mut diagnostics);
+        Err(diagnostics)
+    }
+}
+
+fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnostic>> {
+    let invalid = |at: String, message: String| {
+        vec![diag(
+            "ASSET_INVALID_ANIMATION",
+            &prepared.source_path,
+            Some(at),
+            message,
+            None,
+        )]
+    };
+    let Some(declared) = as_array(&prepared.document, "animations") else {
+        return Ok(Vec::new());
+    };
+    let nodes = as_array(&prepared.document, "nodes")
+        .cloned()
+        .unwrap_or_default();
+    let mut animations = Vec::new();
+    for (index, animation) in declared.iter().enumerate() {
+        let pointer = format!("/animations/{index}");
+        let declared_channels = animation
+            .get("channels")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                invalid(
+                    format!("{pointer}/channels"),
+                    "animação sem channels[]".into(),
+                )
+            })?;
+        let declared_samplers = animation
+            .get("samplers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                invalid(
+                    format!("{pointer}/samplers"),
+                    "animação sem samplers[]".into(),
+                )
+            })?;
+        if declared_channels.is_empty() || declared_samplers.is_empty() {
+            return Err(invalid(pointer.clone(), "channels/samplers vazios".into()));
+        }
+        let mut channels = Vec::new();
+        // glTF exige no máximo um canal por par (node, path) em cada animação.
+        let mut channel_targets: Vec<(usize, AnimationPath)> = Vec::new();
+        let mut sampler_components: Vec<Option<usize>> = vec![None; declared_samplers.len()];
+        for (ci, channel) in declared_channels.iter().enumerate() {
+            let cp = format!("{pointer}/channels/{ci}");
+            let sampler = channel
+                .get("sampler")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|i| *i < declared_samplers.len())
+                .ok_or_else(|| {
+                    invalid(format!("{cp}/sampler"), "sampler fora da animação".into())
+                })?;
+            let target = channel
+                .get("target")
+                .ok_or_else(|| invalid(format!("{cp}/target"), "canal sem target".into()))?;
+            let path_name = target.get("path").and_then(Value::as_str).unwrap_or("");
+            let (path, components) = match path_name {
+                "translation" => (AnimationPath::Translation, 3),
+                "rotation" => (AnimationPath::Rotation, 4),
+                "scale" => (AnimationPath::Scale, 3),
+                "weights" => {
+                    return Err(invalid(
+                        format!("{cp}/target/path"),
+                        "canal weights (morph) não suportado nesta fatia".into(),
+                    ))
+                }
+                _ => {
+                    return Err(invalid(
+                        format!("{cp}/target/path"),
+                        format!("path de animação desconhecido: {path_name}"),
+                    ))
+                }
+            };
+            let node = target
+                .get("node")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|i| *i < nodes.len())
+                .ok_or_else(|| {
+                    invalid(
+                        format!("{cp}/target/node"),
+                        "nó alvo ausente/fora de nodes[]".into(),
+                    )
+                })?;
+            if channel_targets.contains(&(node, path)) {
+                return Err(invalid(
+                    format!("{cp}/target"),
+                    "canal duplicado para o mesmo nó e path na animação".into(),
+                ));
+            }
+            channel_targets.push((node, path));
+            if nodes[node].get("matrix").is_some() {
+                return Err(invalid(
+                    format!("{cp}/target/node"),
+                    "animação TRS em nó com matrix".into(),
+                ));
+            }
+            match sampler_components[sampler] {
+                None => sampler_components[sampler] = Some(components),
+                Some(existing) if existing != components => {
+                    return Err(invalid(
+                        format!("{cp}/sampler"),
+                        "sampler compartilhado entre paths incompatíveis".into(),
+                    ));
+                }
+                _ => {}
+            }
+            channels.push(AnimationChannel {
+                sampler,
+                node,
+                path,
+            });
+        }
+        let mut samplers = Vec::new();
+        for (si, sampler) in declared_samplers.iter().enumerate() {
+            let sp = format!("{pointer}/samplers/{si}");
+            let components = sampler_components[si]
+                .ok_or_else(|| invalid(sp.clone(), "sampler sem canal".into()))?;
+            let interpolation = match sampler
+                .get("interpolation")
+                .and_then(Value::as_str)
+                .unwrap_or("LINEAR")
+            {
+                "STEP" => AnimationInterpolation::Step,
+                "LINEAR" => AnimationInterpolation::Linear,
+                "CUBICSPLINE" => AnimationInterpolation::CubicSpline,
+                other => {
+                    return Err(invalid(
+                        format!("{sp}/interpolation"),
+                        format!("interpolação desconhecida: {other}"),
+                    ))
+                }
+            };
+            let input = sampler
+                .get("input")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| invalid(format!("{sp}/input"), "input ausente".into()))?;
+            let output = sampler
+                .get("output")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| invalid(format!("{sp}/output"), "output ausente".into()))?;
+            if !matches!(
+                accessor_shape(prepared, input),
+                Some(("SCALAR", 5126, false))
+            ) {
+                return Err(invalid(
+                    format!("{sp}/input"),
+                    "input deve ser SCALAR float".into(),
+                ));
+            }
+            let expected_type = if components == 3 { "VEC3" } else { "VEC4" };
+            if accessor_shape(prepared, output).map(|shape| (shape.0, shape.1, shape.2))
+                != Some((expected_type, 5126, false))
+            {
+                return Err(invalid(
+                    format!("{sp}/output"),
+                    format!("output deve ser {expected_type} float"),
+                ));
+            }
+            let raw_times = read_accessor_f32(prepared, input, &format!("{sp}/input"))?;
+            let times: Vec<f32> = raw_times.iter().map(|v| v[0]).collect();
+            if times.is_empty()
+                || times.iter().any(|t| !t.is_finite() || *t < 0.0)
+                || times.windows(2).any(|w| w[1] <= w[0])
+            {
+                return Err(invalid(
+                    format!("{sp}/input"),
+                    "tempos devem ser finitos, >= 0 e estritamente crescentes".into(),
+                ));
+            }
+            let raw_values = read_accessor_f32(prepared, output, &format!("{sp}/output"))?;
+            let expected = if interpolation == AnimationInterpolation::CubicSpline {
+                times.len() * 3
+            } else {
+                times.len()
+            };
+            if raw_values.len() != expected {
+                return Err(invalid(
+                    format!("{sp}/output"),
+                    format!(
+                        "output com {} valores, esperado {expected}",
+                        raw_values.len()
+                    ),
+                ));
+            }
+            let mut values = Vec::new();
+            for (vi, value) in raw_values.iter().enumerate() {
+                if !value.iter().all(|c| c.is_finite()) {
+                    return Err(invalid(format!("{sp}/output"), "valor não-finito".into()));
+                }
+                let mut out = [0.0f32; 4];
+                out[..components].copy_from_slice(&value[..components]);
+                // Quaternion de keyframe (não tangente cubic) deve ser ~unitário.
+                let is_key = interpolation != AnimationInterpolation::CubicSpline || vi % 3 == 1;
+                if components == 4 && is_key {
+                    let len = out.iter().map(|c| c * c).sum::<f32>().sqrt();
+                    if !(0.99..=1.01).contains(&len) {
+                        return Err(invalid(
+                            format!("{sp}/output"),
+                            "quaternion de rotação não-unitário".into(),
+                        ));
+                    }
+                }
+                values.push(out);
+            }
+            samplers.push(AnimationSampler {
+                times,
+                values,
+                components,
+                interpolation,
+            });
+        }
+        animations.push(Animation {
+            name: animation
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            channels,
+            samplers,
+        });
+    }
+    Ok(animations)
 }
 
 /// Conjunto de URIs externas declaradas (buffers + imagens), para quem

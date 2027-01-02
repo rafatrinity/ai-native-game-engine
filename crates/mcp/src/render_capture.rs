@@ -1629,6 +1629,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                     .map(|spec| MeshDraw {
                         asset: &imported[&spec.path],
                         transform: spec.transform,
+                        animation: None,
                     })
                     .collect();
                 let projection = camera_component
@@ -2333,6 +2334,31 @@ mod tests {
         .is_ok());
     }
 
+    fn write_skinned_quad_mesh(fixture: &Fixture) {
+        write_quad_mesh(fixture);
+        let mut bin = fs::read(fixture.root.join("assets/hero.bin")).unwrap_or_default();
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        bin.extend_from_slice(&[0u8; 16]);
+        for _ in 0..4 {
+            for component in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        for component in [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ] {
+            bin.extend_from_slice(&component.to_le_bytes());
+        }
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],"nodes":[{{"mesh":0,"skin":0}},{{"translation":[0.75,0.0,0.0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":3,"WEIGHTS_0":4}},"indices":2,"material":0}}]}}],"skins":[{{"joints":[1],"skeleton":1,"inverseBindMatrices":5}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.0,0.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":12}},{{"buffer":0,"byteOffset":108,"byteLength":16}},{{"buffer":0,"byteOffset":124,"byteLength":64}},{{"buffer":0,"byteOffset":188,"byteLength":64}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}},{{"bufferView":3,"componentType":5121,"count":4,"type":"VEC4"}},{{"bufferView":4,"componentType":5126,"count":4,"type":"VEC4"}},{{"bufferView":5,"componentType":5126,"count":1,"type":"MAT4"}}]}}"#,
+            bin.len()
+        );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.bin"), bin).is_ok());
+    }
+
     #[test]
     fn mesh_renderer_color_draws_gltf_deterministically() {
         // Fatia 5 da #141: color é o frame PBR da malha real.
@@ -2392,6 +2418,33 @@ mod tests {
         assert!(
             px[0] > 100 && px[0] > px[1],
             "quad vermelho no extremo vertical após rotação+escala: {px:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_skinning_rest_pose_transforms_capture() {
+        let fixture = Fixture::new();
+        write_skinned_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+        let second = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(first["images"][0]["sha256"], second["images"][0]["sha256"]);
+        let path = first["images"][0]["path"].as_str().unwrap_or_default();
+        let bytes = fs::read(fixture.root.join(path)).unwrap_or_default();
+        let frame = engine_render::decode_png(&bytes).unwrap_or_else(|_| std::process::abort());
+        assert_eq!((frame.width, frame.height), (128, 96));
+        let center = ((48 * 128) + 64) * 4;
+        assert_eq!(
+            &frame.pixels[center..center + 4],
+            &[16, 24, 40, 255],
+            "centro livre: skinning deslocou o quad"
+        );
+        let skinned = ((48 * 128) + 100) * 4;
+        let px = &frame.pixels[skinned..skinned + 4];
+        assert!(
+            px[0] > 100 && px[0] > px[1],
+            "quad vermelho deslocado pela junta: {px:?}"
         );
     }
 

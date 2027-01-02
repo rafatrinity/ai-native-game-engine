@@ -27,8 +27,8 @@
 use std::rc::Rc;
 
 use engine_assets::{
-    AlphaMode, DecodedImage, FilterMode, ImportedAsset, PbrMaterial, Sampler, TextureImage,
-    TextureRef, WrapMode,
+    AlphaMode, AnimationInterpolation, AnimationPath, DecodedImage, FilterMode, ImportedAsset,
+    PbrMaterial, Sampler, TextureImage, TextureRef, WrapMode,
 };
 use engine_scene::AffineTransform;
 
@@ -118,6 +118,16 @@ pub struct MeshLight {
 /// Teto de luzes por frame CPU.
 pub const MAX_MESH_LIGHTS: usize = 64;
 
+/// Animação selecionada para um draw: índice em `asset.animations`
+/// e tempo em segundos (clampado ao intervalo dos samplers).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshAnimation {
+    /// Índice da animação no asset.
+    pub index: usize,
+    /// Tempo em segundos, finito e >= 0.
+    pub time_seconds: f64,
+}
+
 /// Uma malha importada posicionada pelo transform da entidade.
 #[derive(Debug, Clone, Copy)]
 pub struct MeshDraw<'a> {
@@ -125,6 +135,8 @@ pub struct MeshDraw<'a> {
     pub asset: &'a ImportedAsset,
     /// Transform afim de mundo da entidade (hierarquia composta).
     pub transform: AffineTransform,
+    /// Animação aplicada à hierarquia/skinning; `None` = pose de repouso.
+    pub animation: Option<MeshAnimation>,
 }
 
 /// Frame produzido + contagem e warnings explícitos.
@@ -232,14 +244,173 @@ fn to_camera(camera_position: V3, inv_rotation: [f64; 4], p: V3) -> V3 {
     rotate(inv_rotation, sub(p, camera_position))
 }
 
-/// Instâncias (mesh, transform de mundo) do draw: sem nós, legado
-/// (todas as meshes); com nós, só alcançáveis das raízes da cena,
-/// transform da entidade composto com a cadeia. Grafo inválido
-/// (referência, pai duplicado, ciclo, transform) reprova.
-fn resolve_instances(
-    index: usize,
-    draw: &MeshDraw<'_>,
-) -> Result<Vec<(usize, AffineTransform)>, MeshRenderError> {
+/// Instância resolvida: mesh + transform de mundo + matrizes de junta
+/// (vazias sem skin).
+struct Instance {
+    mesh: usize,
+    transform: AffineTransform,
+    joint_matrices: Vec<AffineTransform>,
+}
+
+fn trs_affine(
+    translation: [f64; 3],
+    rotation: [f64; 4],
+    scale: [f64; 3],
+) -> Option<AffineTransform> {
+    let len = rotation.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !translation.iter().chain(&scale).all(|v| v.is_finite()) || !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let [x, y, z, w] = rotation.map(|v| v / len);
+    let r = [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ];
+    let mut matrix = [[0.0; 4]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            matrix[i][j] = r[i][j] * scale[j];
+        }
+        matrix[i][3] = translation[i];
+    }
+    let affine = AffineTransform { matrix };
+    affine.is_valid().then_some(affine)
+}
+
+fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let dot: f64 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+    let (b, dot) = if dot < 0.0 {
+        (b.map(|v| -v), -dot)
+    } else {
+        (b, dot)
+    };
+    if dot > 0.9995 {
+        let out: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x + t * (y - x)).collect();
+        let len = out.iter().map(|v| v * v).sum::<f64>().sqrt();
+        return [out[0] / len, out[1] / len, out[2] / len, out[3] / len];
+    }
+    let theta = dot.clamp(-1.0, 1.0).acos();
+    let sin = theta.sin();
+    let wa = ((1.0 - t) * theta).sin() / sin;
+    let wb = (t * theta).sin() / sin;
+    [
+        wa * a[0] + wb * b[0],
+        wa * a[1] + wb * b[1],
+        wa * a[2] + wb * b[2],
+        wa * a[3] + wb * b[3],
+    ]
+}
+
+fn normalize_quaternion(q: [f64; 4]) -> Option<[f64; 4]> {
+    if !q.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Escala pelo maior componente antes de elevar ao quadrado: asset
+    // construído direto pode trazer magnitude extrema sem overflow.
+    let scale = q.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let scaled = q.map(|v| v / scale);
+    let len = scaled.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (len.is_finite() && len > 0.0).then(|| scaled.map(|v| v / len))
+}
+
+/// Amostra um sampler no tempo (clamp nas pontas). `None` = dados inválidos.
+fn sample_sampler(
+    sampler: &engine_assets::AnimationSampler,
+    time: f64,
+    rotation: bool,
+) -> Option<[f64; 4]> {
+    if sampler.times.is_empty()
+        || !(3..=4).contains(&sampler.components)
+        || sampler.times.iter().any(|t| !t.is_finite() || *t < 0.0)
+        || sampler.times.windows(2).any(|w| w[1] <= w[0])
+        || sampler.values.iter().flatten().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let expected = if sampler.interpolation == AnimationInterpolation::CubicSpline {
+        sampler.times.len() * 3
+    } else {
+        sampler.times.len()
+    };
+    if sampler.values.len() != expected {
+        return None;
+    }
+    let value_at = |key: usize| -> [f64; 4] {
+        let raw = if sampler.interpolation == AnimationInterpolation::CubicSpline {
+            sampler.values[key * 3 + 1]
+        } else {
+            sampler.values[key]
+        };
+        raw.map(f64::from)
+    };
+    let finish = |value: [f64; 4]| {
+        if rotation {
+            normalize_quaternion(value)
+        } else {
+            Some(value)
+        }
+    };
+    if time <= f64::from(sampler.times[0]) {
+        return finish(value_at(0));
+    }
+    let last = sampler.times.len() - 1;
+    if time >= f64::from(sampler.times[last]) {
+        return finish(value_at(last));
+    }
+    let upper = sampler.times.partition_point(|t| f64::from(*t) <= time);
+    let (i0, i1) = (upper - 1, upper);
+    let (t0, t1) = (f64::from(sampler.times[i0]), f64::from(sampler.times[i1]));
+    let t = (time - t0) / (t1 - t0);
+    match sampler.interpolation {
+        AnimationInterpolation::Step => finish(value_at(i0)),
+        AnimationInterpolation::Linear => {
+            let (a, b) = (value_at(i0), value_at(i1));
+            if rotation {
+                Some(slerp(normalize_quaternion(a)?, normalize_quaternion(b)?, t))
+            } else {
+                Some([0, 1, 2, 3].map(|i| a[i] + t * (b[i] - a[i])))
+            }
+        }
+        AnimationInterpolation::CubicSpline => {
+            // Hermite: valor + tangentes escaladas pelo dt do segmento.
+            let dt = t1 - t0;
+            let p0 = sampler.values[i0 * 3 + 1].map(f64::from);
+            let m0 = sampler.values[i0 * 3 + 2].map(f64::from);
+            let p1 = sampler.values[i1 * 3 + 1].map(f64::from);
+            let m1 = sampler.values[i1 * 3].map(f64::from);
+            let (t2, t3) = (t * t, t * t * t);
+            let mut out = [0.0; 4];
+            for i in 0..4 {
+                out[i] = (2.0 * t3 - 3.0 * t2 + 1.0) * p0[i]
+                    + (t3 - 2.0 * t2 + t) * dt * m0[i]
+                    + (-2.0 * t3 + 3.0 * t2) * p1[i]
+                    + (t3 - t2) * dt * m1[i];
+            }
+            finish(out)
+        }
+    }
+}
+
+/// Instâncias do draw com pose (animação opcional) e skinning resolvidos.
+/// Sem nós: legado (todas as meshes, sem skin/animação — declarar
+/// animação sem nós reprova). Grafo/skin/animação inválidos reprovam.
+fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>, MeshRenderError> {
     let invalid = |reason: &str| MeshRenderError::InvalidDraw {
         index,
         reason: reason.to_owned(),
@@ -249,8 +420,15 @@ fn resolve_instances(
         if !asset.scene_roots.is_empty() {
             return Err(invalid("scene_roots sem nós"));
         }
+        if draw.animation.is_some() {
+            return Err(invalid("animação sem nós"));
+        }
         return Ok((0..asset.meshes.len())
-            .map(|m| (m, draw.transform))
+            .map(|mesh| Instance {
+                mesh,
+                transform: draw.transform,
+                joint_matrices: Vec::new(),
+            })
             .collect());
     }
     let mut parent = vec![usize::MAX; asset.nodes.len()];
@@ -265,6 +443,9 @@ fn resolve_instances(
         if node.mesh.is_some_and(|m| m >= asset.meshes.len()) {
             return Err(invalid("mesh de nó fora da lista"));
         }
+        if node.skin.is_some_and(|s| s >= asset.skins.len()) {
+            return Err(invalid("skin de nó fora da lista"));
+        }
         for child in &node.children {
             if *child >= asset.nodes.len() || parent[*child] != usize::MAX {
                 return Err(invalid("filho de nó inválido/duplicado"));
@@ -272,8 +453,6 @@ fn resolve_instances(
             parent[*child] = i;
         }
     }
-    // Validar ciclos em todos os componentes, inclusive nós que não
-    // pertencem à cena default e portanto não serão percorridos no draw.
     let mut color = vec![0u8; asset.nodes.len()];
     for start in 0..asset.nodes.len() {
         if color[start] != 0 {
@@ -298,30 +477,149 @@ fn resolve_instances(
             }
         }
     }
+    // Pose local: repouso ou animação amostrada sobre o TRS.
+    let mut locals: Vec<AffineTransform> = asset
+        .nodes
+        .iter()
+        .map(|n| AffineTransform {
+            matrix: n.transform,
+        })
+        .collect();
+    if let Some(selection) = draw.animation {
+        if !selection.time_seconds.is_finite() || selection.time_seconds < 0.0 {
+            return Err(invalid("tempo de animação inválido"));
+        }
+        let animation = asset
+            .animations
+            .get(selection.index)
+            .ok_or_else(|| invalid("animação fora da lista"))?;
+        let mut trs: Vec<([f64; 3], [f64; 4], [f64; 3])> = asset
+            .nodes
+            .iter()
+            .map(|n| (n.translation, n.rotation, n.scale))
+            .collect();
+        for channel in &animation.channels {
+            let node = asset
+                .nodes
+                .get(channel.node)
+                .ok_or_else(|| invalid("canal de animação sem nó"))?;
+            if node.has_matrix {
+                return Err(invalid("animação TRS em nó com matrix"));
+            }
+            let sampler = animation
+                .samplers
+                .get(channel.sampler)
+                .ok_or_else(|| invalid("canal sem sampler"))?;
+            let expected = if channel.path == AnimationPath::Rotation {
+                4
+            } else {
+                3
+            };
+            if sampler.components != expected {
+                return Err(invalid("sampler incompatível com o path"));
+            }
+            let value = sample_sampler(
+                sampler,
+                selection.time_seconds,
+                channel.path == AnimationPath::Rotation,
+            )
+            .ok_or_else(|| invalid("sampler de animação inválido"))?;
+            match channel.path {
+                AnimationPath::Translation => trs[channel.node].0 = [value[0], value[1], value[2]],
+                AnimationPath::Rotation => trs[channel.node].1 = value,
+                AnimationPath::Scale => trs[channel.node].2 = [value[0], value[1], value[2]],
+            }
+        }
+        for (i, (t, r, s)) in trs.iter().enumerate() {
+            // Só nós alvo mudam; os demais mantêm o transform importado
+            // (matrix inclusa). Recalcular todos exigiria TRS de matrix.
+            if animation.channels.iter().any(|c| c.node == i) {
+                locals[i] =
+                    trs_affine(*t, *r, *s).ok_or_else(|| invalid("pose animada inválida"))?;
+            }
+        }
+    }
+    // Mundo de todos os nós (juntas podem estar fora da cena default).
+    let mut world: Vec<Option<AffineTransform>> = vec![None; asset.nodes.len()];
+    for start in 0..asset.nodes.len() {
+        let mut chain = Vec::new();
+        let mut current = start;
+        while world[current].is_none() {
+            chain.push(current);
+            if parent[current] == usize::MAX {
+                break;
+            }
+            current = parent[current];
+        }
+        let top = *chain.last().ok_or_else(|| invalid("cadeia de nós vazia"))?;
+        let mut acc = if parent[top] == usize::MAX {
+            draw.transform
+        } else {
+            world[parent[top]].ok_or_else(|| invalid("pai de nó sem mundo resolvido"))?
+        };
+        for node_index in chain.iter().rev() {
+            acc = locals[*node_index].then(acc);
+            if !acc.is_valid() {
+                return Err(invalid("transform de mundo do nó inválido"));
+            }
+            world[*node_index] = Some(acc);
+        }
+    }
     let mut out = Vec::new();
     let mut visited = vec![false; asset.nodes.len()];
     for root in &asset.scene_roots {
         if *root >= asset.nodes.len() || parent[*root] != usize::MAX || visited[*root] {
             return Err(invalid("raiz de cena inválida/duplicada"));
         }
-        let mut stack = vec![(*root, draw.transform)];
-        while let Some((i, parent_t)) = stack.pop() {
+        let mut stack = vec![*root];
+        while let Some(i) = stack.pop() {
             if visited[i] {
                 return Err(invalid("ciclo de nós"));
             }
             visited[i] = true;
-            let world = AffineTransform {
-                matrix: asset.nodes[i].transform,
-            }
-            .then(parent_t);
-            if !world.is_valid() {
-                return Err(invalid("transform de mundo do nó inválido"));
-            }
             if let Some(mesh) = asset.nodes[i].mesh {
-                out.push((mesh, world));
+                let joint_matrices = match asset.nodes[i].skin {
+                    None => Vec::new(),
+                    Some(skin_index) => {
+                        let skin = &asset.skins[skin_index];
+                        if skin.joints.len() != skin.inverse_bind_matrices.len()
+                            || skin.joints.is_empty()
+                        {
+                            return Err(invalid("skin divergente"));
+                        }
+                        let mut matrices = Vec::with_capacity(skin.joints.len());
+                        for (joint, inverse) in skin.joints.iter().zip(&skin.inverse_bind_matrices)
+                        {
+                            let joint_world = world
+                                .get(*joint)
+                                .copied()
+                                .flatten()
+                                .ok_or_else(|| invalid("junta fora dos nós"))?;
+                            let inverse = AffineTransform { matrix: *inverse };
+                            if !inverse.is_valid() {
+                                return Err(invalid(
+                                    "inverse bind não-finita, singular ou determinante <= 0",
+                                ));
+                            }
+                            let joint_matrix = inverse.then(joint_world);
+                            if !joint_matrix.is_valid() {
+                                return Err(invalid(
+                                    "matriz de junta não-finita, singular ou determinante <= 0",
+                                ));
+                            }
+                            matrices.push(joint_matrix);
+                        }
+                        matrices
+                    }
+                };
+                out.push(Instance {
+                    mesh,
+                    transform: world[i].ok_or_else(|| invalid("nó sem mundo resolvido"))?,
+                    joint_matrices,
+                });
             }
             for child in asset.nodes[i].children.iter().rev() {
-                stack.push((*child, world));
+                stack.push(*child);
             }
         }
     }
@@ -339,8 +637,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
     }
     let instances = resolve_instances(index, draw)?;
     let mut triangles = 0usize;
-    for (mesh_index, _) in &instances {
-        let mesh = &draw.asset.meshes[*mesh_index];
+    for instance in &instances {
+        let mesh = &draw.asset.meshes[instance.mesh];
         for prim in &mesh.primitives {
             if prim.indices.len() % 3 != 0 {
                 return Err(invalid("índices não múltiplos de 3"));
@@ -367,6 +665,32 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 {
                     return Err(invalid("tangentes divergentes/inválidas"));
                 }
+            }
+            match (&prim.joints, &prim.weights) {
+                (None, None) => {
+                    if !instance.joint_matrices.is_empty() {
+                        return Err(invalid("mesh skinned sem JOINTS_0/WEIGHTS_0"));
+                    }
+                }
+                (Some(joints), Some(weights)) => {
+                    if instance.joint_matrices.is_empty() {
+                        return Err(invalid("JOINTS_0/WEIGHTS_0 sem skin no nó"));
+                    }
+                    if joints.len() != prim.positions.len()
+                        || weights.len() != prim.positions.len()
+                        || joints
+                            .iter()
+                            .flatten()
+                            .any(|j| usize::from(*j) >= instance.joint_matrices.len())
+                        || weights.iter().any(|w| {
+                            !w.iter().all(|v| v.is_finite() && *v >= 0.0)
+                                || !(0.99..=1.01).contains(&w.iter().sum::<f32>())
+                        })
+                    {
+                        return Err(invalid("juntas/pesos divergentes ou inválidos"));
+                    }
+                }
+                _ => return Err(invalid("JOINTS_0 e WEIGHTS_0 devem vir juntos")),
             }
             if let Some(uvs) = &prim.tex_coords {
                 if uvs.len() != prim.positions.len() || uvs.iter().flatten().any(|v| !v.is_finite())
@@ -1358,24 +1682,62 @@ fn render_meshes(
             .collect();
         let default_resolved =
             resolve_material(draw.asset, usize::MAX, &default_material(), &mut Vec::new());
-        for (mesh_index, transform) in &instances {
-            let transform = *transform;
-            let mesh = &draw.asset.meshes[*mesh_index];
+        for instance in &instances {
+            let transform = instance.transform;
+            let mesh = &draw.asset.meshes[instance.mesh];
             for prim in &mesh.primitives {
                 let resolved = prim.material.map_or_else(
                     || Rc::clone(&default_resolved),
                     |m| Rc::clone(&resolved_materials[m]),
                 );
                 let material = &resolved.material;
+                // Transform por vértice: instância ou mistura de juntas.
+                let vertex_transform = |i: usize| -> Result<AffineTransform, MeshRenderError> {
+                    match (&prim.joints, &prim.weights) {
+                        (Some(joints), Some(weights)) => {
+                            let mut matrix = [[0.0; 4]; 3];
+                            for (joint, weight) in joints[i].iter().zip(&weights[i]) {
+                                let joint_matrix = instance.joint_matrices[usize::from(*joint)];
+                                for r in 0..3 {
+                                    for c in 0..4 {
+                                        matrix[r][c] +=
+                                            f64::from(*weight) * joint_matrix.matrix[r][c];
+                                    }
+                                }
+                            }
+                            let blended = AffineTransform { matrix };
+                            if !blended.is_valid() {
+                                return Err(MeshRenderError::InvalidDraw {
+                                    index: draw_index,
+                                    reason: format!(
+                                        "matriz de skinning misturada do vértice {i} não-finita, singular ou determinante <= 0"
+                                    ),
+                                });
+                            }
+                            Ok(blended)
+                        }
+                        _ => Ok(transform),
+                    }
+                };
                 for tri in prim.indices.as_chunks::<3>().0 {
                     let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                    let points = idx.map(|i| {
-                        to_camera(
-                            camera_position,
-                            inv_rotation,
-                            transform_point(&transform, prim.positions[i]),
-                        )
-                    });
+                    let transforms = [
+                        vertex_transform(idx[0])?,
+                        vertex_transform(idx[1])?,
+                        vertex_transform(idx[2])?,
+                    ];
+                    let points = idx
+                        .iter()
+                        .enumerate()
+                        .map(|(k, i)| {
+                            to_camera(
+                                camera_position,
+                                inv_rotation,
+                                transform_point(&transforms[k], prim.positions[*i]),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let points = [points[0], points[1], points[2]];
                     let face = cross(sub(points[1], points[0]), sub(points[2], points[0]));
                     let face_normal = normalize(face).unwrap_or([0.0, 0.0, 0.0]);
                     // Frente: orto = normal z > 0; perspectiva =
@@ -1386,17 +1748,21 @@ fn render_meshes(
                         Projection::Perspective { .. } => dot(face_normal, scale(centroid, -1.0)),
                     };
                     let flip = facing < 0.0;
-                    let normals = idx.map(|i| {
-                        let n = prim.normals.as_ref().map_or(face_normal, |ns| {
-                            // Normal de mundo -> câmera (rotação pura).
-                            rotate(inv_rotation, transform_normal(&transform, ns[i]))
-                        });
-                        if flip {
-                            scale(n, -1.0)
-                        } else {
-                            n
-                        }
-                    });
+                    let normals = idx
+                        .iter()
+                        .enumerate()
+                        .map(|(k, i)| {
+                            let n = prim.normals.as_ref().map_or(face_normal, |ns| {
+                                rotate(inv_rotation, transform_normal(&transforms[k], ns[*i]))
+                            });
+                            if flip {
+                                scale(n, -1.0)
+                            } else {
+                                n
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let normals = [normals[0], normals[1], normals[2]];
                     if resolved.normal.is_some()
                         && (prim.tangents.is_none() || prim.tex_coords.is_none())
                     {
@@ -1410,21 +1776,25 @@ fn render_meshes(
                         }
                     }
                     let tangents = prim.tangents.as_ref().map(|tangents| {
-                        idx.map(|i| {
-                            let t = tangents[i];
-                            let world = transform.transform_direction([
-                                f64::from(t[0]),
-                                f64::from(t[1]),
-                                f64::from(t[2]),
-                            ]);
-                            let cam = rotate(inv_rotation, world);
-                            // Backface: normal invertida já inverte a
-                            // bitangente via cross(N,T); handedness
-                            // original mantido (inverter também
-                            // cancelaria a inversão).
-                            [cam[0], cam[1], cam[2], f64::from(t[3])]
-                        })
+                        idx.iter()
+                            .enumerate()
+                            .map(|(k, i)| {
+                                let t = tangents[*i];
+                                let world = transforms[k].transform_direction([
+                                    f64::from(t[0]),
+                                    f64::from(t[1]),
+                                    f64::from(t[2]),
+                                ]);
+                                let cam = rotate(inv_rotation, world);
+                                // Backface: normal invertida já inverte a
+                                // bitangente via cross(N,T); handedness
+                                // original mantido (inverter também
+                                // cancelaria a inversão).
+                                [cam[0], cam[1], cam[2], f64::from(t[3])]
+                            })
+                            .collect::<Vec<_>>()
                     });
+                    let tangents = tangents.map(|t| [t[0], t[1], t[2]]);
                     let uvs = prim
                         .tex_coords
                         .as_ref()

@@ -50,8 +50,12 @@ rede de autoria). O crate nunca toca disco ou rede.
   ignorado em silêncio.
 - Fora do escopo, com diagnóstico explícito (`ASSET_UNSUPPORTED_*`) em vez
   de fallback: `extensionsRequired`, primitivas não triangulares, accessors
-  sparse, versões diferentes de 2.0. Animação/skinning têm as referências
-  validadas, mas os dados não são importados.
+  sparse, versões diferentes de 2.0. Skinning/animação importados na
+  fatia 12 da #155 (`IMPORTER_VERSION` 7): `JOINTS_0`/`WEIGHTS_0`,
+  `skins[]` com inverse bind (finita, não-singular, determinante > 0)
+  e `animations[]` STEP/LINEAR/CUBICSPLINE
+  (translation/rotation/scale); canal morph `weights` reprova
+  explicitamente.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
@@ -190,7 +194,15 @@ consumidor executa com o decodificador da plataforma.
   pai único, ciclo/transform inválido reprova, `IMPORTER_VERSION` 5; JPEG decodificado na fatia 10 da #151, `IMPORTER_VERSION` 6);
   render compõe entidade × cadeia de nós e desenha só meshes
   alcançáveis da cena default (repetidas se referenciadas 2x);
-  sem nós, legado desenha todas as meshes.
+  sem nós, legado desenha todas as meshes. Skinning/animação: fatia
+  12 da #155 — render CPU mistura matrizes de junta (pose dos nós ×
+  inverse bind) por vértice (posição/normal/tangente); `MeshDraw`
+  seleciona animação+tempo opcionalmente (slerp p/ rotação, Hermite
+  p/ cubic spline, clamp nas pontas; quaternion validado/normalizado
+  também no clamp e no STEP, inverse bind e matriz de junta
+  fail-closed). Player/MCP ainda não selecionam
+  animação (pose de repouso com skinning); ligar o tempo do
+  IR/player/MCP é fatia própria.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

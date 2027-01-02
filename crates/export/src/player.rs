@@ -459,6 +459,7 @@ fn render_scene_frame(
         .map(|(path, transform)| MeshDraw {
             asset: &imported[path],
             transform: *transform,
+            animation: None,
         })
         .collect();
     let rendered = match perspective {
