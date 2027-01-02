@@ -5172,7 +5172,9 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
         |m: &mut PbrMaterial| m.dispersion_factor = f32::NAN,
         |m: &mut PbrMaterial| {
             m.unlit = true;
-            m.dispersion_factor = 0.36;
+            m.dispersion_factor = 0.0;
+            m.dispersion_extension_present = true;
+            m.volume_extension_present = true;
         },
         |m: &mut PbrMaterial| {
             m.dispersion_factor = 0.0;
