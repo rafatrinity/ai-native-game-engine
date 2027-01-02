@@ -192,8 +192,9 @@ rede de autoria). O crate nunca toca disco ou rede.
   sampled textures/samplers pedido ao adapter (19).
   Dispersion na fatia 27 da #185 (`IMPORTER_VERSION` 18):
   dependência normativa de `KHR_materials_volume` validada no
-  mesmo material (inclusive quando `dispersion=0`); asset direto
-  exige espessura volumétrica positiva quando dispersion > 0.
+  mesmo material (inclusive quando `dispersion=0`); a presença
+  da extensão de volume é preservada separadamente da espessura,
+  pois `thicknessFactor=0` continua sendo um volume válido.
   `KHR_materials_dispersion` (`dispersion` finito >= 0, default
   0, sem textura; 20/número de Abbe), exclusão com
   unlit/specular-glossiness, declaração nos dois sentidos e
