@@ -888,7 +888,11 @@ fn dispersion_document() -> Value {
 fn dispersion_importado_com_default() {
     let asset = import(&dispersion_document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].dispersion_factor, 2.04);
+    assert!(asset.materials[0].volume_extension_present);
+    assert!(asset.materials[0].dispersion_extension_present);
     assert_eq!(asset.materials[2].dispersion_factor, 0.0);
+    assert!(asset.materials[2].volume_extension_present);
+    assert!(asset.materials[2].dispersion_extension_present);
     // Legado sem extensão: default serde/importador intacto.
     assert_eq!(asset.materials[1].dispersion_factor, 0.0);
 }
