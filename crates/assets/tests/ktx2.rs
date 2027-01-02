@@ -52,32 +52,44 @@ fn build_ktx2_full(
         1 => 0,
         _ => 64,
     };
-    build_ktx2_dims(
+    build_ktx2_dims(Ktx2Dims {
         vk_format,
         scheme,
         dfd_model,
         srgb,
-        (8, 8, 0, 0, 1),
+        dims: (8, 8, 0, 0, 1),
         level,
         uncompressed,
         with_sgd,
-    )
+    })
 }
 
-/// Como `build_ktx2_full`, com dimensões (largura, altura,
-/// profundidade, layers, faces) e `uncompressedByteLength` explícitos
-/// (fatia 29 da #189: cubemap/array/3D/1D/supercomprimido/teto).
-#[allow(clippy::too_many_arguments)]
-fn build_ktx2_dims(
+/// Parâmetros de `build_ktx2_dims` (fatia 29 da #189).
+struct Ktx2Dims<'a> {
     vk_format: u32,
     scheme: u32,
     dfd_model: u8,
     srgb: bool,
+    /// (largura, altura, profundidade, layers, faces).
     dims: (u32, u32, u32, u32, u32),
-    level: &[u8],
+    level: &'a [u8],
     uncompressed: u64,
     with_sgd: bool,
-) -> Vec<u8> {
+}
+
+/// Como `build_ktx2_full`, com dimensões e `uncompressedByteLength`
+/// explícitos (cubemap/array/3D/1D/supercomprimido/teto).
+fn build_ktx2_dims(spec: Ktx2Dims<'_>) -> Vec<u8> {
+    let Ktx2Dims {
+        vk_format,
+        scheme,
+        dfd_model,
+        srgb,
+        dims,
+        level,
+        uncompressed,
+        with_sgd,
+    } = spec;
     let header = 80usize;
     let index = 24usize;
     let dfd_len = 60usize;
@@ -1181,56 +1193,56 @@ fn decode_rgba8_unitario_rgba_bgra_e_nao_decodificaveis() {
         build_ktx2(0, 2, 166, false, &[9u8; 40]),
         build_ktx2(VK_FORMAT_BC7_SRGB, 0, 0, true, &[5u8; 64]),
         build_ktx2(9999, 0, 0, true, &[5u8; 64]),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            2,
-            0,
-            true,
-            (8, 8, 0, 0, 1),
-            &[5u8; 16],
-            256,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 8, 0, 0, 6),
-            &vec![5u8; 1536],
-            1536,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 8, 0, 2, 1),
-            &vec![5u8; 512],
-            512,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 8, 2, 0, 1),
-            &vec![5u8; 512],
-            512,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 0, 0, 0, 1),
-            &[5u8; 32],
-            32,
-            false,
-        ),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 2,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 1),
+            level: &[5u8; 16],
+            uncompressed: 256,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 6),
+            level: &vec![5u8; 1536],
+            uncompressed: 1536,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 2, 1),
+            level: &vec![5u8; 512],
+            uncompressed: 512,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 2, 0, 1),
+            level: &vec![5u8; 512],
+            uncompressed: 512,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 0, 0, 0, 1),
+            level: &[5u8; 32],
+            uncompressed: 32,
+            with_sgd: false,
+        }),
     ];
     for bytes in cases {
         let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
@@ -1238,16 +1250,16 @@ fn decode_rgba8_unitario_rgba_bgra_e_nao_decodificaveis() {
         assert!(texture.decode_rgba8(&bytes).is_none());
     }
     // layers = 1 continua 2D decodificável.
-    let bytes = build_ktx2_dims(
-        VK_FORMAT_RGBA8_UNORM,
-        0,
-        0,
-        false,
-        (8, 8, 0, 1, 1),
-        &level,
-        256,
-        false,
-    );
+    let bytes = build_ktx2_dims(Ktx2Dims {
+        vk_format: VK_FORMAT_RGBA8_UNORM,
+        scheme: 0,
+        dfd_model: 0,
+        srgb: false,
+        dims: (8, 8, 0, 1, 1),
+        level: &level,
+        uncompressed: 256,
+        with_sgd: false,
+    });
     let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
     assert!(texture.is_rgba8_decodable());
     assert_eq!(texture.decode_rgba8(&bytes).must_option().pixels, level);
@@ -1360,56 +1372,56 @@ fn gltf_ktx2_nao_decodificavel_segue_unsupported_explicito() {
         build_ktx2(0, 2, 166, false, &[9u8; 40]),
         build_ktx2(VK_FORMAT_BC7_SRGB, 0, 0, true, &[5u8; 64]),
         build_ktx2(9999, 0, 0, true, &[5u8; 64]),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            3,
-            0,
-            true,
-            (8, 8, 0, 0, 1),
-            &[5u8; 16],
-            256,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 8, 0, 0, 6),
-            &vec![5u8; 1536],
-            1536,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 8, 0, 2, 1),
-            &vec![5u8; 512],
-            512,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 8, 2, 0, 1),
-            &vec![5u8; 512],
-            512,
-            false,
-        ),
-        build_ktx2_dims(
-            VK_FORMAT_RGBA8_SRGB,
-            0,
-            0,
-            true,
-            (8, 0, 0, 0, 1),
-            &[5u8; 32],
-            32,
-            false,
-        ),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 3,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 1),
+            level: &[5u8; 16],
+            uncompressed: 256,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 6),
+            level: &vec![5u8; 1536],
+            uncompressed: 1536,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 2, 1),
+            level: &vec![5u8; 512],
+            uncompressed: 512,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 2, 0, 1),
+            level: &vec![5u8; 512],
+            uncompressed: 512,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 0, 0, 0, 1),
+            level: &[5u8; 32],
+            uncompressed: 32,
+            with_sgd: false,
+        }),
     ];
     for bytes in cases {
         let geo = vec![0u8; 36];
@@ -1441,16 +1453,16 @@ fn gltf_ktx2_rgba8_acima_do_teto_reprova_fail_closed() {
     // 16_777_217 x 1 = teto + 1 pixel (nível de ~64 MiB presente).
     let width = engine_assets::MAX_IMAGE_PIXELS as u32 + 1;
     let level = vec![7u8; width as usize * 4];
-    let bytes = build_ktx2_dims(
-        VK_FORMAT_RGBA8_SRGB,
-        0,
-        0,
-        true,
-        (width, 1, 0, 0, 1),
-        &level,
-        level.len() as u64,
-        false,
-    );
+    let bytes = build_ktx2_dims(Ktx2Dims {
+        vk_format: VK_FORMAT_RGBA8_SRGB,
+        scheme: 0,
+        dfd_model: 0,
+        srgb: true,
+        dims: (width, 1, 0, 0, 1),
+        level: &level,
+        uncompressed: level.len() as u64,
+        with_sgd: false,
+    });
     drop(level);
     let cell = std::cell::RefCell::new(Some(bytes));
     let resolver = |uri: &str, _limit: usize| match uri {
