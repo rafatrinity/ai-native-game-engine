@@ -888,6 +888,12 @@ fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4])> {
     {
         return None;
     }
+    // Uma base ortonormal ainda pode ser uma reflexão (det = -1).
+    // Quaternion representa apenas rotações próprias: exige det(R) = +1.
+    let handedness = dot(cross(basis[0], basis[1]), basis[2]);
+    if !handedness.is_finite() || (handedness - 1.0).abs() > 1e-9 {
+        return None;
+    }
     // Linhas da rotação para a conversão matriz -> quaternion.
     let r = [
         [basis[0][0], basis[1][0], basis[2][0]],
