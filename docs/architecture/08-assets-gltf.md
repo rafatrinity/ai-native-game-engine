@@ -260,9 +260,11 @@ consumidor executa com o decodificador da plataforma.
   `engine:animation`; perspectiva honra `aspectRatio` declarado
   (ou o do frame) e `zfar` opcional (ausente = sem clipping
   distante), ortográfica honra `xmag`/`ymag` com flip por sinal e
-  clipping near/far. Escala uniforme da pose escala
-  `xmag`/`ymag`/planos; shear ou escala não-uniforme na pose da
-  câmera reprova (não há pose pura). Player sem câmera de cena
+  clipping near/far. Conforme glTF 2.0 §3.10.2, a escala
+  global do nó da câmera é ignorada ao derivar a matriz de
+  visualização; posição e orientação são preservadas sem escalar
+  FOV, `xmag`/`ymag` ou planos. Shear na base global continua
+  reprovado quando impede extrair uma rotação ortogonal. Player sem câmera de cena
   usa a primeira câmera glTF alcançável entre os `mesh_renderer`
   (com câmera de cena, legado intacto); MCP `render_capture` com
   `camera_entity` sem componente `camera` mas com `mesh_renderer`

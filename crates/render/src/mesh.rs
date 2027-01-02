@@ -856,9 +856,10 @@ fn camera_projection_valid(projection: &CameraProjection) -> bool {
     }
 }
 
-/// Quaternion + escala uniforme da base afim da câmera. Shear ou
-/// escala não-uniforme não têm pose de câmera pura: `None` reprova.
-fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4], f64)> {
+/// Extrai a pose da câmera removendo a escala global, como exige
+/// glTF 2.0 §3.10.2. Shear (base não ortogonal) não admite essa
+/// decomposição e reprova; escala não-uniforme em eixos ortogonais é ignorada.
+fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4])> {
     if !transform.is_valid() {
         return None;
     }
@@ -868,20 +869,19 @@ fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4], f64)> 
         [m[0][1], m[1][1], m[2][1]],
         [m[0][2], m[1][2], m[2][2]],
     ];
-    let lengths = columns.map(|c| dot(c, c).sqrt());
-    let scale = lengths[0];
-    if !scale.is_finite() || scale <= 0.0 {
+    // Normalização por eixo: escala não-uniforme não participa da
+    // matriz de visualização. hypot evita overflow intermediário.
+    let lengths = columns.map(|c| c[0].hypot(c[1]).hypot(c[2]));
+    if lengths.iter().any(|len| !len.is_finite() || *len <= 0.0) {
         return None;
     }
-    // Tolerância relativa: TRS importado/animado compõe com erro f64
-    // pequeno; shear real é ordens de magnitude maior.
-    if lengths
-        .iter()
-        .any(|len| !len.is_finite() || (len / scale - 1.0).abs() > 1e-9)
-    {
-        return None;
-    }
-    let basis = columns.map(|c| scale_vec(c, 1.0 / scale));
+    let basis = [
+        scale_vec(columns[0], 1.0 / lengths[0]),
+        scale_vec(columns[1], 1.0 / lengths[1]),
+        scale_vec(columns[2], 1.0 / lengths[2]),
+    ];
+    // Tolerância relativa: TRS composto pode acumular pequeno erro f64;
+    // shear real não é uma rotação e não pode virar pose de câmera.
     if dot(basis[0], basis[1]).abs() > 1e-9
         || dot(basis[0], basis[2]).abs() > 1e-9
         || dot(basis[1], basis[2]).abs() > 1e-9
@@ -988,7 +988,7 @@ pub fn asset_camera_view(
                 let camera = &draw.asset.cameras[camera_index];
                 let transform =
                     world[node_index].ok_or_else(|| invalid("nó de câmera sem mundo resolvido"))?;
-                let (camera_position, camera_rotation, scale) = camera_pose(transform)
+                let (camera_position, camera_rotation) = camera_pose(transform)
                     .ok_or_else(|| invalid("pose de câmera com shear/escala não-uniforme"))?;
                 let view = match camera.projection {
                     CameraProjection::Perspective {

@@ -2798,7 +2798,8 @@ fn camera_gltf_perspectiva_resolve_pose_e_renderiza() {
     let view = asset_camera_view(0, &draw, 32, 32)
         .unwrap_or_else(|_| std::process::abort())
         .unwrap_or_else(|| std::process::abort());
-    // Escala uniforme da entidade escala pose e planos.
+    // A escala da entidade transforma a posição, mas é ignorada na
+    // view matrix e não altera os planos da projeção glTF.
     assert_eq!(
         view,
         MeshCameraView::Perspective {
@@ -2806,7 +2807,7 @@ fn camera_gltf_perspectiva_resolve_pose_e_renderiza() {
             height: 32,
             yfov_rad: std::f64::consts::FRAC_PI_3,
             aspect_ratio: Some(1.0),
-            near: 0.2,
+            near: 0.1,
             far: None,
             camera_position: [0.0, 0.0, 16.0],
             camera_rotation: [0.0, 0.0, 0.0, 1.0],
@@ -2837,6 +2838,75 @@ fn camera_gltf_perspectiva_resolve_pose_e_renderiza() {
         asset_camera_view(0, &draw, 32, 32).unwrap_or_else(|_| std::process::abort()),
         None
     );
+}
+
+#[test]
+fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
+    for projection in [
+        CameraProjection::Perspective {
+            aspect_ratio: Some(1.5),
+            yfov: 0.8,
+            zfar: Some(120.0),
+            znear: 0.2,
+        },
+        CameraProjection::Orthographic {
+            xmag: -2.0,
+            ymag: 3.0,
+            zfar: 120.0,
+            znear: 0.2,
+        },
+    ] {
+        let mut asset = camera_asset(projection);
+        // Escala não-uniforme diretamente no nó que instancia a câmera.
+        // glTF §3.10.2 manda ignorá-la ao derivar a view matrix.
+        asset.nodes[1].transform = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 8.0],
+        ];
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let view = asset_camera_view(0, &draw, 32, 32)
+            .unwrap_or_else(|_| std::process::abort())
+            .unwrap_or_else(|| std::process::abort());
+        match (projection, view) {
+            (
+                CameraProjection::Perspective { .. },
+                MeshCameraView::Perspective {
+                    near,
+                    far,
+                    camera_position,
+                    camera_rotation,
+                    ..
+                },
+            ) => {
+                assert_eq!(near, 0.2);
+                assert_eq!(far, Some(120.0));
+                assert_eq!(camera_position, [0.0, 0.0, 8.0]);
+                assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
+            }
+            (
+                CameraProjection::Orthographic { .. },
+                MeshCameraView::Orthographic {
+                    xmag,
+                    ymag,
+                    near,
+                    far,
+                    camera_position,
+                    camera_rotation,
+                    ..
+                },
+            ) => {
+                assert_eq!((xmag, ymag, near, far), (-2.0, 3.0, 0.2, 120.0));
+                assert_eq!(camera_position, [0.0, 0.0, 8.0]);
+                assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
+            }
+            _ => panic!("tipo de projeção mudou ao resolver câmera"),
+        }
+    }
 }
 
 #[test]
@@ -2964,10 +3034,8 @@ fn camera_gltf_direta_invalida_reprova_sem_panic() {
                 znear: 0.0,
             }
         }),
-        // Shear na pose da câmera.
+        // Shear na pose da câmera continua sem decomposição válida.
         Box::new(|a| a.nodes[1].transform[0][1] = 0.5),
-        // Escala não-uniforme na pose da câmera.
-        Box::new(|a| a.nodes[1].transform[0][0] = 2.0),
     ];
     for (case, mutate) in cases.into_iter().enumerate() {
         let mut asset = camera_asset(perspective);
