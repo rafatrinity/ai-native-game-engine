@@ -28,7 +28,8 @@ use std::rc::Rc;
 
 use engine_assets::{
     AlphaMode, AnimationInterpolation, AnimationPath, CameraProjection, DecodedImage, FilterMode,
-    ImportedAsset, PbrMaterial, Sampler, TextureImage, TextureRef, WrapMode, MAX_MORPH_TARGETS,
+    ImportedAsset, PbrMaterial, PunctualLight, PunctualLightKind, Sampler, TextureImage,
+    TextureRef, WrapMode, MAX_MORPH_TARGETS,
 };
 use engine_scene::AffineTransform;
 
@@ -157,6 +158,9 @@ pub struct MeshLight {
     pub range: Option<f64>,
     /// Ângulo total do cone em graus (spot; default 45).
     pub angle_deg: Option<f64>,
+    /// Ângulo total interno do cone em graus (spot glTF, fatia 16
+    /// da #163); `None` = falloff legado a partir de `angle_deg / 2`.
+    pub inner_angle_deg: Option<f64>,
     /// Shadow map CPU (direcional/spot); point gera warning.
     pub cast_shadow: bool,
 }
@@ -580,6 +584,9 @@ fn resolve_draw(
         }
         if node.camera.is_some_and(|c| c >= asset.cameras.len()) {
             return Err(invalid("câmera de nó fora da lista"));
+        }
+        if node.light.is_some_and(|l| l >= asset.lights.len()) {
+            return Err(invalid("luz de nó fora da lista"));
         }
         if let Some(weights) = &node.morph_weights {
             let target_count = node
@@ -1055,6 +1062,106 @@ pub fn asset_camera_view(
     Ok(None)
 }
 
+fn punctual_light_valid(light: &PunctualLight) -> bool {
+    let cone = match light.kind {
+        PunctualLightKind::Spot => match (light.inner_cone_angle, light.outer_cone_angle) {
+            (Some(inner), Some(outer)) => {
+                inner.is_finite()
+                    && outer.is_finite()
+                    && 0.0 <= inner
+                    && inner < outer
+                    && outer <= std::f64::consts::FRAC_PI_2
+            }
+            _ => false,
+        },
+        _ => light.inner_cone_angle.is_none() && light.outer_cone_angle.is_none(),
+    };
+    light.color.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && light.intensity.is_finite()
+        && light.intensity >= 0.0
+        && match light.kind {
+            PunctualLightKind::Directional => light.range.is_none(),
+            _ => light.range.is_none_or(|v| v.is_finite() && v > 0.0),
+        }
+        && cone
+}
+
+/// Resolve todas as luzes `KHR_lights_punctual` alcançáveis da cena
+/// default do asset (DFS determinística raízes/filhos, fatia 16 da
+/// #163), com pose entidade × cadeia de nós e animação selecionada.
+/// Direção é o `-Z` local; escala herdada não altera direção
+/// normalizada, range, intensidade ou cone. Luz glTF não projeta
+/// sombra (`cast_shadow` não existe na extensão).
+///
+/// # Errors
+/// [`MeshRenderError`] em draw/luz/pose inválidos.
+pub fn asset_lights(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<MeshLight>, MeshRenderError> {
+    let invalid = |reason: &str| MeshRenderError::InvalidDraw {
+        index,
+        reason: reason.to_owned(),
+    };
+    if draw.asset.lights.iter().any(|l| !punctual_light_valid(l)) {
+        return Err(invalid("luz glTF fora do contrato"));
+    }
+    if draw.asset.nodes.is_empty() {
+        // Luz sem nó não é alcançável; legado sem nós intacto, mas
+        // animação/raízes inválidas seguem reprovando.
+        resolve_draw(index, draw)?;
+        return Ok(Vec::new());
+    }
+    let (_instances, world) = resolve_draw(index, draw)?;
+    let mut out = Vec::new();
+    let mut visited = vec![false; draw.asset.nodes.len()];
+    for root in &draw.asset.scene_roots {
+        let mut stack = vec![*root];
+        while let Some(node_index) = stack.pop() {
+            if visited[node_index] {
+                return Err(invalid("ciclo de nós"));
+            }
+            visited[node_index] = true;
+            let node = &draw.asset.nodes[node_index];
+            if let Some(light_index) = node.light {
+                let light = &draw.asset.lights[light_index];
+                let transform =
+                    world[node_index].ok_or_else(|| invalid("nó de luz sem mundo resolvido"))?;
+                let position = transform.transform_point([0.0, 0.0, 0.0]);
+                if !position.iter().all(|v| v.is_finite()) {
+                    return Err(invalid("posição de luz não-finita"));
+                }
+                let direction = if light.kind == PunctualLightKind::Point {
+                    [0.0, 0.0, -1.0]
+                } else {
+                    // Mesma extração de pose da câmera: escala removida
+                    // por eixo, shear/reflexão sem decomposição reprova.
+                    let (_pos, rotation) =
+                        camera_pose(transform).ok_or_else(|| invalid("pose de luz com shear"))?;
+                    let direction = rotate(rotation, [0.0, 0.0, -1.0]);
+                    normalize(direction).ok_or_else(|| invalid("direção de luz inválida"))?
+                };
+                out.push(MeshLight {
+                    kind: match light.kind {
+                        PunctualLightKind::Directional => MeshLightKind::Directional,
+                        PunctualLightKind::Point => MeshLightKind::Point,
+                        PunctualLightKind::Spot => MeshLightKind::Spot,
+                    },
+                    position,
+                    direction,
+                    color: light.color,
+                    intensity: light.intensity,
+                    range: light.range,
+                    angle_deg: light.outer_cone_angle.map(|v| v.to_degrees() * 2.0),
+                    inner_angle_deg: light.inner_cone_angle.map(|v| v.to_degrees() * 2.0),
+                    cast_shadow: false,
+                });
+            }
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderError> {
     let invalid = |reason: &str| MeshRenderError::InvalidDraw {
         index,
@@ -1071,6 +1178,9 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
         .any(|camera| !camera_projection_valid(&camera.projection))
     {
         return Err(invalid("câmera glTF fora do contrato"));
+    }
+    if draw.asset.lights.iter().any(|l| !punctual_light_valid(l)) {
+        return Err(invalid("luz glTF fora do contrato"));
     }
     let instances = resolve_instances(index, draw)?;
     let mut triangles = 0usize;
@@ -2197,6 +2307,7 @@ fn render_meshes(
         let mut out = Vec::new();
         for light in lights {
             let angle = light.angle_deg.unwrap_or(45.0);
+            let inner_angle = light.inner_angle_deg;
             if !light
                 .position
                 .iter()
@@ -2208,6 +2319,9 @@ fn render_meshes(
                 || light.intensity < 0.0
                 || light.range.is_some_and(|r| !r.is_finite() || r <= 0.0)
                 || !(angle.is_finite() && angle > 0.0 && angle <= 180.0)
+                || inner_angle.is_some_and(|v| {
+                    light.kind != MeshLightKind::Spot || !(v.is_finite() && v >= 0.0 && v < angle)
+                })
                 || (light.kind != MeshLightKind::Point && normalize(light.direction).is_none())
             {
                 return Err(MeshRenderError::InvalidView);
@@ -2227,7 +2341,10 @@ fn render_meshes(
                 radiance: light.color.map(|c| c * light.intensity),
                 range: light.range,
                 cos_outer: (angle.to_radians() / 2.0).cos(),
-                cos_inner: (angle.to_radians() / 4.0).cos(),
+                cos_inner: inner_angle.map_or_else(
+                    || (angle.to_radians() / 4.0).cos(),
+                    |v| (v.to_radians() / 2.0).cos(),
+                ),
                 cast_shadow: light.cast_shadow,
                 shadow: None,
             });

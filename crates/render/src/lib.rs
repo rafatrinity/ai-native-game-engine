@@ -55,7 +55,7 @@ pub mod raster;
 pub mod vulkan;
 
 pub use mesh::{
-    asset_camera_view, render_meshes_camera_view, render_meshes_ortho,
+    asset_camera_view, asset_lights, render_meshes_camera_view, render_meshes_ortho,
     render_meshes_ortho_with_lights, render_meshes_perspective,
     render_meshes_perspective_with_lights, MeshAnimation, MeshCameraView, MeshDraw, MeshLight,
     MeshLightKind, MeshPerspectiveView, MeshRender, MeshRenderError, MeshView, MAX_MESH_LIGHTS,
