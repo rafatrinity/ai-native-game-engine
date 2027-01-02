@@ -136,7 +136,7 @@ fn center(frame: &engine_render::Rgba8Frame) -> [u8; 4] {
 }
 
 #[test]
-fn vertices_resolvidos_e_erros_antes_do_driver() {
+fn vertices_resolvidos_e_erros_antes_do_driver() -> Result<(), Box<dyn std::error::Error>> {
     let red = quad_asset([1.0, 0.0, 0.0, 1.0]);
     let (vertices, warnings, triangles) =
         build_mesh_vertices_perspective(&[draw(&red, 0.0)], view(), &[])
@@ -350,6 +350,7 @@ fn pbr_erros_antes_do_driver() -> Result<(), Box<dyn std::error::Error>> {
         invalid,
         Err(VulkanError::InvalidDimensions { .. })
     ));
+    Ok(())
 }
 
 #[test]
@@ -425,5 +426,27 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
     assert_eq!(pixel(&cut.frame, 26, 32)?, BACKGROUND_RGBA, "mask recortou");
     let kept = pixel(&cut.frame, 38, 32)?;
     assert!(kept[2] > kept[0], "mask manteve o azul: {kept:?}");
+
+    // Luz exatamente oposta à vista no centro: toLight + view = 0.
+    // O halfway degenerado cai para `view` (mesmo fallback do CPU),
+    // sem NaN apagando o fragmento: só o ambiente permanece (sem
+    // luzes entraria a luz fixa legada, então não compara com []).
+    let opposite_light = MeshLight {
+        direction: [0.0, 0.0, 1.0],
+        cast_shadow: false,
+        ..shadow_light
+    };
+    let opposite = render_meshes_vulkan_pbr(
+        &draws,
+        view(),
+        &[opposite_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let center_px = pixel(&opposite.frame, 32, 32)?;
+    assert!(
+        center_px[2] > center_px[0] && center_px[2] > 0,
+        "halfway degenerado não apaga o centro: {center_px:?}"
+    );
     Ok(())
 }

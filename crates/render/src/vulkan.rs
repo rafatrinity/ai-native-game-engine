@@ -2448,7 +2448,7 @@ fn render_meshes_with_device(
 /// Fonte Slang vertex do PBR por fragmento: posição NDC (location 0),
 /// posição em espaço de câmera (1), normal (2), tangente+handedness
 /// (3) e UV0 (4); varyings nas mesmas locations semânticas.
-pub const MESH_PBR_VERTEX_SLANG: &str = r##"struct VSIn { float3 pos : POSITION; float clipW : TEXCOORD2; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
+pub const MESH_PBR_VERTEX_SLANG: &str = r##"struct VSIn { float3 pos : POSITION; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; float clipW : TEXCOORD2; };
 struct VSOut { float4 pos : SV_Position; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 [shader("vertex")]
 VSOut main(VSIn input)
@@ -2645,7 +2645,10 @@ float4 main(FSIn input) : SV_Target
         }
         float nDotL = max(dot(n, toLight), 0.0);
         if (active && nDotL > 0.0) {
-            float3 halfVec = normalize(toLight + view);
+            float3 halfSum = toLight + view;
+            float3 halfVec = dot(halfSum, halfSum) > 0.0
+                ? normalize(halfSum)
+                : view;
             float nDotH = max(dot(n, halfVec), 0.0);
             float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
             float distribution = a2 / (3.141592653589793 * denom * denom);
@@ -3253,11 +3256,10 @@ fn validate_pbr_shadow_inputs(scene: &MeshPbrScene) -> Result<(), VulkanError> {
     let layer_len = MESH_SHADOW_RESOLUTION
         .checked_mul(MESH_SHADOW_RESOLUTION)
         .ok_or_else(|| VulkanError::InvalidMesh("dimensão de shadow map excedeu usize".into()))?;
-    let total_len = scene
-        .shadows
-        .len()
-        .checked_mul(layer_len)
-        .ok_or_else(|| VulkanError::InvalidMesh("buffer de shadow maps excedeu usize".into()))?;
+    let total_len =
+        scene.shadows.len().checked_mul(layer_len).ok_or_else(|| {
+            VulkanError::InvalidMesh("buffer de shadow maps excedeu usize".into())
+        })?;
     if total_len > i32::MAX as usize {
         return Err(VulkanError::InvalidMesh(
             "buffer de shadow maps excede o índice máximo do shader".into(),
