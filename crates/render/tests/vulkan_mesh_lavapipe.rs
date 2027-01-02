@@ -40,7 +40,7 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Quad glTF real (importer de verdade): posições, normais +Z, índices
 /// e material PBR com a cor pedida, buffer em data URI.
-fn quad_asset(color: [f32; 3]) -> ImportedAsset {
+fn quad_asset(color: [f32; 4]) -> ImportedAsset {
     let mut buffer = Vec::new();
     for position in [
         [-0.5f32, -0.5, 0.0],
@@ -67,7 +67,7 @@ fn quad_asset(color: [f32; 3]) -> ImportedAsset {
         "scenes": [{{"nodes": [0]}}],
         "nodes": [{{"mesh": 0}}],
         "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1}}, "indices": 2, "material": 0}}]}}],
-        "materials": [{{"pbrMetallicRoughness": {{"baseColorFactor": [{}, {}, {}, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.9}}}}],
+        "materials": [{{"alphaMode": "{}", "pbrMetallicRoughness": {{"baseColorFactor": [{}, {}, {}, {}], "metallicFactor": 0.0, "roughnessFactor": 0.9}}}}],
         "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{}"}}],
         "bufferViews": [
             {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
@@ -80,9 +80,11 @@ fn quad_asset(color: [f32; 3]) -> ImportedAsset {
             {{"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}}
         ]
     }}"#,
+        if color[3] < 1.0 { "BLEND" } else { "OPAQUE" },
         color[0],
         color[1],
         color[2],
+        color[3],
         buffer.len(),
         base64_encode(&buffer)
     );
@@ -132,7 +134,7 @@ fn center(frame: &engine_render::Rgba8Frame) -> [u8; 4] {
 
 #[test]
 fn vertices_resolvidos_e_erros_antes_do_driver() {
-    let red = quad_asset([1.0, 0.0, 0.0]);
+    let red = quad_asset([1.0, 0.0, 0.0, 1.0]);
     let (vertices, warnings, triangles) =
         build_mesh_vertices_perspective(&[draw(&red, 0.0)], view(), &[])
             .unwrap_or_else(|_| std::process::abort());
@@ -180,7 +182,7 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
     let (vertex_spirv, fragment_spirv) = compile_graph_shaders(&work)?;
 
     let red = quad_asset([1.0, 0.0, 0.0]);
-    let green = quad_asset([0.0, 1.0, 0.0]);
+    let green = quad_asset([0.0, 1.0, 0.0, 1.0]);
     // Vermelho perto (z=1), verde longe (z=-1): depth decide, não a ordem.
     let draws = [draw(&green, -1.0), draw(&red, 1.0)];
     let first = render_meshes_vulkan(&draws, view(), &[], &vertex_spirv, &fragment_spirv)?;
@@ -195,5 +197,15 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
     let reversed = [draws[1], draws[0]];
     let flipped = render_meshes_vulkan(&reversed, view(), &[], &vertex_spirv, &fragment_spirv)?;
     assert_eq!(first.frame, flipped.frame, "oclusão independente da ordem");
+
+    // Alpha do destino também deve ser composto: BLEND vermelho 50% sobre
+    // opaco azul mantém alpha final 1.0 (não 0.5, que denunciaria overwrite).
+    let translucent_red = quad_asset([1.0, 0.0, 0.0, 0.5]);
+    let opaque_blue = quad_asset([0.0, 0.0, 1.0, 1.0]);
+    let layered = [draw(&opaque_blue, -1.0), draw(&translucent_red, 1.0)];
+    let composited = render_meshes_vulkan(&layered, view(), &[], &vertex_spirv, &fragment_spirv)?;
+    let blended_px = center(&composited.frame);
+    assert_eq!(blended_px[3], 255, "alpha composto sobre destino opaco: {blended_px:?}");
+    assert!(blended_px[0] > blended_px[2], "vermelho 50% sobre azul: {blended_px:?}");
     Ok(())
 }
