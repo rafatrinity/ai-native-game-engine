@@ -2160,8 +2160,8 @@ fn shade(
     // KHR_materials_clearcoat `fresnel_coat`: camada GGX própria
     // pesada por `clearcoat * F`, base por `1 - clearcoat * F`.
     let clearcoat_n_dot_v = dot(clearcoat_n, view).max(0.0);
-    let clearcoat_fresnel =
-        dielectric_reflectance + (1.0 - dielectric_reflectance) * (1.0 - clearcoat_n_dot_v).powi(5);
+    // Clearcoat usa IOR fixo 1.5 (F0 = 0.04), independente do IOR da base.
+    let clearcoat_fresnel = 0.04 + 0.96 * (1.0 - clearcoat_n_dot_v).powi(5);
     let coat_weight = (clearcoat * clearcoat_fresnel).clamp(0.0, 1.0);
     let clearcoat_a2 = {
         let r = clearcoat_roughness.clamp(0.05, 1.0);
