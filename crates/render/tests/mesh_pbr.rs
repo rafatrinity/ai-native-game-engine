@@ -2851,7 +2851,7 @@ fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
                 znear: 0.2,
             },
             CameraProjection::Orthographic {
-                xmag: -2.0,
+                xmag: 2.0,
                 ymag: 3.0,
                 zfar: 120.0,
                 znear: 0.2,
@@ -2902,7 +2902,7 @@ fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
                         ..
                     },
                 ) => {
-                    assert_eq!((xmag, ymag, near, far), (-2.0, 3.0, 0.2, 120.0));
+                    assert_eq!((xmag, ymag, near, far), (2.0, 3.0, 0.2, 120.0));
                     assert_eq!(camera_position, [0.0, 0.0, 8.0]);
                     assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
                 }
@@ -2913,10 +2913,10 @@ fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
 }
 
 #[test]
-fn camera_gltf_ortografica_flip_e_clipping() {
-    // xmag negativo espelha: quad deslocado +x aparece à esquerda.
+fn camera_gltf_ortografica_positiva_e_clipping() {
+    // Semi-extensões positivas preservam a orientação: quad +x aparece à direita.
     let mut asset = camera_asset(CameraProjection::Orthographic {
-        xmag: -1.0,
+        xmag: 1.0,
         ymag: 1.0,
         zfar: 100.0,
         znear: 0.0,
@@ -2932,8 +2932,8 @@ fn camera_gltf_ortografica_flip_e_clipping() {
         .unwrap_or_else(|| std::process::abort());
     let out =
         render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
-    assert!(pixel(&out.frame, 6, 16)[0] > 100);
-    assert_eq!(pixel(&out.frame, 26, 16), [16, 24, 40, 255]);
+    assert_eq!(pixel(&out.frame, 6, 16), [16, 24, 40, 255]);
+    assert!(pixel(&out.frame, 26, 16)[0] > 100);
     // Near além do quad (distância 8): clipping remove tudo.
     let asset = camera_asset(CameraProjection::Orthographic {
         xmag: 1.0,
@@ -3037,6 +3037,22 @@ fn camera_gltf_direta_invalida_reprova_sem_panic() {
                 znear: 0.0,
             }
         }),
+        Box::new(|a| {
+            a.cameras[0].projection = CameraProjection::Orthographic {
+                xmag: -1.0,
+                ymag: 1.0,
+                zfar: 10.0,
+                znear: 0.0,
+            }
+        }),
+        Box::new(|a| {
+            a.cameras[0].projection = CameraProjection::Orthographic {
+                xmag: 1.0,
+                ymag: -1.0,
+                zfar: 10.0,
+                znear: 0.0,
+            }
+        }),
         // Shear na pose da câmera continua sem decomposição válida.
         Box::new(|a| a.nodes[1].transform[0][1] = 0.5),
         // Reflexão (determinante negativo) nunca vira quaternion de rotação.
@@ -3113,7 +3129,7 @@ fn camera_gltf_clipping_far_e_vistas_invalidas() {
     // Ortográfica com far menor que a distância idem; sem nós, None.
     let asset = camera_asset(CameraProjection::Orthographic {
         xmag: 1.0,
-        ymag: -1.0,
+        ymag: 1.0,
         zfar: 4.0,
         znear: 0.0,
     });
