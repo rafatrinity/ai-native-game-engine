@@ -89,7 +89,7 @@ pub struct MeshPerspectiveView {
 /// [`render_meshes_camera_view`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MeshCameraView {
-    /// Ortográfica: semi-extensões com sinal (negativo espelha).
+    /// Ortográfica: semi-extensões positivas conforme glTF 2.0.
     Orthographic {
         /// Largura do frame.
         width: u32,
@@ -830,9 +830,9 @@ fn camera_projection_valid(projection: &CameraProjection) -> bool {
             znear,
         } => {
             xmag.is_finite()
-                && xmag != 0.0
+                && xmag > 0.0
                 && ymag.is_finite()
-                && ymag != 0.0
+                && ymag > 0.0
                 && znear.is_finite()
                 && znear >= 0.0
                 && zfar.is_finite()
@@ -2051,7 +2051,7 @@ pub fn render_meshes_perspective_with_lights(
 
 /// Renderiza com a vista de câmera glTF resolvida (fatia 15 da
 /// #161): perspectiva honra `aspectRatio`/`zfar` opcionais;
-/// ortográfica honra `xmag`/`ymag` com sinal e clipping near/far.
+/// ortográfica exige `xmag`/`ymag` positivos e aplica clipping near/far.
 ///
 /// # Errors
 /// [`MeshRenderError`] em vista/draw/luz inválidos.
@@ -2072,9 +2072,9 @@ pub fn render_meshes_camera_view(
             camera_rotation,
         } => {
             if !xmag.is_finite()
-                || xmag == 0.0
+                || xmag <= 0.0
                 || !ymag.is_finite()
-                || ymag == 0.0
+                || ymag <= 0.0
                 || !near.is_finite()
                 || near < 0.0
                 || !far.is_finite()
