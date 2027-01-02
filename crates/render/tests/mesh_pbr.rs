@@ -3272,6 +3272,20 @@ fn camera_gltf_clipping_far_e_vistas_invalidas() {
     ] {
         assert!(render_meshes_camera_view(&[draw], view, &[]).is_err());
     }
+    // Conversão p/ Vulkan PBR (fatia 19): só perspectiva com far e
+    // aspecto do frame; ortográfica/sem far/aspecto diverso = None.
+    let converted = perspective(64, 1.0, Some(2.0), 0.1, Some(50.0), pos, rot)
+        .perspective_view()
+        .unwrap_or_else(|| std::process::abort());
+    assert_eq!((converted.width, converted.height), (64, 32));
+    assert!((converted.fov_deg - 1.0f64.to_degrees()).abs() < 1e-12);
+    assert_eq!(converted.far, 50.0);
+    assert!(perspective(64, 1.0, None, 0.1, None, pos, rot)
+        .perspective_view()
+        .is_none());
+    assert!(perspective(64, 1.0, Some(1.0), 0.1, Some(50.0), pos, rot)
+        .perspective_view()
+        .is_none());
     // Câmera filha via DFS e pose rotacionada 180° em Y (olha +z):
     // quad atrás da câmera não desenha.
     let mut asset = camera_asset(CameraProjection::Perspective {

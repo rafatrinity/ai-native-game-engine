@@ -45,7 +45,13 @@
 //! (pose/projeção do asset, animação selecionada incluída) com
 //! diagnóstico `RENDER_GLTF_CAMERA_USED` no lugar do warning de
 //! componente ausente; sem câmera glTF, warning/legado atuais;
-//! debug AABB segue legado. `seed` não altera o raster estático
+//! debug AABB segue legado. Backend (fatia 19 da #169):
+//! `extensions["engine:render"] = {"backend": "vulkan-pbr"}` numa
+//! entidade liga o PBR por fragmento no Vulkan lavapipe no pass
+//! `color` de mesh (feature `vulkan` deste crate + slangc pinado),
+//! com diagnóstico `RENDER_VULKAN_PBR_USED`; ausente/`cpu` é o
+//! legado byte a byte, e pedido sem feature/vista perspectiva/mesh
+//! reprova estruturado antes de publicar PNG, sem fallback CPU. `seed` não altera o raster estático
 //! determinístico e `budget` é trivialmente atendido (custo e GPU são
 //! zero no caminho CPU). Sem frame `color` nem `albedo` produzido,
 //! `black_frame` é `true` — nenhum dos dois finge sucesso; com um
@@ -111,12 +117,12 @@ use engine_render::{
     asset_camera_view, asset_lights, encode_png_cancellable, rasterize_debug_ortho_cancellable,
     rasterize_ortho_cancellable, render_meshes_camera_view, render_meshes_ortho_with_lights,
     render_meshes_perspective_with_lights, CpuDebugView, MeshAnimation, MeshDraw, MeshLight,
-    MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError, SnapshotBody,
-    SnapshotBodyKind, MAX_MESH_LIGHTS,
+    MeshLightKind, MeshPerspectiveView, MeshRender, MeshView, OrthoView, PngError, RasterError,
+    SnapshotBody, SnapshotBodyKind, MAX_MESH_LIGHTS,
 };
 use engine_scene::{
-    parse_animation_selection, AffineTransform, Component as SceneComponent, Entity, LightKind,
-    Scene,
+    parse_animation_selection, parse_render_backend, AffineTransform, Component as SceneComponent,
+    Entity, LightKind, RenderBackend, Scene,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -982,6 +988,72 @@ struct MeshSpec {
     entity_index: usize,
 }
 
+/// Frame Vulkan PBR opt-in (fatia 19 da #169). Sem a feature
+/// `vulkan`, ou sem vista perspectiva compatível, reprova
+/// estruturado antes de publicar PNG — nunca cai para CPU.
+#[cfg(feature = "vulkan")]
+fn render_vulkan_pbr(
+    draws: &[MeshDraw<'_>],
+    view: Option<MeshPerspectiveView>,
+    lights: &[MeshLight],
+    scene_path: &str,
+) -> Result<MeshRender, ToolError> {
+    let view = view.ok_or_else(|| {
+        ToolError::new(
+            "RENDER_VULKAN_REQUIRES_PERSPECTIVE",
+            "engine:render vulkan-pbr exige câmera perspectiva da cena ou câmera glTF perspectiva com far e aspecto do frame.",
+            Some("Declare projection perspective com near/far ou volte o backend para cpu."),
+        )
+        .file(scene_path.to_owned())
+        .pointer("/entities".to_owned())
+    })?;
+    let work = std::env::temp_dir().join(format!("engine-mcp-vulkan-pbr-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|error| {
+        ToolError::new(
+            "RENDER_MESH_FAILED",
+            format!("Diretório temporário de shaders inacessível: {error}."),
+            None,
+        )
+        .file(scene_path.to_owned())
+    })?;
+    let result = engine_render::compile_mesh_pbr_shaders(&work).and_then(
+        |(vertex_spirv, fragment_spirv)| {
+            engine_render::render_meshes_vulkan_pbr(
+                draws,
+                view,
+                lights,
+                &vertex_spirv,
+                &fragment_spirv,
+            )
+        },
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    result.map_err(|error| {
+        ToolError::new(
+            "RENDER_MESH_FAILED",
+            error.to_string(),
+            Some("Corrija câmera/transform/mesh da cena ou o ambiente Vulkan/slangc."),
+        )
+        .file(scene_path.to_owned())
+    })
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn render_vulkan_pbr(
+    _draws: &[MeshDraw<'_>],
+    _view: Option<MeshPerspectiveView>,
+    _lights: &[MeshLight],
+    scene_path: &str,
+) -> Result<MeshRender, ToolError> {
+    Err(ToolError::new(
+        "RENDER_VULKAN_NOT_COMPILED",
+        "engine:render vulkan-pbr pedido, mas este servidor MCP foi compilado sem a feature vulkan; nenhum PNG CPU foi substituído.",
+        Some("Recompile com a feature vulkan ou declare backend cpu."),
+    )
+    .file(scene_path.to_owned())
+    .pointer("/entities".to_owned()))
+}
+
 /// Erro estruturado de seleção de animação, com pointer da entidade.
 fn animation_error(scene_path: &str, entity_index: usize, message: String) -> ToolError {
     ToolError::new(
@@ -1318,6 +1390,38 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
             .filter_map(|e| serde_json::from_value::<Entity>(e.clone()).ok())
             .collect(),
     );
+
+    // Backend declarado (fatia 19 da #169) sobre as entidades cruas:
+    // malformado ou declarado em mais de uma entidade reprova antes
+    // de qualquer captura, mesmo debug-only.
+    let mut backend = RenderBackend::Cpu;
+    let mut backend_entity: Option<usize> = None;
+    for (entity_index, entity) in entities.iter().enumerate() {
+        let declared = parse_render_backend(entity.get("extensions")).map_err(|error| {
+            ToolError::new(
+                "RENDER_INVALID_RENDER_BACKEND",
+                format!("Seleção engine:render inválida: {error}."),
+                Some("Declare extensions[\"engine:render\"] = {\"backend\": \"cpu\" | \"vulkan-pbr\"} em uma só entidade."),
+            )
+            .file(scene_path.clone())
+            .pointer(format!("/entities/{entity_index}/extensions/engine:render"))
+        })?;
+        if let Some(declared) = declared {
+            if let Some(first) = backend_entity {
+                return Err(ToolError::new(
+                    "RENDER_INVALID_RENDER_BACKEND",
+                    format!(
+                        "engine:render declarado nas entidades {first} e {entity_index}; declare em uma só."
+                    ),
+                    Some("Remova a declaração duplicada."),
+                )
+                .file(scene_path.clone())
+                .pointer(format!("/entities/{entity_index}/extensions/engine:render")));
+            }
+            backend_entity = Some(entity_index);
+            backend = declared;
+        }
+    }
 
     // Câmera: a entidade precisa existir na cena; o centro da vista é a
     // posição declarada dela. Sem componente camera é warning, não
@@ -1667,6 +1771,15 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
         // Fatia 5 da #141: com mesh_renderer, `color` é o frame PBR
         // das malhas; corpos/debug seguem AABB com diagnóstico.
         let mut mesh_color = None;
+        if backend == RenderBackend::VulkanPbr && wants_color && mesh_specs.is_empty() {
+            return Err(ToolError::new(
+                "RENDER_VULKAN_REQUIRES_MESH",
+                "engine:render vulkan-pbr exige ao menos um mesh_renderer no pass color.",
+                Some("Declare mesh_renderer ou volte o backend para cpu."),
+            )
+            .file(scene_path.clone())
+            .pointer("/entities".to_owned()));
+        }
         if !mesh_specs.is_empty() {
             if wants_debug {
                 diagnostics.push(diagnostic(
@@ -1841,75 +1954,117 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         Some(json!({ "camera_entity": camera_entity })),
                     ));
                 }
-                let rendered = match (projection, gltf_camera) {
-                    (_, Some(view)) => render_meshes_camera_view(&draws, view, &lights),
-                    (Some("perspective"), None) => {
-                        let component = camera_component.as_ref().ok_or_else(|| {
-                            ToolError::new(
-                                "RENDER_INVALID_CAMERA",
-                                "Câmera perspectiva ausente.",
-                                None,
-                            )
-                        })?;
-                        let near = component.get("near").and_then(Value::as_f64);
-                        let far = component.get("far").and_then(Value::as_f64);
-                        let (Some(near), Some(far)) = (near, far) else {
-                            return Err(ToolError::new(
-                                "RENDER_INVALID_CAMERA",
-                                "Câmera perspectiva sem near/far para render de mesh.",
-                                Some("Declare 0 < near < far finitos no componente camera."),
-                            )
-                            .file(scene_path.clone())
-                            .pointer(format!("/entities/{camera_index}/components")));
-                        };
-                        render_meshes_perspective_with_lights(
-                            &draws,
-                            MeshPerspectiveView {
-                                width,
-                                height,
-                                fov_deg: component
-                                    .get("fov_deg")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(60.0),
-                                near,
-                                far,
-                                camera_position,
-                                camera_rotation,
-                            },
-                            &lights,
-                        )
-                    }
-                    (_, None) => {
-                        let ortho_size = camera_component
-                            .as_ref()
-                            .and_then(|c| c.get("ortho_size"))
-                            .and_then(Value::as_f64)
-                            .filter(|v| v.is_finite() && *v > 0.0);
-                        render_meshes_ortho_with_lights(
-                            &draws,
-                            MeshView {
-                                view: OrthoView {
+                let rendered = if backend == RenderBackend::VulkanPbr {
+                    let view = match (projection, gltf_camera) {
+                        (_, Some(view)) => view.perspective_view(),
+                        (Some("perspective"), None) => {
+                            let component = camera_component.as_ref();
+                            let near = component
+                                .and_then(|c| c.get("near"))
+                                .and_then(Value::as_f64);
+                            let far = component.and_then(|c| c.get("far")).and_then(Value::as_f64);
+                            match (near, far) {
+                                (Some(near), Some(far)) => Some(MeshPerspectiveView {
                                     width,
                                     height,
-                                    pixels_per_meter: f64::from(height)
-                                        / ortho_size.unwrap_or(VIEW_HEIGHT_METERS),
-                                    center: [0.0, 0.0],
+                                    fov_deg: component
+                                        .and_then(|c| c.get("fov_deg"))
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(60.0),
+                                    near,
+                                    far,
+                                    camera_position,
+                                    camera_rotation,
+                                }),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    deadline.check()?;
+                    let rendered = render_vulkan_pbr(&draws, view, &lights, &scene_path)?;
+                    diagnostics.push(diagnostic(
+                        "RENDER_VULKAN_PBR_USED",
+                        "info",
+                        Some(&scene_path),
+                        Some("/entities"),
+                        "Pass color renderizado no backend Vulkan PBR (engine:render vulkan-pbr)."
+                            .to_owned(),
+                        "Remova engine:render ou declare backend cpu para o raster CPU legado.",
+                        Some(json!({ "backend": "vulkan-pbr" })),
+                    ));
+                    rendered
+                } else {
+                    match (projection, gltf_camera) {
+                        (_, Some(view)) => render_meshes_camera_view(&draws, view, &lights),
+                        (Some("perspective"), None) => {
+                            let component = camera_component.as_ref().ok_or_else(|| {
+                                ToolError::new(
+                                    "RENDER_INVALID_CAMERA",
+                                    "Câmera perspectiva ausente.",
+                                    None,
+                                )
+                            })?;
+                            let near = component.get("near").and_then(Value::as_f64);
+                            let far = component.get("far").and_then(Value::as_f64);
+                            let (Some(near), Some(far)) = (near, far) else {
+                                return Err(ToolError::new(
+                                    "RENDER_INVALID_CAMERA",
+                                    "Câmera perspectiva sem near/far para render de mesh.",
+                                    Some("Declare 0 < near < far finitos no componente camera."),
+                                )
+                                .file(scene_path.clone())
+                                .pointer(format!("/entities/{camera_index}/components")));
+                            };
+                            render_meshes_perspective_with_lights(
+                                &draws,
+                                MeshPerspectiveView {
+                                    width,
+                                    height,
+                                    fov_deg: component
+                                        .get("fov_deg")
+                                        .and_then(Value::as_f64)
+                                        .unwrap_or(60.0),
+                                    near,
+                                    far,
+                                    camera_position,
+                                    camera_rotation,
                                 },
-                                camera_position,
-                                camera_rotation,
-                            },
-                            &lights,
-                        )
+                                &lights,
+                            )
+                        }
+                        (_, None) => {
+                            let ortho_size = camera_component
+                                .as_ref()
+                                .and_then(|c| c.get("ortho_size"))
+                                .and_then(Value::as_f64)
+                                .filter(|v| v.is_finite() && *v > 0.0);
+                            render_meshes_ortho_with_lights(
+                                &draws,
+                                MeshView {
+                                    view: OrthoView {
+                                        width,
+                                        height,
+                                        pixels_per_meter: f64::from(height)
+                                            / ortho_size.unwrap_or(VIEW_HEIGHT_METERS),
+                                        center: [0.0, 0.0],
+                                    },
+                                    camera_position,
+                                    camera_rotation,
+                                },
+                                &lights,
+                            )
+                        }
                     }
-                }
-                .map_err(|error| {
-                    ToolError::new(
-                        "RENDER_MESH_FAILED",
-                        error.to_string(),
-                        Some("Corrija câmera/transform/mesh da cena."),
-                    )
-                    .file(scene_path.clone())
-                })?;
+                    .map_err(|error| {
+                        ToolError::new(
+                            "RENDER_MESH_FAILED",
+                            error.to_string(),
+                            Some("Corrija câmera/transform/mesh da cena."),
+                        )
+                        .file(scene_path.clone())
+                    })?
+                };
                 deadline.check()?;
                 for warning in rendered.warnings {
                     diagnostics.push(diagnostic(
@@ -2581,6 +2736,91 @@ mod tests {
             codes(&debug).contains(&"RENDER_MESH_NOT_IN_DEBUG_PASSES"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn render_backend_extension_opt_in_vulkan_pbr() {
+        // Fatia 19 da #169: engine:render seleciona o backend do color.
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene_with = |projection: &str, backend: &str| {
+            format!(
+                r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"main_camera","transform":{{"position":[0.0,0.0,8.0]}},"components":[{{"type":"camera","projection":"{projection}","fov_deg":60.0,"ortho_size":4.0,"near":0.1,"far":100.0,"main":true}}]}},{{"id":"hero","transform":{{"position":[0.0,0.0,0.0],"scale":[4.0,4.0,1.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf"}},"material":"materials/hero.material.json"}}],"extensions":{{"engine:render":{{"backend":"{backend}"}}}}}}]}}"#
+            )
+        };
+        let write_scene = |scene: &str| {
+            assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        };
+        // cpu explícito captura como o legado, sem diagnóstico Vulkan.
+        write_scene(&scene_with("perspective", "cpu"));
+        let cpu = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(cpu["images"].as_array().map(Vec::len), Some(1), "{cpu}");
+        assert!(!codes(&cpu).contains(&"RENDER_VULKAN_PBR_USED"), "{cpu}");
+        // Malformado reprova antes de publicar PNG novo.
+        write_scene(&scene_with("perspective", "gpu"));
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_INVALID_RENDER_BACKEND")
+        );
+        // Duas declarações reprovam; vulkan-pbr sem mesh também.
+        let duplicate = scene_with("perspective", "cpu").replace(
+            r#""main":true}]"#,
+            r#""main":true}],"extensions":{"engine:render":{"backend":"cpu"}}"#,
+        );
+        write_scene(&duplicate);
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_INVALID_RENDER_BACKEND")
+        );
+        write_scene(&SCENE.replace(
+            r#"{"id":"hero","transform""#,
+            r#"{"id":"hero","extensions":{"engine:render":{"backend":"vulkan-pbr"}},"transform""#,
+        ));
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_VULKAN_REQUIRES_MESH")
+        );
+        // Ortográfica + vulkan-pbr: sem feature / sem perspectiva.
+        write_scene(&scene_with("orthographic", "vulkan-pbr"));
+        let error = fixture.capture(json!({})).err();
+        #[cfg(not(feature = "vulkan"))]
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_VULKAN_NOT_COMPILED")
+        );
+        #[cfg(feature = "vulkan")]
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_VULKAN_REQUIRES_PERSPECTIVE")
+        );
+        // Perspectiva + vulkan-pbr.
+        write_scene(&scene_with("perspective", "vulkan-pbr"));
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let error = fixture.capture(json!({})).err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code.as_ref()),
+                Some("RENDER_VULKAN_NOT_COMPILED")
+            );
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+                println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida");
+                return;
+            }
+            let first = fixture.capture(json!({})).unwrap_or(Value::Null);
+            let second = fixture.capture(json!({})).unwrap_or(Value::Null);
+            assert_eq!(first["black_frame"], false, "{first}");
+            assert!(codes(&first).contains(&"RENDER_VULKAN_PBR_USED"), "{first}");
+            assert_eq!(
+                first["images"][0]["sha256"], second["images"][0]["sha256"],
+                "determinismo no driver"
+            );
+        }
     }
 
     #[test]

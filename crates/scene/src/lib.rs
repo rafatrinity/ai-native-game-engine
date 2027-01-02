@@ -456,6 +456,101 @@ pub fn parse_animation_selection(
     }))
 }
 
+/// Chave namespaced da seleção declarativa de backend de render
+/// (fatia 19 da #169): `extensions["engine:render"] =
+/// {"backend": "cpu" | "vulkan-pbr"}`, sem mudar o schema IR/MCP v1
+/// congelado. Ausente = CPU legado.
+pub const RENDER_EXTENSION_KEY: &str = "engine:render";
+
+/// Backend do frame color declarado na cena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderBackend {
+    /// Raster CPU legado (default sem a extensão).
+    Cpu,
+    /// PBR por fragmento no Vulkan lavapipe (fatia 18 da #167).
+    VulkanPbr,
+}
+
+/// Seleção `engine:render` malformada/conflitante (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderBackendError {
+    message: String,
+}
+
+impl std::fmt::Display for RenderBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for RenderBackendError {}
+
+/// Lê a seleção `engine:render` das `extensions` declaradas.
+/// Ausente é `Ok(None)` (legado CPU). Presente e malformada
+/// (não-objeto, chave desconhecida, `backend` ausente ou fora de
+/// `"cpu"`/`"vulkan-pbr"`) é erro, nunca fallback silencioso.
+pub fn parse_render_backend(
+    extensions: Option<&serde_json::Value>,
+) -> Result<Option<RenderBackend>, RenderBackendError> {
+    let invalid = |reason: &str| RenderBackendError {
+        message: format!("{RENDER_EXTENSION_KEY} {reason}"),
+    };
+    let Some(extensions) = extensions else {
+        return Ok(None);
+    };
+    let extensions = extensions
+        .as_object()
+        .ok_or_else(|| invalid("requires extensions to be an object"))?;
+    let Some(selection) = extensions.get(RENDER_EXTENSION_KEY) else {
+        return Ok(None);
+    };
+    let selection = selection
+        .as_object()
+        .ok_or_else(|| invalid("must be an object {backend}"))?;
+    let mut unknown: Vec<&str> = selection
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "backend")
+        .collect();
+    unknown.sort_unstable();
+    if let Some(key) = unknown.first() {
+        return Err(invalid(&format!("has unknown key '{key}'")));
+    }
+    match selection.get("backend").and_then(serde_json::Value::as_str) {
+        Some("cpu") => Ok(Some(RenderBackend::Cpu)),
+        Some("vulkan-pbr") => Ok(Some(RenderBackend::VulkanPbr)),
+        _ => Err(invalid("backend must be \"cpu\" or \"vulkan-pbr\"")),
+    }
+}
+
+/// Resolve o backend declarado na cena: no máximo uma entidade pode
+/// declarar `engine:render` (duas declarações, mesmo iguais, são
+/// ambíguas e reprovam). Ausente em todas = [`RenderBackend::Cpu`].
+/// O erro nomeia o índice da entidade declarante.
+pub fn resolve_render_backend(entities: &[Entity]) -> Result<RenderBackend, RenderBackendError> {
+    let mut found: Option<(usize, RenderBackend)> = None;
+    for (index, entity) in entities.iter().enumerate() {
+        if entity.extensions.is_empty() {
+            continue;
+        }
+        let declared =
+            parse_render_backend(Some(&serde_json::Value::Object(entity.extensions.clone())))
+                .map_err(|error| RenderBackendError {
+                    message: format!("entidade {index} ('{}'): {error}", entity.id.as_str()),
+                })?;
+        if let Some(backend) = declared {
+            if let Some((first, _)) = found {
+                return Err(RenderBackendError {
+                    message: format!(
+                        "{RENDER_EXTENSION_KEY} declarado nas entidades {first} e {index}; declare em uma só"
+                    ),
+                });
+            }
+            found = Some((index, backend));
+        }
+    }
+    Ok(found.map_or(RenderBackend::Cpu, |(_, backend)| backend))
+}
+
 /// Entidade de cena (IR v1: `id` e `components` obrigatórios).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entity {
@@ -1625,6 +1720,52 @@ mod tests {
         // extensions não-objeto também reprova no parse compartilhado.
         assert!(parse_animation_selection(Some(&serde_json::json!([]))).is_err());
         assert_eq!(parse_animation_selection(None).ok(), Some(None));
+    }
+
+    #[test]
+    fn render_backend_selection_parsed_and_resolved() {
+        // Fatia 19 da #169: ausente = CPU; cpu/vulkan-pbr estritos.
+        let parse = |raw: &str| {
+            let e: Entity = serde_json::from_str(raw).unwrap_or_else(|_| entity("fallback"));
+            resolve_render_backend(std::slice::from_ref(&e))
+        };
+        assert_eq!(
+            parse(r#"{"id":"e","components":[]}"#).ok(),
+            Some(RenderBackend::Cpu)
+        );
+        assert_eq!(
+            parse(r#"{"id":"e","components":[],"extensions":{"engine:render":{"backend":"cpu"}}}"#)
+                .ok(),
+            Some(RenderBackend::Cpu)
+        );
+        assert_eq!(
+            parse(
+                r#"{"id":"e","components":[],"extensions":{"engine:render":{"backend":"vulkan-pbr"}}}"#
+            )
+            .ok(),
+            Some(RenderBackend::VulkanPbr)
+        );
+        for raw in [
+            r#"{"id":"e","components":[],"extensions":{"engine:render":0}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:render":{}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:render":{"backend":"gpu"}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:render":{"backend":1}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:render":{"backend":"cpu","msaa":4}}}"#,
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+        assert!(parse_render_backend(Some(&serde_json::json!([]))).is_err());
+        assert_eq!(parse_render_backend(None).ok(), Some(None));
+        // Duas declarações reprovam, mesmo iguais.
+        let one: Entity = serde_json::from_str(
+            r#"{"id":"a","components":[],"extensions":{"engine:render":{"backend":"cpu"}}}"#,
+        )
+        .unwrap_or_else(|_| entity("fallback"));
+        let two: Entity = serde_json::from_str(
+            r#"{"id":"b","components":[],"extensions":{"engine:render":{"backend":"cpu"}}}"#,
+        )
+        .unwrap_or_else(|_| entity("fallback"));
+        assert!(resolve_render_backend(&[one, two]).is_err());
     }
 
     #[test]

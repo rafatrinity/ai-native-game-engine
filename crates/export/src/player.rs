@@ -17,7 +17,12 @@
 //! `extensions["engine:animation"]` (fatia 13 da #157) é amostrada
 //! no frame final em `ticks / tick_rate_hz`; o `time_seconds`
 //! declarado não define esse instante (vale p/ o `render_capture`
-//! MCP, frame 0).
+//! MCP, frame 0). Backend do frame (fatia 19 da #169):
+//! `extensions["engine:render"] = {"backend": "vulkan-pbr"}` numa
+//! entidade liga o PBR por fragmento no Vulkan lavapipe (feature
+//! `vulkan` deste crate + slangc pinado em runtime); ausente/`cpu`
+//! é o raster CPU legado byte a byte, e pedido sem feature/vista
+//! perspectiva reprova estruturado, sem fallback silencioso.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,10 +34,14 @@ use engine_physics::{Vec3, WorldConfig};
 use engine_render::{
     asset_camera_view, asset_lights, encode_png, render_meshes_camera_view,
     render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, MeshAnimation,
-    MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, MAX_MESH_LIGHTS,
+    MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshRender, MeshView, OrthoView,
+    MAX_MESH_LIGHTS,
 };
 use engine_runtime::{Runtime, RuntimeError};
-use engine_scene::{AffineTransform, Component, Entity, LightKind, Projection, Scene};
+use engine_scene::{
+    resolve_render_backend, AffineTransform, Component, Entity, LightKind, Projection,
+    RenderBackend, Scene,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -263,6 +272,59 @@ fn join_pak_path(dir: &str, uri: &str) -> Option<String> {
     }
 }
 
+/// Frame Vulkan PBR opt-in (fatia 19 da #169). Sem a feature
+/// `vulkan`, ou sem vista perspectiva compatível, reprova
+/// estruturado — nunca cai para o raster CPU em silêncio. Com a
+/// feature, compila os shaders pelo Slang pinado em diretório
+/// temporário próprio e renderiza no lavapipe/adapter fallback
+/// validado pelo `engine-render`.
+#[cfg(feature = "vulkan")]
+fn render_vulkan_pbr(
+    draws: &[MeshDraw<'_>],
+    view: Option<MeshPerspectiveView>,
+    lights: &[MeshLight],
+) -> Result<MeshRender, PlayerError> {
+    let view = view.ok_or_else(|| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_VULKAN_REQUIRES_PERSPECTIVE",
+            "engine:render vulkan-pbr exige câmera perspectiva da cena ou câmera glTF perspectiva com far e aspecto do frame.",
+        )
+    })?;
+    let work =
+        std::env::temp_dir().join(format!("engine-player-vulkan-pbr-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|error| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_RENDER_FAILED",
+            format!("Diretório temporário de shaders inacessível: {error}."),
+        )
+    })?;
+    let result = engine_render::compile_mesh_pbr_shaders(&work).and_then(
+        |(vertex_spirv, fragment_spirv)| {
+            engine_render::render_meshes_vulkan_pbr(
+                draws,
+                view,
+                lights,
+                &vertex_spirv,
+                &fragment_spirv,
+            )
+        },
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    result.map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn render_vulkan_pbr(
+    _draws: &[MeshDraw<'_>],
+    _view: Option<MeshPerspectiveView>,
+    _lights: &[MeshLight],
+) -> Result<MeshRender, PlayerError> {
+    Err(PlayerError::invalid(
+        "EXPORT_PLAYER_VULKAN_NOT_COMPILED",
+        "engine:render vulkan-pbr pedido, mas este player foi compilado sem a feature vulkan; nenhum frame CPU foi substituído.",
+    ))
+}
+
 /// Frame gráfico da cena de entrada (fatia 1 da #127): importa os
 /// glTF dos `mesh_renderer` a partir do `.pak` (dependências contidas
 /// no pacote) e rasteriza com PBR por fatores no tier CPU. Mesh
@@ -328,6 +390,13 @@ fn render_scene_frame(
             time_seconds: animation_time_seconds,
         }));
     }
+    // Backend declarado (fatia 19 da #169), validado antes do frame.
+    let backend = resolve_render_backend(entities).map_err(|error| {
+        PlayerError::invalid(
+            "EXPORT_PLAYER_INVALID_RENDER_BACKEND",
+            format!("Seleção engine:render inválida: {error}."),
+        )
+    })?;
     // Vista a partir da câmera principal (ou primeira câmera).
     let mut camera_position = [0.0, 0.0, 0.0];
     let mut camera_rotation = [0.0, 0.0, 0.0, 1.0];
@@ -584,10 +653,9 @@ fn render_scene_frame(
         }
         found
     };
-    let rendered = match (perspective, asset_camera) {
-        (Some((fov_deg, near, far)), _) => render_meshes_perspective_with_lights(
-            &mesh_draws,
-            MeshPerspectiveView {
+    let rendered = if backend == RenderBackend::VulkanPbr {
+        let view = match (perspective, asset_camera) {
+            (Some((fov_deg, near, far)), _) => Some(MeshPerspectiveView {
                 width: FRAME_WIDTH,
                 height: FRAME_HEIGHT,
                 fov_deg,
@@ -595,26 +663,48 @@ fn render_scene_frame(
                 far,
                 camera_position,
                 camera_rotation,
-            },
-            &lights,
-        ),
-        (None, Some(view)) => render_meshes_camera_view(&mesh_draws, view, &lights),
-        (None, None) => render_meshes_ortho_with_lights(
-            &mesh_draws,
-            MeshView {
-                view: OrthoView {
+            }),
+            (None, Some(view)) => view.perspective_view(),
+            (None, None) => None,
+        };
+        let rendered = render_vulkan_pbr(&mesh_draws, view, &lights)?;
+        warnings.push(
+            "frame color renderizado no backend Vulkan PBR (engine:render vulkan-pbr)".to_owned(),
+        );
+        rendered
+    } else {
+        match (perspective, asset_camera) {
+            (Some((fov_deg, near, far)), _) => render_meshes_perspective_with_lights(
+                &mesh_draws,
+                MeshPerspectiveView {
                     width: FRAME_WIDTH,
                     height: FRAME_HEIGHT,
-                    pixels_per_meter,
-                    center: [0.0, 0.0],
+                    fov_deg,
+                    near,
+                    far,
+                    camera_position,
+                    camera_rotation,
                 },
-                camera_position,
-                camera_rotation,
-            },
-            &lights,
-        ),
-    }
-    .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))?;
+                &lights,
+            ),
+            (None, Some(view)) => render_meshes_camera_view(&mesh_draws, view, &lights),
+            (None, None) => render_meshes_ortho_with_lights(
+                &mesh_draws,
+                MeshView {
+                    view: OrthoView {
+                        width: FRAME_WIDTH,
+                        height: FRAME_HEIGHT,
+                        pixels_per_meter,
+                        center: [0.0, 0.0],
+                    },
+                    camera_position,
+                    camera_rotation,
+                },
+                &lights,
+            ),
+        }
+        .map_err(|error| PlayerError::invalid("EXPORT_PLAYER_RENDER_FAILED", error.to_string()))?
+    };
     warnings.extend(rendered.warnings);
     let frame_hash = {
         let mut hasher = Sha256::new();

@@ -269,6 +269,26 @@ sempre com a feature; lavapipe gated no mesmo job: textura amostrada
 por fragmento em regiões distintas do mesmo quad, mask recortando
 parte do quad, determinismo byte a byte).
 
+## Player/MCP opt-in no Vulkan PBR (fatia 19 da #169)
+
+Player standalone e `render_capture` do MCP ligam o caminho acima
+por declaração na cena: uma entidade com
+`extensions["engine:render"] = {"backend": "vulkan-pbr"}` (parser
+fail-closed em `engine-scene`, sem mudar schema IR/MCP v1). Ausente
+ou `"cpu"` mantém o raster CPU legado byte a byte nos dois.
+`"vulkan-pbr"` exige feature `vulkan` do crate consumidor
+(`engine-export`/`engine-mcp` repassam `engine-render/vulkan`),
+`slangc` pinado em runtime para compilar os shaders PBR, vista
+perspectiva compatível e (no MCP) ao menos um `mesh_renderer`;
+pedido sem feature/vista/mesh reprova com código estável próprio
+antes de qualquer frame/PNG, nunca com fallback CPU silencioso.
+Sucesso é sinalizado (warning do player, diagnóstico
+`RENDER_VULKAN_PBR_USED` do MCP); debug passes do MCP seguem CPU.
+Provas e2e gated no job lavapipe existente (player `.pak` e
+`render_capture`, frame não-fundo e determinístico no mesmo
+driver); seleção/erro sem feature rodam no tier padrão. SPIR-V
+embutido e troca do default ficam fora.
+
 ## Passes de debug no tier CPU (fatia da #48)
 
 `rasterize_debug_ortho(bodies, CpuDebugView)` produz

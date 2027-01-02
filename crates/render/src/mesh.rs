@@ -142,6 +142,44 @@ pub enum MeshCameraView {
     },
 }
 
+impl MeshCameraView {
+    /// Converte para a vista perspectiva do backend Vulkan PBR
+    /// (fatia 19 da #169). `None` quando a câmera é ortográfica,
+    /// não declara `far` finito ou declara aspecto diferente do
+    /// frame — o chamador reprova estruturado, sem inventar vista
+    /// nem mudar o enquadramento em silêncio.
+    #[must_use]
+    pub fn perspective_view(&self) -> Option<MeshPerspectiveView> {
+        match *self {
+            Self::Perspective {
+                width,
+                height,
+                yfov_rad,
+                aspect_ratio,
+                near,
+                far: Some(far),
+                camera_position,
+                camera_rotation,
+            } if height > 0
+                && aspect_ratio.is_none_or(|aspect| {
+                    (aspect - f64::from(width) / f64::from(height)).abs() <= 1e-9
+                }) =>
+            {
+                Some(MeshPerspectiveView {
+                    width,
+                    height,
+                    fov_deg: yfov_rad.to_degrees(),
+                    near,
+                    far,
+                    camera_position,
+                    camera_rotation,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Tipo de luz de cena (espelha IR v1, sem depender do schema).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshLightKind {
