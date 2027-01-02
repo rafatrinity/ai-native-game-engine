@@ -5130,6 +5130,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     let mut base = material([1.0, 1.0, 1.0, 1.0]);
     base.specular_factor = 0.0;
     base.transmission_factor = 1.0;
+    base.thickness_factor = 1.0;
     let plain_back = render_back(base.clone());
     assert!(
         (i16::from(plain_back[0]) - i16::from(plain_back[2])).abs() <= 1,
@@ -5166,6 +5167,10 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
         |m: &mut PbrMaterial| {
             m.unlit = true;
             m.dispersion_factor = 0.36;
+        },
+        |m: &mut PbrMaterial| {
+            m.dispersion_factor = 0.36;
+            m.thickness_factor = 0.0;
         },
     ] {
         let mut bad = material([1.0, 1.0, 1.0, 1.0]);
