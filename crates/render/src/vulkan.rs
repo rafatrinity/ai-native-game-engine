@@ -2447,13 +2447,15 @@ fn render_meshes_with_device(
 /// Fonte Slang vertex do PBR por fragmento: posição NDC (location 0),
 /// posição em espaço de câmera (1), normal (2), tangente+handedness
 /// (3) e UV0 (4); varyings nas mesmas locations semânticas.
-pub const MESH_PBR_VERTEX_SLANG: &str = r##"struct VSIn { float3 pos : POSITION; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
+pub const MESH_PBR_VERTEX_SLANG: &str = r##"struct VSIn { float3 pos : POSITION; float clipW : TEXCOORD2; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 struct VSOut { float4 pos : SV_Position; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 [shader("vertex")]
 VSOut main(VSIn input)
 {
     VSOut output;
-    output.pos = float4(input.pos, 1.0);
+    // Reconstrói clip-space com W=distância da câmera. W=1 achatava
+    // a perspectiva e fazia UV/posição/normal interpolarem affine.
+    output.pos = float4(input.pos * input.clipW, input.clipW);
     output.cameraPos = input.cameraPos;
     output.normal = input.normal;
     output.tangent = input.tangent;
@@ -2732,30 +2734,35 @@ pub fn render_meshes_vulkan_pbr(
     })
 }
 
-const MESH_PBR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+const MESH_PBR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x3,
         offset: 0,
         shader_location: 0,
     },
     wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x3,
+        format: wgpu::VertexFormat::Float32,
         offset: 12,
+        shader_location: 5,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 16,
         shader_location: 1,
     },
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x3,
-        offset: 24,
+        offset: 28,
         shader_location: 2,
     },
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x4,
-        offset: 36,
+        offset: 40,
         shader_location: 3,
     },
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x2,
-        offset: 52,
+        offset: 56,
         shader_location: 4,
     },
 ];
@@ -3153,7 +3160,7 @@ fn pbr_pipelines(
     fragment_module: &wgpu::ShaderModule,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let vertex_layouts = [Some(wgpu::VertexBufferLayout {
-        array_stride: 60,
+        array_stride: 64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &MESH_PBR_VERTEX_ATTRIBUTES,
     })];
@@ -3218,9 +3225,10 @@ fn pbr_vertex_buffer(
     queue: &wgpu::Queue,
     scene: &MeshPbrScene,
 ) -> wgpu::Buffer {
-    let mut vertex_values: Vec<f32> = Vec::with_capacity(scene.vertices.len() * 15);
+    let mut vertex_values: Vec<f32> = Vec::with_capacity(scene.vertices.len() * 16);
     for vertex in &scene.vertices {
         vertex_values.extend_from_slice(&vertex.position_ndc);
+        vertex_values.push(vertex.clip_w);
         vertex_values.extend_from_slice(&vertex.camera_position);
         vertex_values.extend_from_slice(&vertex.normal);
         vertex_values.extend_from_slice(&vertex.tangent);
