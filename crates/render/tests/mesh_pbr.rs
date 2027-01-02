@@ -4175,3 +4175,52 @@ fn texturas_clearcoat_multiplicam_fatores_cpu() {
         "clearcoatTexture R controla intensidade"
     );
 }
+
+#[test]
+fn normal_clearcoat_perturba_camada_cpu() {
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.specular_factor = 0.0;
+    mat.ior = 0.0;
+    mat.clearcoat_factor = 1.0;
+    mat.clearcoat_roughness_factor = 0.7;
+    mat.clearcoat_normal_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: Some(1.0),
+        strength: None,
+    });
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    // Normal neutra (128,128,255): camada alinhada à base.
+    asset.textures = vec![tex(vec![128, 128, 255, 255])];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let neutral_px = center_pixel(&out.frame);
+    // Normal inclinada em +x: reflexo da camada muda no centro.
+    asset.textures = vec![tex(vec![255, 128, 128, 255])];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let tilted_px = center_pixel(&out.frame);
+    assert_ne!(
+        neutral_px, tilted_px,
+        "normal clearcoat perturba: {neutral_px:?} vs {tilted_px:?}"
+    );
+}
