@@ -334,8 +334,7 @@ diagnóstico no pointer da imagem.
 
 Decode Basis-free na fatia 29 da #189 (`IMPORTER_VERSION` 20): KTX2
 concreto RGBA8/BGRA8 (`VkFormat` 37/43/44/50), supercompressão None e
-2D (`height > 0`, `depth = 0`, `faces = 1`, `layerCount = 0` (não-array) decodifica; arrays (`layerCount > 0`) seguem
-o nível base para `DecodedImage` RGBA8 no importador
+2D (`height > 0`, `depth = 0`, `faces = 1`, `layerCount = 0`, não-array) decodifica o nível base para `DecodedImage` RGBA8 no importador
 (`Ktx2Texture::decode_rgba8`, fail-closed sem panic, hash/tamanhos/
 offsets conferidos com `checked`; BGRA troca os canais R/B; bytes
 sRGB/linear preservados como PNG/JPEG — o renderer converte por slot),
