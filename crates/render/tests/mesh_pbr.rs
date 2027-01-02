@@ -2875,37 +2875,37 @@ fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
                 .unwrap_or_else(|_| std::process::abort())
                 .unwrap_or_else(|| std::process::abort());
             match (projection, view) {
-            (
-                CameraProjection::Perspective { .. },
-                MeshCameraView::Perspective {
-                    near,
-                    far,
-                    camera_position,
-                    camera_rotation,
-                    ..
-                },
-            ) => {
-                assert_eq!(near, 0.2);
-                assert_eq!(far, Some(120.0));
-                assert_eq!(camera_position, [0.0, 0.0, 8.0]);
-                assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
-            }
-            (
-                CameraProjection::Orthographic { .. },
-                MeshCameraView::Orthographic {
-                    xmag,
-                    ymag,
-                    near,
-                    far,
-                    camera_position,
-                    camera_rotation,
-                    ..
-                },
-            ) => {
-                assert_eq!((xmag, ymag, near, far), (-2.0, 3.0, 0.2, 120.0));
-                assert_eq!(camera_position, [0.0, 0.0, 8.0]);
-                assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
-            }
+                (
+                    CameraProjection::Perspective { .. },
+                    MeshCameraView::Perspective {
+                        near,
+                        far,
+                        camera_position,
+                        camera_rotation,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(near, 0.2);
+                    assert_eq!(far, Some(120.0));
+                    assert_eq!(camera_position, [0.0, 0.0, 8.0]);
+                    assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
+                }
+                (
+                    CameraProjection::Orthographic { .. },
+                    MeshCameraView::Orthographic {
+                        xmag,
+                        ymag,
+                        near,
+                        far,
+                        camera_position,
+                        camera_rotation,
+                        ..
+                    },
+                ) => {
+                    assert_eq!((xmag, ymag, near, far), (-2.0, 3.0, 0.2, 120.0));
+                    assert_eq!(camera_position, [0.0, 0.0, 8.0]);
+                    assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
+                }
                 _ => panic!("tipo de projeção mudou ao resolver câmera"),
             }
         }
