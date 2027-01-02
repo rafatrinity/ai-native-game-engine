@@ -859,7 +859,7 @@ impl Ktx2Texture {
     /// Subconjunto Basis-free decodificável sem decodificador externo
     /// (fatia 29 da #189): `VkFormat` concreto RGBA8/BGRA8
     /// (37/43/44/50), sem supercompressão, 2D (`height > 0`,
-    /// `depth = 0`, `faces = 1`, `layers` 0 ou 1). Basis
+    /// `depth = 0`, `faces = 1`, `layers = 0`, não-array). Arrays (`layers > 0`), Basis
     /// ETC1S/UASTC, formato comprimido/desconhecido, supercompressão
     /// Zstd/Zlib/BasisLZ e cubemap/array/3D/1D não são decodificáveis
     /// aqui — seguem plano/`Unsupported` explícito no importador.
@@ -877,7 +877,7 @@ impl Ktx2Texture {
             && self.height > 0
             && self.depth == 0
             && self.faces == 1
-            && self.layers <= 1
+            && self.layers == 0
             && !self.levels.is_empty()
     }
 
