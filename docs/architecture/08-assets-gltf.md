@@ -78,7 +78,19 @@ rede de autoria). O crate nunca toca disco ou rede.
   obrigatório e o outro proibido, campo desconhecido ou
   `extensions` não-vazia reprovam fail-closed com
   `ASSET_INVALID_CAMERA` e pointer exato; `nodes[].camera`
-  materializa em `Node::camera`.
+  materializa em `Node::camera`. Luzes na fatia 16 da #163
+  (`IMPORTER_VERSION` 10): `extensions.KHR_lights_punctual.lights[]`
+  directional/point/spot fail-closed (`color` RGB linear
+  não-negativo default branco, `intensity >= 0` default 1,
+  `range > 0` só point/spot, `spot.innerConeAngle`/
+  `outerConeAngle` com `0 <= inner < outer <= π/2`, defaults
+  `0`/`π/4`), campo/tipo/faixa inválidos com
+  `ASSET_INVALID_LIGHT` e pointer exato;
+  `nodes[].extensions.KHR_lights_punctual.light` materializa em
+  `Node::light`, `extensionsUsed` deve declarar o uso (e uso sem
+  declaração ou declaração sem uso reprova) e
+  `extensionsRequired` com `KHR_lights_punctual` passa a ser
+  suportado — outras extensões requeridas seguem reprovando.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
@@ -272,7 +284,21 @@ consumidor executa com o decodificador da plataforma.
   diagnóstico `RENDER_GLTF_CAMERA_USED` (debug AABB legado).
   Asset direto inválido reprova sem panic; sem câmera glTF,
   legado byte a byte. Fora da fatia: seleção explícita de câmera,
-  múltiplas câmeras/viewports, `KHR_lights_punctual`.
+  múltiplas câmeras/viewports. Luzes: fatia 16 da #163 — o render
+  CPU resolve todas as luzes alcançáveis da cena default (DFS
+  determinística raízes/filhos) compondo entidade × cadeia de nós
+  e pose animada; direção é o `-Z` local, posição point/spot é a
+  origem de mundo, escala herdada não altera direção normalizada,
+  range, intensidade ou cone, inner/outer cone honrados no
+  falloff do spot e shear/reflexão em directional/spot reprova
+  sem fallback. Player e MCP somam as luzes glTF alcançáveis de
+  cada draw às luzes declaradas na cena (warning no player,
+  diagnóstico `RENDER_GLTF_LIGHTS_USED` no MCP), sem mudar schema
+  IR/MCP v1; teto total `MAX_MESH_LIGHTS` fail-closed, sem
+  truncar em silêncio. Luz glTF não projeta sombra (a extensão
+  não tem `cast_shadow`). Sem luz glTF alcançável, legado byte a
+  byte. Fora da fatia: sombras para luz glTF, seleção/filtro de
+  luzes por extensão, IBL/environment.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

@@ -5,11 +5,11 @@ use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, A
 use engine_assets::{
     AlphaMode, Animation, AnimationChannel, AnimationInterpolation, AnimationPath,
     AnimationSampler, Camera, CameraProjection, DecodedImage, FilterMode, ImportedAsset, Mesh,
-    MorphTarget, Node, PbrMaterial, Primitive, Sampler, Skin, Texture, TextureImage, TextureRef,
-    WrapMode,
+    MorphTarget, Node, PbrMaterial, Primitive, PunctualLight, PunctualLightKind, Sampler, Skin,
+    Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
-    asset_camera_view, render_meshes_camera_view, render_meshes_ortho,
+    asset_camera_view, asset_lights, render_meshes_camera_view, render_meshes_ortho,
     render_meshes_ortho_with_lights, render_meshes_perspective,
     render_meshes_perspective_with_lights, MeshAnimation, MeshCameraView, MeshDraw, MeshLight,
     MeshLightKind, MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
@@ -83,6 +83,7 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
         skins: vec![],
         animations: vec![],
         cameras: vec![],
+        lights: vec![],
     }
 }
 
@@ -1195,6 +1196,7 @@ fn luzes_cena_directional_point_spot_e_invalidas() {
         intensity: 2.0,
         range,
         angle_deg,
+        inner_angle_deg: None,
         cast_shadow: false,
     };
     let red = render_meshes_ortho_with_lights(
@@ -1299,6 +1301,7 @@ fn luzes_invalidas_e_perspectiva() {
         intensity: 1.0,
         range: None,
         angle_deg: None,
+        inner_angle_deg: None,
         cast_shadow: false,
     };
     for bad in [
@@ -1312,6 +1315,7 @@ fn luzes_invalidas_e_perspectiva() {
         },
         MeshLight {
             angle_deg: Some(0.0),
+            inner_angle_deg: None,
             kind: MeshLightKind::Spot,
             ..base
         },
@@ -1366,6 +1370,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     // Pai desloca +0.5; filho mesh em -0.5 volta ao centro.
     asset.nodes = vec![node(None, vec![1], 0.5), node(Some(0), vec![], -0.5)];
@@ -1428,6 +1433,7 @@ fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     asset.nodes = vec![
         node(Some(0), vec![]),
@@ -1457,6 +1463,7 @@ fn nos_gltf_invalidos_falham_isoladamente() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
@@ -1539,6 +1546,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             has_matrix: false,
             morph_weights: None,
             camera: None,
+            light: None,
         }];
         asset.scene_roots = vec![0];
         asset
@@ -1564,6 +1572,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             has_matrix: false,
             morph_weights: None,
             camera: None,
+            light: None,
         },
         Node {
             name: None,
@@ -1581,6 +1590,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
             has_matrix: false,
             morph_weights: None,
             camera: None,
+            light: None,
         },
     ];
     asset.scene_roots = vec![0];
@@ -1630,6 +1640,7 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
         intensity: 2.0,
         range: None,
         angle_deg: None,
+        inner_angle_deg: None,
         cast_shadow: false,
     };
     let lit = render_meshes_ortho_with_lights(&draws, view(), &[base])
@@ -1656,6 +1667,7 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
         position: [1.2, 1.2, 2.0],
         direction: [-0.4, -0.4, -1.0],
         angle_deg: Some(60.0),
+        inner_angle_deg: None,
         ..base
     };
     let spot_lit = render_meshes_ortho_with_lights(&draws, view(), &[spot])
@@ -1683,6 +1695,7 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
         position: [1.2, 1.2, 2.0],
         direction: [0.8, 0.8, -1.0],
         angle_deg: Some(30.0),
+        inner_angle_deg: None,
         ..base
     };
     let outside_lit = render_meshes_ortho_with_lights(&draws, view(), &[outside])
@@ -1751,6 +1764,7 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
         intensity: 2.0,
         range: None,
         angle_deg: None,
+        inner_angle_deg: None,
         cast_shadow: false,
     };
     let lit = render_meshes_perspective_with_lights(&draws, perspective_view(), &[light])
@@ -1794,6 +1808,7 @@ fn skinning_e_animacao_movimentam_frame() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     asset.nodes = vec![node(Some(0), Some(0), 0.0), node(None, None, 0.5)];
     asset.scene_roots = vec![0, 1];
@@ -1935,6 +1950,7 @@ fn animacao_rotacao_e_escala_e_invalidos() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     asset.nodes = vec![node(None, vec![1]), node(Some(0), vec![])];
     asset.scene_roots = vec![0];
@@ -2072,6 +2088,7 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
             has_matrix: false,
             morph_weights: None,
             camera: None,
+            light: None,
         };
         asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
         asset.scene_roots = vec![0, 1];
@@ -2175,6 +2192,7 @@ fn skinning_blend_duas_juntas_e_cubic_rotacao() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     asset.nodes = vec![
         node(Some(0), Some(0), 0.0),
@@ -2260,6 +2278,7 @@ fn amostragem_ramos_restantes() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
     asset.scene_roots = vec![0, 1];
@@ -2361,6 +2380,7 @@ fn skinning_matriz_misturada_singular_reprova() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     };
     asset.nodes = vec![
         node(Some(0), Some(0), identity),
@@ -2416,6 +2436,7 @@ fn morph_asset() -> ImportedAsset {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     }];
     asset.scene_roots = vec![0];
     asset
@@ -2614,6 +2635,7 @@ fn morph_antes_do_skinning() {
         has_matrix: false,
         morph_weights: None,
         camera: None,
+        light: None,
     });
     asset.scene_roots = vec![0, 1];
     asset.skins = vec![Skin {
@@ -2760,6 +2782,7 @@ fn camera_node(mesh: Option<usize>, camera: Option<usize>, tx: f64, tz: f64) -> 
         has_matrix: false,
         morph_weights: None,
         camera,
+        light: None,
     }
 }
 
@@ -3274,4 +3297,250 @@ fn camera_gltf_clipping_far_e_vistas_invalidas() {
     let out =
         render_meshes_camera_view(&[draw], view, &[]).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 0);
+}
+
+fn light_node(light: Option<usize>, transform: [[f64; 4]; 3]) -> Node {
+    Node {
+        name: None,
+        mesh: None,
+        children: vec![],
+        transform,
+        skin: None,
+        translation: [transform[0][3], transform[1][3], transform[2][3]],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+        morph_weights: None,
+        camera: None,
+        light,
+    }
+}
+
+fn lights_asset() -> ImportedAsset {
+    let mut asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    asset.lights = vec![
+        PunctualLight {
+            name: Some("sun".into()),
+            kind: PunctualLightKind::Directional,
+            color: [1.0, 0.5, 0.25],
+            intensity: 2.0,
+            range: None,
+            inner_cone_angle: None,
+            outer_cone_angle: None,
+        },
+        PunctualLight {
+            name: None,
+            kind: PunctualLightKind::Point,
+            color: [0.0, 1.0, 0.0],
+            intensity: 1.0,
+            range: Some(10.0),
+            inner_cone_angle: None,
+            outer_cone_angle: None,
+        },
+        PunctualLight {
+            name: None,
+            kind: PunctualLightKind::Spot,
+            color: [0.0, 0.0, 1.0],
+            intensity: 3.0,
+            range: Some(20.0),
+            inner_cone_angle: Some(0.2),
+            outer_cone_angle: Some(0.6),
+        },
+    ];
+    // Nó 0: mesh. Nó 1: directional rotacionada 90° em Y (emissão -x)
+    // com escala não-uniforme. Nó 2: point. Nó 3: spot. Nó 4 fora da
+    // cena default não entra.
+    asset.nodes = vec![
+        camera_node(Some(0), None, 0.0, 0.0),
+        light_node(
+            Some(0),
+            [
+                [0.0, 0.0, 2.0, 0.0],
+                [0.0, 3.0, 0.0, 0.0],
+                [-4.0, 0.0, 0.0, 0.0],
+            ],
+        ),
+        light_node(
+            Some(1),
+            [
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 2.0],
+                [0.0, 0.0, 1.0, 3.0],
+            ],
+        ),
+        light_node(
+            Some(2),
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 4.0],
+            ],
+        ),
+        light_node(
+            Some(1),
+            [
+                [1.0, 0.0, 0.0, 9.0],
+                [0.0, 1.0, 0.0, 9.0],
+                [0.0, 0.0, 1.0, 9.0],
+            ],
+        ),
+    ];
+    asset.scene_roots = vec![0, 1, 2, 3];
+    asset
+}
+
+#[test]
+fn luzes_gltf_resolvem_pose_cone_e_renderizam() {
+    let asset = lights_asset();
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform {
+            position: [10.0, 0.0, 0.0],
+            ..Transform::default()
+        }
+        .into(),
+        animation: None,
+    };
+    let lights = asset_lights(0, &draw).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(lights.len(), 3);
+    assert_eq!(lights[0].kind, MeshLightKind::Directional);
+    // Rotação 90° Y: -Z local vira -X; escala não altera direção.
+    assert!((lights[0].direction[0] + 1.0).abs() < 1e-12);
+    assert!(lights[0].direction[1].abs() < 1e-12);
+    assert!(lights[0].direction[2].abs() < 1e-12);
+    assert_eq!(lights[0].color, [1.0, 0.5, 0.25]);
+    assert_eq!(lights[0].intensity, 2.0);
+    assert!(!lights[0].cast_shadow);
+    assert_eq!(lights[1].kind, MeshLightKind::Point);
+    assert_eq!(lights[1].position, [11.0, 2.0, 3.0]);
+    assert_eq!(lights[1].range, Some(10.0));
+    assert_eq!(lights[2].kind, MeshLightKind::Spot);
+    assert_eq!(lights[2].position, [10.0, 0.0, 4.0]);
+    assert_eq!(lights[2].direction, [0.0, 0.0, -1.0]);
+    assert_eq!(lights[2].angle_deg, Some(0.6_f64.to_degrees() * 2.0));
+    assert_eq!(lights[2].inner_angle_deg, Some(0.2_f64.to_degrees() * 2.0));
+    // Frame com as luzes do asset difere do legado e é determinístico.
+    let plain = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let asset_lights_plain = asset_lights(0, &plain).unwrap_or_else(|_| std::process::abort());
+    let lit = render_meshes_ortho_with_lights(&[plain], view(), &asset_lights_plain)
+        .unwrap_or_else(|_| std::process::abort());
+    let legacy = render_meshes_ortho(&[plain], view()).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(lit.frame, legacy.frame);
+    assert_eq!(
+        lit,
+        render_meshes_ortho_with_lights(&[plain], view(), &asset_lights_plain)
+            .unwrap_or_else(|_| std::process::abort())
+    );
+    // Sem luz alcançável: vazio, legado preservado.
+    let mut no_lights = lights_asset();
+    no_lights.scene_roots = vec![0];
+    let draw = MeshDraw {
+        asset: &no_lights,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(asset_lights(0, &draw)
+        .unwrap_or_else(|_| std::process::abort())
+        .is_empty());
+}
+
+#[test]
+fn luz_gltf_animada_e_spot_inner_cone() {
+    let mut asset = lights_asset();
+    asset.animations = vec![Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            sampler: 0,
+            node: 2,
+            path: AnimationPath::Translation,
+        }],
+        samplers: vec![AnimationSampler {
+            times: vec![0.0, 1.0],
+            values: vec![[1.0, 2.0, 3.0, 0.0], [5.0, 2.0, 3.0, 0.0]],
+            components: 3,
+            interpolation: AnimationInterpolation::Linear,
+            scalar_values: vec![],
+        }],
+    }];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: Some(MeshAnimation {
+            index: 0,
+            time_seconds: 1.0,
+        }),
+    };
+    let lights = asset_lights(0, &draw).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(lights[1].position, [5.0, 2.0, 3.0]);
+
+    // Inner cone largo mantém intensidade plena fora do falloff
+    // legado: mesmo outer, inner maior => centro mais claro ou igual
+    // e pixel deslocado dentro do inner não cai.
+    let quad = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let draw = MeshDraw {
+        asset: &quad,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let spot = |inner: Option<f64>| MeshLight {
+        kind: MeshLightKind::Spot,
+        position: [0.0, 0.0, 2.0],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 2.0,
+        range: None,
+        angle_deg: Some(60.0),
+        inner_angle_deg: inner,
+        cast_shadow: false,
+    };
+    let narrow = render_meshes_ortho_with_lights(&[draw], view(), &[spot(Some(0.0))])
+        .unwrap_or_else(|_| std::process::abort());
+    let wide = render_meshes_ortho_with_lights(&[draw], view(), &[spot(Some(50.0))])
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(pixel(&wide.frame, 20, 16)[0] > pixel(&narrow.frame, 20, 16)[0]);
+    // Inner inválido reprova sem frame parcial.
+    for inner in [Some(-1.0), Some(60.0), Some(f64::NAN)] {
+        assert!(render_meshes_ortho_with_lights(&[draw], view(), &[spot(inner)]).is_err());
+    }
+    // Inner cone em luz não-spot também reprova.
+    let mut point = spot(Some(10.0));
+    point.kind = MeshLightKind::Point;
+    assert!(render_meshes_ortho_with_lights(&[draw], view(), &[point]).is_err());
+}
+
+#[test]
+fn luz_gltf_direta_invalida_reprova_sem_panic() {
+    type Mutate = Box<dyn Fn(&mut ImportedAsset)>;
+    let cases: Vec<Mutate> = vec![
+        Box::new(|a| a.nodes[1].light = Some(9)),
+        Box::new(|a| a.lights[0].color = [1.0, -1.0, 0.0]),
+        Box::new(|a| a.lights[0].intensity = -1.0),
+        Box::new(|a| a.lights[0].range = Some(5.0)),
+        Box::new(|a| a.lights[1].range = Some(0.0)),
+        Box::new(|a| a.lights[2].inner_cone_angle = Some(0.6)),
+        Box::new(|a| a.lights[2].outer_cone_angle = Some(1.7)),
+        Box::new(|a| a.lights[2].outer_cone_angle = None),
+        Box::new(|a| a.lights[1].inner_cone_angle = Some(0.1)),
+        // Shear na pose directional/spot.
+        Box::new(|a| a.nodes[1].transform[0][1] = 0.5),
+        // Reflexão.
+        Box::new(|a| a.nodes[3].transform[0][0] = -1.0),
+    ];
+    for (case, mutate) in cases.into_iter().enumerate() {
+        let mut asset = lights_asset();
+        mutate(&mut asset);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(asset_lights(0, &draw).is_err(), "caso {case}");
+        if case < 9 {
+            assert!(render_meshes_ortho(&[draw], view()).is_err(), "caso {case}");
+        }
+    }
 }

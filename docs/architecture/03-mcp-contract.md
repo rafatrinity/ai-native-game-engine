@@ -213,6 +213,14 @@ ele não expressa são estas:
   glTF inválida (shear que impeça extrair rotação ortogonal) é
   `RENDER_INVALID_CAMERA` sem PNG parcial; escala global é ignorada
   conforme glTF 2.0 §3.10.2.
+- **Luzes glTF (fatia 16 da #163):** no pass `color` com malhas,
+  as luzes `KHR_lights_punctual` alcançáveis da cena default de
+  cada asset somam às luzes declaradas na cena (pose entidade ×
+  nós, animação selecionada, inner/outer cone do spot), com
+  diagnóstico info `RENDER_GLTF_LIGHTS_USED` e contagem; sem luz
+  glTF, legado byte a byte. Luz/pose inválida ou total acima de
+  `MAX_MESH_LIGHTS` é `RENDER_INVALID_LIGHT` sem PNG parcial —
+  nunca truncamento silencioso. Luz glTF não projeta sombra.
 - **Corpos:** entidades com `rigid_body`+`shape` box/esfera/cápsula
   viram AABB pela mesma conversão do C1 (`shape_half_extents`),
   meia-extensões multiplicadas por `|scale|`; pintados estáticos →

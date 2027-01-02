@@ -108,11 +108,11 @@ use engine_assets::{ArtifactToolchain, GltfImporter, ImportedAsset};
 use engine_ir::pak::is_valid_pak_path;
 use engine_physics::sha256_prefixed;
 use engine_render::{
-    asset_camera_view, encode_png_cancellable, rasterize_debug_ortho_cancellable,
+    asset_camera_view, asset_lights, encode_png_cancellable, rasterize_debug_ortho_cancellable,
     rasterize_ortho_cancellable, render_meshes_camera_view, render_meshes_ortho_with_lights,
     render_meshes_perspective_with_lights, CpuDebugView, MeshAnimation, MeshDraw, MeshLight,
     MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError, SnapshotBody,
-    SnapshotBodyKind,
+    SnapshotBodyKind, MAX_MESH_LIGHTS,
 };
 use engine_scene::{
     parse_animation_selection, AffineTransform, Component as SceneComponent, Entity, LightKind,
@@ -1497,6 +1497,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         intensity: *intensity,
                         range: *range,
                         angle_deg: *angle_deg,
+                        inner_angle_deg: None,
                         cast_shadow: cast_shadow.unwrap_or(false),
                     });
                 }
@@ -1728,6 +1729,49 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         animation: spec.animation,
                     })
                     .collect();
+                // Fatia 16 da #163: luzes KHR_lights_punctual
+                // alcançáveis somam às da cena, diagnóstico explícito,
+                // teto fail-closed sem PNG parcial.
+                let mut gltf_light_count = 0_usize;
+                for (index, draw) in draws.iter().enumerate() {
+                    let resolved = asset_lights(index, draw).map_err(|error| {
+                        ToolError::new(
+                            "RENDER_INVALID_LIGHT",
+                            format!("Luz glTF do draw {index} inválida: {error}."),
+                            Some("Corrija luzes/pose do asset glTF."),
+                        )
+                        .file(scene_path.clone())
+                        .pointer("/entities".to_owned())
+                    })?;
+                    gltf_light_count += resolved.len();
+                    if lights.len() + resolved.len() > MAX_MESH_LIGHTS {
+                        return Err(ToolError::new(
+                            "RENDER_INVALID_LIGHT",
+                            format!(
+                                "Total de luzes ({} cena + {} glTF) excede o teto de {MAX_MESH_LIGHTS}.",
+                                lights.len(),
+                                resolved.len()
+                            ),
+                            Some("Reduza luzes da cena ou do asset."),
+                        )
+                        .file(scene_path.clone())
+                        .pointer("/entities".to_owned()));
+                    }
+                    lights.extend(resolved);
+                }
+                if gltf_light_count > 0 {
+                    diagnostics.push(diagnostic(
+                        "RENDER_GLTF_LIGHTS_USED",
+                        "info",
+                        Some(&scene_path),
+                        Some("/entities"),
+                        format!(
+                            "{gltf_light_count} luz(es) glTF KHR_lights_punctual somada(s) às luzes da cena no pass color."
+                        ),
+                        "Remova as luzes do asset ou declare-as na cena para controlar pela cena.",
+                        Some(json!({ "gltf_light_count": gltf_light_count })),
+                    ));
+                }
                 let projection = camera_component
                     .as_ref()
                     .and_then(|c| c.get("projection"))
@@ -2781,6 +2825,34 @@ mod tests {
             value["images"][0]["sha256"], again["images"][0]["sha256"],
             "hash determinístico via câmera glTF"
         );
+    }
+
+    #[test]
+    fn gltf_lights_sum_into_color_with_diagnostic() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let gltf = fs::read_to_string(fixture.root.join("assets/hero.gltf"))
+            .unwrap_or_default()
+            .replace(
+                r#""asset":{"version":"2.0"}"#,
+                r#""asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"directional","intensity":2.0}]}}"#,
+            )
+            .replace(r#""scenes":[{"nodes":[0]}]"#, r#""scenes":[{"nodes":[0,1]}]"#)
+            .replace(
+                r#""nodes":[{"mesh":0}]"#,
+                r#""nodes":[{"mesh":0},{"extensions":{"KHR_lights_punctual":{"light":0}}}]"#,
+            );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["black_frame"], false, "{value}");
+        assert!(
+            codes(&value).contains(&"RENDER_GLTF_LIGHTS_USED"),
+            "{value}"
+        );
+        let again = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert_eq!(value["images"][0]["sha256"], again["images"][0]["sha256"]);
     }
 
     #[test]

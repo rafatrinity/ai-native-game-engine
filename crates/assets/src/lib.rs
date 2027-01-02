@@ -25,11 +25,13 @@
 //! antes de alocar (fatia 2 da #135 e fatia 10 da #151; KTX2 segue
 //! plano de transcodificação). Skinning e animação TRS são importados
 //! na fatia 12 da #155; morph targets e canal `weights` na fatia 14
-//! da #159.
+//! da #159. Câmeras na fatia 15 da #161 e luzes
+//! `KHR_lights_punctual` na fatia 16 da #163.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
-//! sparse e qualquer `extensionsRequired`.
+//! sparse e `extensionsRequired` não suportadas (exceto
+//! `KHR_lights_punctual`, suportada).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,7 +50,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 9;
+pub const IMPORTER_VERSION: u32 = 10;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -326,6 +328,43 @@ pub struct Camera {
     pub projection: CameraProjection,
 }
 
+/// Tipo de luz pontual `KHR_lights_punctual` (fatia 16 da #163).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PunctualLightKind {
+    /// Direcional: emissão no `-Z` local, sem atenuação.
+    Directional,
+    /// Pontual: emite em todas as direções da origem do nó.
+    Point,
+    /// Spot: cone no `-Z` local.
+    Spot,
+}
+
+/// Luz importada (`extensions.KHR_lights_punctual.lights[]`, fatia
+/// 16 da #163), defaults da extensão materializados.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PunctualLight {
+    /// Nome declarado, se houver.
+    pub name: Option<String>,
+    /// Tipo validado fail-closed.
+    pub kind: PunctualLightKind,
+    /// Cor linear RGB não-negativa (default branco).
+    pub color: [f64; 3],
+    /// Intensidade não-negativa (default 1; lux em directional,
+    /// candela em point/spot — o tier CPU aplica a convenção do
+    /// renderer sem conversão de unidade).
+    pub intensity: f64,
+    /// Corte de distância `> 0` (point/spot); `None` = sem corte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<f64>,
+    /// Meio-ângulo interno do cone em radianos (só spot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_cone_angle: Option<f64>,
+    /// Meio-ângulo externo do cone em radianos (só spot, `<= π/2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_cone_angle: Option<f64>,
+}
+
 /// Nó importado (`nodes[]`): transform local afim 3x4 (linhas),
 /// composto de TRS ou `matrix` na importação.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +383,9 @@ pub struct Node {
     /// Índice em [`ImportedAsset::cameras`], se o nó é câmera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<usize>,
+    /// Índice em [`ImportedAsset::lights`], se o nó é luz pontual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<usize>,
     /// TRS local materializado (defaults glTF); base da animação.
     #[serde(default)]
     pub translation: [f64; 3],
@@ -503,6 +545,10 @@ pub struct ImportedAsset {
     /// Câmeras na ordem de `cameras[]` (fatia 15 da #161).
     #[serde(default)]
     pub cameras: Vec<Camera>,
+    /// Luzes na ordem de `KHR_lights_punctual.lights[]` (fatia 16
+    /// da #163).
+    #[serde(default)]
+    pub lights: Vec<PunctualLight>,
 }
 
 /// Importador glTF com a identidade de toolchain/target exigida pelo
@@ -619,6 +665,7 @@ impl GltfImporter {
         let animations = decode_animations(&prepared, &meshes, &nodes)?;
         validate_skinning(&prepared, &meshes, &nodes, &skins)?;
         let cameras = decode_cameras(&prepared.document);
+        let lights = decode_lights(&prepared.document);
         Ok(ImportedAsset {
             content_hash: prepared.content_hash,
             provenance: prepared.provenance,
@@ -632,6 +679,7 @@ impl GltfImporter {
             skins,
             animations,
             cameras,
+            lights,
         })
     }
 }
@@ -1776,6 +1824,158 @@ fn parse_camera(value: &Value) -> Result<Camera, (String, String)> {
     Ok(Camera { name, projection })
 }
 
+/// Parse/validação de uma luz `KHR_lights_punctual` (fatia 16 da
+/// #163). Erro = (sufixo do JSON pointer, mensagem).
+fn parse_light(value: &Value) -> Result<PunctualLight, (String, String)> {
+    let err = |suffix: &str, message: &str| Err((suffix.to_owned(), message.to_owned()));
+    let Some(object) = value.as_object() else {
+        return err("", "luz deve ser objeto");
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "name" | "color" | "intensity" | "type" | "range" | "spot" | "extensions" | "extras"
+        ) {
+            return err(&format!("/{key}"), "campo de luz desconhecido");
+        }
+    }
+    if object
+        .get("extensions")
+        .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+    {
+        return err("/extensions", "extensão de luz não suportada");
+    }
+    let name = match object.get("name") {
+        None => None,
+        Some(name) => match name.as_str() {
+            Some(name) => Some(name.to_owned()),
+            None => return err("/name", "name de luz deve ser string"),
+        },
+    };
+    let kind = match object.get("type").and_then(Value::as_str) {
+        Some("directional") => PunctualLightKind::Directional,
+        Some("point") => PunctualLightKind::Point,
+        Some("spot") => PunctualLightKind::Spot,
+        _ => return err("/type", "type de luz deve ser directional, point ou spot"),
+    };
+    let color = match object.get("color") {
+        None => [1.0, 1.0, 1.0],
+        Some(value) => {
+            let Some(items) = value.as_array().filter(|items| items.len() == 3) else {
+                return err("/color", "color deve ser array RGB de 3 números");
+            };
+            let mut color = [0.0; 3];
+            for (slot, item) in color.iter_mut().zip(items) {
+                match item.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(v) => *slot = v,
+                    None => return err("/color", "color deve ser RGB linear finito não-negativo"),
+                }
+            }
+            color
+        }
+    };
+    let number = |field: &str| -> Result<Option<f64>, (String, String)> {
+        match object.get(field) {
+            None => Ok(None),
+            Some(value) => match value.as_f64().filter(|v| v.is_finite()) {
+                Some(v) => Ok(Some(v)),
+                None => Err((
+                    format!("/{field}"),
+                    format!("campo de luz deve ser número finito: {field}"),
+                )),
+            },
+        }
+    };
+    let intensity = number("intensity")?.unwrap_or(1.0);
+    if intensity < 0.0 {
+        return err("/intensity", "intensity deve ser >= 0");
+    }
+    let range = number("range")?;
+    if kind == PunctualLightKind::Directional && range.is_some() {
+        return err("/range", "luz directional não declara range");
+    }
+    if range.is_some_and(|v| v <= 0.0) {
+        return err("/range", "range deve ser > 0");
+    }
+    let (inner_cone_angle, outer_cone_angle) = if kind == PunctualLightKind::Spot {
+        let Some(spot) = object.get("spot").and_then(Value::as_object) else {
+            return err("/spot", "luz spot exige objeto spot");
+        };
+        for key in spot.keys() {
+            if !matches!(
+                key.as_str(),
+                "innerConeAngle" | "outerConeAngle" | "extensions" | "extras"
+            ) {
+                return err(&format!("/spot/{key}"), "campo spot desconhecido");
+            }
+        }
+        if spot
+            .get("extensions")
+            .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+        {
+            return err("/spot/extensions", "extensão de luz não suportada");
+        }
+        let angle = |field: &str, default: f64| -> Result<f64, (String, String)> {
+            match spot.get(field) {
+                None => Ok(default),
+                Some(value) => match value.as_f64().filter(|v| v.is_finite()) {
+                    Some(v) => Ok(v),
+                    None => Err((
+                        format!("/spot/{field}"),
+                        format!("{field} deve ser número finito"),
+                    )),
+                },
+            }
+        };
+        let inner = angle("innerConeAngle", 0.0)?;
+        let outer = angle("outerConeAngle", std::f64::consts::FRAC_PI_4)?;
+        if !(0.0 <= inner && inner < outer) {
+            return err(
+                "/spot/innerConeAngle",
+                "innerConeAngle deve satisfazer 0 <= inner < outer",
+            );
+        }
+        if outer > std::f64::consts::FRAC_PI_2 {
+            return err("/spot/outerConeAngle", "outerConeAngle deve ser <= π/2");
+        }
+        (Some(inner), Some(outer))
+    } else {
+        if object.contains_key("spot") {
+            return err("/spot", "objeto spot só em luz spot");
+        }
+        (None, None)
+    };
+    Ok(PunctualLight {
+        name,
+        kind,
+        color,
+        intensity,
+        range,
+        inner_cone_angle,
+        outer_cone_angle,
+    })
+}
+
+fn lights_array(document: &Value) -> Option<&Vec<Value>> {
+    document
+        .get("extensions")?
+        .get("KHR_lights_punctual")?
+        .get("lights")?
+        .as_array()
+}
+
+fn decode_lights(document: &Value) -> Vec<PunctualLight> {
+    // Validação já reprovou luz inválida antes do decode.
+    lights_array(document)
+        .map(|lights| {
+            lights
+                .iter()
+                .filter_map(|light| parse_light(light).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn decode_cameras(document: &Value) -> Vec<Camera> {
     // Validação já reprovou câmera inválida antes do decode.
     as_array(document, "cameras")
@@ -1827,6 +2027,12 @@ fn decode_nodes(
                 .and_then(|i| usize::try_from(i).ok()),
             camera: node
                 .get("camera")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok()),
+            light: node
+                .get("extensions")
+                .and_then(|e| e.get("KHR_lights_punctual"))
+                .and_then(|e| e.get("light"))
                 .and_then(Value::as_u64)
                 .and_then(|i| usize::try_from(i).ok()),
             translation: number_array::<3>(node.get("translation")).unwrap_or([0.0; 3]),
@@ -1946,6 +2152,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
     if let Some(required) = as_array(document, "extensionsRequired") {
         for (index, extension) in required.iter().enumerate() {
+            // KHR_lights_punctual é suportada (fatia 16 da #163).
+            if extension.as_str() == Some("KHR_lights_punctual") {
+                continue;
+            }
             push_diag(
                 &mut out,
                 source_path,
@@ -2520,6 +2730,112 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         }
     }
 
+    // KHR_lights_punctual (fatia 16 da #163): conteúdo, declaração
+    // em extensionsUsed e referências dos nós, tudo fail-closed.
+    let top_light_ext = document
+        .get("extensions")
+        .and_then(|e| e.get("KHR_lights_punctual"));
+    let node_light_ext = as_array(document, "nodes").is_some_and(|nodes| {
+        nodes.iter().any(|node| {
+            node.get("extensions")
+                .and_then(|e| e.get("KHR_lights_punctual"))
+                .is_some()
+        })
+    });
+    let lights_used = top_light_ext.is_some() || node_light_ext;
+    let used_declared = as_array(document, "extensionsUsed").is_some_and(|used| {
+        used.iter()
+            .any(|e| e.as_str() == Some("KHR_lights_punctual"))
+    });
+    if lights_used && !used_declared {
+        push_diag(
+            &mut out,
+            source_path,
+            "ASSET_INVALID_LIGHT",
+            "/extensionsUsed".into(),
+            "KHR_lights_punctual usada sem declaração em extensionsUsed".into(),
+            Some("Declare \"KHR_lights_punctual\" em extensionsUsed.".into()),
+        );
+    }
+    if used_declared && !lights_used {
+        push_diag(
+            &mut out,
+            source_path,
+            "ASSET_INVALID_LIGHT",
+            "/extensionsUsed".into(),
+            "KHR_lights_punctual declarada sem uso no documento".into(),
+            Some("Remova a declaração ou declare luzes/nós com a extensão.".into()),
+        );
+    }
+    if let Some(ext) = top_light_ext {
+        match ext.as_object() {
+            None => push_diag(
+                &mut out,
+                source_path,
+                "ASSET_INVALID_LIGHT",
+                "/extensions/KHR_lights_punctual".into(),
+                "KHR_lights_punctual deve ser objeto".into(),
+                None,
+            ),
+            Some(object) => {
+                for key in object.keys() {
+                    if !matches!(key.as_str(), "lights" | "extensions" | "extras") {
+                        push_diag(
+                            &mut out,
+                            source_path,
+                            "ASSET_INVALID_LIGHT",
+                            format!("/extensions/KHR_lights_punctual/{key}"),
+                            "campo KHR_lights_punctual desconhecido".into(),
+                            None,
+                        );
+                    }
+                }
+                if object
+                    .get("extensions")
+                    .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+                {
+                    push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_LIGHT",
+                        "/extensions/KHR_lights_punctual/extensions".into(),
+                        "extensão aninhada não suportada".into(),
+                        None,
+                    );
+                }
+                match object.get("lights").and_then(Value::as_array) {
+                    None => push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_LIGHT",
+                        "/extensions/KHR_lights_punctual/lights".into(),
+                        "lights deve ser array".into(),
+                        None,
+                    ),
+                    Some(lights) => {
+                        for (index, light) in lights.iter().enumerate() {
+                            if let Err((suffix, message)) = parse_light(light) {
+                                push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_LIGHT",
+                                    format!(
+                                        "/extensions/KHR_lights_punctual/lights/{index}{suffix}"
+                                    ),
+                                    message,
+                                    Some(
+                                        "Declare directional/point/spot conforme KHR_lights_punctual."
+                                            .into(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // scenes/nodes: referências e ciclo na hierarquia.
     if document
         .get("scenes")
@@ -2575,6 +2891,57 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             for (field, target) in [("mesh", "meshes"), ("camera", "cameras"), ("skin", "skins")] {
                 if let Some(value) = node.get(field) {
                     check(&mut out, Some(value), target, format!("{pointer}/{field}"));
+                }
+            }
+            if let Some(ext) = node
+                .get("extensions")
+                .and_then(|e| e.get("KHR_lights_punctual"))
+            {
+                let ext_pointer = format!("{pointer}/extensions/KHR_lights_punctual");
+                match ext.as_object() {
+                    None => push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_LIGHT",
+                        ext_pointer.clone(),
+                        "KHR_lights_punctual do nó deve ser objeto".into(),
+                        None,
+                    ),
+                    Some(object) => {
+                        for key in object.keys() {
+                            if !matches!(key.as_str(), "light" | "extensions" | "extras") {
+                                push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_LIGHT",
+                                    format!("{ext_pointer}/{key}"),
+                                    "campo KHR_lights_punctual do nó desconhecido".into(),
+                                    None,
+                                );
+                            }
+                        }
+                        if object
+                            .get("extensions")
+                            .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
+                        {
+                            push_diag(
+                                &mut out,
+                                source_path,
+                                "ASSET_INVALID_LIGHT",
+                                format!("{ext_pointer}/extensions"),
+                                "extensão aninhada não suportada".into(),
+                                None,
+                            );
+                        }
+                        check_ref(
+                            &mut out,
+                            source_path,
+                            object.get("light"),
+                            lights_array(document).map_or(0, Vec::len),
+                            "lights",
+                            format!("{ext_pointer}/light"),
+                        );
+                    }
                 }
             }
             if node.get("matrix").is_some()

@@ -677,3 +677,106 @@ fn camera_gltf_usada_sem_camera_de_cena_no_player() {
     let with_scene_camera = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
     assert_ne!(report.frame_hash, with_scene_camera.frame_hash);
 }
+
+#[test]
+fn luz_gltf_soma_no_frame_do_player_com_warning() {
+    let bin = quad_bin();
+    let gltf = quad_gltf(bin.len())
+        .replace(
+            r#""asset":{"version":"2.0"}"#,
+            r#""asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"directional","intensity":2.0}]}}"#,
+        )
+        .replace(r#""scenes":[{"nodes":[0]}]"#, r#""scenes":[{"nodes":[0,1]}]"#)
+        .replace(
+            r#""nodes":[{"mesh":0}]"#,
+            r#""nodes":[{"mesh":0},{"extensions":{"KHR_lights_punctual":{"light":0}}}]"#,
+        );
+    let pak = manual_pak(
+        SCENE,
+        vec![
+            ("assets/hero.gltf", gltf.into_bytes()),
+            ("assets/hero.bin", bin.clone()),
+        ],
+    );
+    let report = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("KHR_lights_punctual")),
+        "{:?}",
+        report.warnings
+    );
+    let again = run_pak(&pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(report.frame_hash, again.frame_hash);
+    // Legado sem luz glTF: hash distinto e sem warning de luz.
+    let legacy_pak = manual_pak(
+        SCENE,
+        vec![
+            ("assets/hero.gltf", quad_gltf(bin.len()).into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    );
+    let legacy = run_pak(&legacy_pak, 60, None).unwrap_or_else(|_| std::process::abort());
+    assert_ne!(report.frame_hash, legacy.frame_hash);
+    assert!(!legacy
+        .warnings
+        .iter()
+        .any(|w| w.contains("KHR_lights_punctual")));
+}
+
+#[test]
+fn luz_gltf_invalida_e_teto_reprovam_no_player() {
+    let bin = quad_bin();
+    // Shear na pose da luz directional: erro estruturado, sem frame.
+    let gltf = quad_gltf(bin.len())
+        .replace(
+            r#""asset":{"version":"2.0"}"#,
+            r#""asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"directional"}]}}"#,
+        )
+        .replace(r#""scenes":[{"nodes":[0]}]"#, r#""scenes":[{"nodes":[0,1]}]"#)
+        .replace(
+            r#""nodes":[{"mesh":0}]"#,
+            r#""nodes":[{"mesh":0},{"matrix":[1.0,0.0,0.0,0.0,0.5,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0],"extensions":{"KHR_lights_punctual":{"light":0}}}]"#,
+        );
+    let pak = manual_pak(
+        SCENE,
+        vec![
+            ("assets/hero.gltf", gltf.into_bytes()),
+            ("assets/hero.bin", bin.clone()),
+        ],
+    );
+    assert_eq!(
+        run_pak(&pak, 60, None).err().map(|e| e.code()),
+        Some("EXPORT_PLAYER_INVALID_LIGHT")
+    );
+    // 65 luzes alcançáveis estouram o teto de 64 sem truncar.
+    let nodes: Vec<String> = std::iter::once(r#"{"mesh":0}"#.to_owned())
+        .chain((0..65).map(|_| r#"{"extensions":{"KHR_lights_punctual":{"light":0}}}"#.to_owned()))
+        .collect();
+    let roots: Vec<String> = (0..66).map(|i| i.to_string()).collect();
+    let gltf = quad_gltf(bin.len())
+        .replace(
+            r#""asset":{"version":"2.0"}"#,
+            r#""asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensions":{"KHR_lights_punctual":{"lights":[{"type":"directional"}]}}"#,
+        )
+        .replace(
+            r#""scenes":[{"nodes":[0]}]"#,
+            &format!(r#""scenes":[{{"nodes":[{}]}}]"#, roots.join(",")),
+        )
+        .replace(
+            r#""nodes":[{"mesh":0}]"#,
+            &format!(r#""nodes":[{}]"#, nodes.join(",")),
+        );
+    let pak = manual_pak(
+        SCENE,
+        vec![
+            ("assets/hero.gltf", gltf.into_bytes()),
+            ("assets/hero.bin", bin),
+        ],
+    );
+    assert_eq!(
+        run_pak(&pak, 60, None).err().map(|e| e.code()),
+        Some("EXPORT_PLAYER_INVALID_LIGHT")
+    );
+}

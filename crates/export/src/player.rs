@@ -27,9 +27,9 @@ use engine_ir::pak::{read_pak, sha256_prefixed, Pak, PakError};
 use engine_ir::{parse_document, DocumentKind};
 use engine_physics::{Vec3, WorldConfig};
 use engine_render::{
-    asset_camera_view, encode_png, render_meshes_camera_view, render_meshes_ortho_with_lights,
-    render_meshes_perspective_with_lights, MeshAnimation, MeshDraw, MeshLight, MeshLightKind,
-    MeshPerspectiveView, MeshView, OrthoView,
+    asset_camera_view, asset_lights, encode_png, render_meshes_camera_view,
+    render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, MeshAnimation,
+    MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, MAX_MESH_LIGHTS,
 };
 use engine_runtime::{Runtime, RuntimeError};
 use engine_scene::{AffineTransform, Component, Entity, LightKind, Projection, Scene};
@@ -423,6 +423,7 @@ fn render_scene_frame(
                     intensity: *intensity,
                     range: *range,
                     angle_deg: *angle_deg,
+                    inner_angle_deg: None,
                     cast_shadow: cast_shadow.unwrap_or(false),
                 });
             }
@@ -526,6 +527,35 @@ fn render_scene_frame(
             animation: *animation,
         })
         .collect();
+    // Fatia 16 da #163: luzes KHR_lights_punctual alcançáveis de
+    // cada draw somam às luzes declaradas na cena, com warning
+    // explícito; teto total fail-closed, sem truncar em silêncio.
+    let mut gltf_light_count = 0_usize;
+    for (index, draw) in mesh_draws.iter().enumerate() {
+        let resolved = asset_lights(index, draw).map_err(|error| {
+            PlayerError::invalid(
+                "EXPORT_PLAYER_INVALID_LIGHT",
+                format!("Luz glTF do draw {index} inválida: {error}."),
+            )
+        })?;
+        gltf_light_count += resolved.len();
+        if lights.len() + resolved.len() > MAX_MESH_LIGHTS {
+            return Err(PlayerError::invalid(
+                "EXPORT_PLAYER_INVALID_LIGHT",
+                format!(
+                    "Total de luzes ({} cena + {} glTF) excede o teto de {MAX_MESH_LIGHTS}.",
+                    lights.len(),
+                    resolved.len()
+                ),
+            ));
+        }
+        lights.extend(resolved);
+    }
+    if gltf_light_count > 0 {
+        warnings.push(format!(
+            "{gltf_light_count} luz(es) glTF KHR_lights_punctual somada(s) às luzes da cena no frame"
+        ));
+    }
     // Sem câmera de cena: primeira câmera glTF alcançável na ordem
     // dos draws (fatia 15 da #161). Pose inválida reprova estruturado.
     let asset_camera = if has_scene_camera {
