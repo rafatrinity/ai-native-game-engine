@@ -167,7 +167,7 @@ consumidor executa com o decodificador da plataforma.
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
   (posição + orientação) gira o mundo para o espaço de câmera
   (`MeshView`). Basis/KTX2 decodificado,
-  mipmaps e sombras são fatias seguintes.
+  mipmaps são fatia seguinte.
   Render no MCP: fatia 5 da #141 — `render_capture color` importa o
   glTF contido no projeto e desenha o mesmo frame PBR (debug segue
   AABB com diagnóstico). Hierarquia: fatia 6 da #143 — player e MCP
@@ -179,8 +179,12 @@ consumidor executa com o decodificador da plataforma.
   luzes directional/point/spot usa cor/intensidade/pose de mundo
   (emissão no `-z` local; point/spot atenuam `1/(1+d²)` e por
   `range`, spot pelo cone `angle_deg` default 45°); sem luz, a luz
-  fixa declarada preserva o frame anterior; `cast_shadow` gera
-  warning (sombras fora da fatia). Nós: fatia 8 da #147 —
+  fixa declarada preserva o frame anterior. Sombras: fatia 11 da
+  #153 — shadow map CPU 256² determinístico para direcional
+  (ortográfico nos bounds) e spot (perspectivo pelo cone), bias
+  contra acne, casters opacos/mask (blend não projeta, alpha do
+  mask não recorta o depth); point com `cast_shadow` gera warning
+  explícito (cube map fora da fatia). Nós: fatia 8 da #147 —
   `nodes[]`/`scenes[]` importados (TRS ou `matrix` column-major,
   pai único, ciclo/transform inválido reprova, `IMPORTER_VERSION` 5; JPEG decodificado na fatia 10 da #151, `IMPORTER_VERSION` 6);
   render compõe entidade × cadeia de nós e desenha só meshes

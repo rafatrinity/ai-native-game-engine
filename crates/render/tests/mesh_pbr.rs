@@ -1227,7 +1227,7 @@ fn luzes_cena_directional_point_spot_e_invalidas() {
     shadow.cast_shadow = true;
     let warned = render_meshes_ortho_with_lights(&[draw], view(), &[shadow])
         .unwrap_or_else(|_| std::process::abort());
-    assert!(warned.warnings.iter().any(|w| w.contains("cast_shadow")));
+    assert!(warned.warnings.is_empty(), "{:?}", warned.warnings);
     let mut bad = shadow;
     bad.intensity = f64::NAN;
     assert!(render_meshes_ortho_with_lights(&[draw], view(), &[bad]).is_err());
@@ -1493,4 +1493,94 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
     assert!(center_pixel(&out.frame)[0] <= 100);
     let top = &out.frame.pixels[(4 * 32 + 16) * 4..(4 * 32 + 16) * 4 + 4];
     assert!(top[0] > 100, "topo deveria estar pintado: {top:?}");
+}
+
+#[test]
+fn sombras_cpu_direcional_spot_e_point_warning() {
+    let receiver = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let occluder = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let draws = [
+        MeshDraw {
+            asset: &receiver,
+            transform: Transform {
+                position: [0.0, 0.0, -1.0],
+                scale: [2.0, 2.0, 1.0],
+                ..Transform::default()
+            }
+            .into(),
+        },
+        MeshDraw {
+            asset: &occluder,
+            transform: Transform {
+                position: [0.6, 0.6, 0.0],
+                scale: [0.5, 0.5, 1.0],
+                ..Transform::default()
+            }
+            .into(),
+        },
+    ];
+    let base = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        direction: [-0.5, -0.5, -1.0],
+        color: [1.0; 3],
+        intensity: 2.0,
+        range: None,
+        angle_deg: None,
+        cast_shadow: false,
+    };
+    let lit = render_meshes_ortho_with_lights(&draws, view(), &[base])
+        .unwrap_or_else(|_| std::process::abort());
+    let shadowed = render_meshes_ortho_with_lights(
+        &draws,
+        view(),
+        &[MeshLight {
+            cast_shadow: true,
+            ..base
+        }],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(
+        u16::from(center_pixel(&lit.frame)[0]) > u16::from(center_pixel(&shadowed.frame)[0]) + 40,
+        "direcional: {:?} vs {:?}",
+        center_pixel(&lit.frame),
+        center_pixel(&shadowed.frame)
+    );
+    assert!(shadowed.warnings.is_empty(), "{:?}", shadowed.warnings);
+
+    let spot = MeshLight {
+        kind: MeshLightKind::Spot,
+        position: [1.2, 1.2, 2.0],
+        direction: [-0.4, -0.4, -1.0],
+        angle_deg: Some(60.0),
+        ..base
+    };
+    let spot_lit = render_meshes_ortho_with_lights(&draws, view(), &[spot])
+        .unwrap_or_else(|_| std::process::abort());
+    let spot_shadowed = render_meshes_ortho_with_lights(
+        &draws,
+        view(),
+        &[MeshLight {
+            cast_shadow: true,
+            ..spot
+        }],
+    )
+    .unwrap_or_else(|_| std::process::abort());
+    assert!(
+        u16::from(center_pixel(&spot_lit.frame)[0])
+            > u16::from(center_pixel(&spot_shadowed.frame)[0]) + 30,
+        "spot: {:?} vs {:?}",
+        center_pixel(&spot_lit.frame),
+        center_pixel(&spot_shadowed.frame)
+    );
+
+    let point = MeshLight {
+        kind: MeshLightKind::Point,
+        position: [1.2, 1.2, 2.0],
+        cast_shadow: true,
+        ..base
+    };
+    let warned = render_meshes_ortho_with_lights(&draws, view(), &[point])
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(warned.warnings.iter().any(|w| w.contains("cast_shadow")));
 }

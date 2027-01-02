@@ -2530,13 +2530,45 @@ mod tests {
     }
 
     #[test]
-    fn scene_light_cast_shadow_warns_and_invalid_light_fails_closed() {
+    fn scene_light_cast_shadow_shadows_and_invalid_light_fails_closed() {
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
-        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","components":[{"type":"light","kind":"spot","color":[1.0,0.0,0.0,1.0],"intensity":2.0,"range":10.0,"angle_deg":60.0,"cast_shadow":true}]},{"id":"hero","components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        // Direcional inclinada: oclusor em (0.6,0.6,0) projeta sombra
+        // no centro do receiver em z=-1.
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"sun","transform":{"rotation":[-0.2141865,0.2141865,0.0,0.9530206]},"components":[{"type":"light","kind":"directional","color":[1.0,1.0,1.0,1.0],"intensity":2.0,"cast_shadow":true}]},{"id":"receiver","transform":{"position":[0.0,0.0,-1.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]},{"id":"occluder","transform":{"position":[0.6,0.6,0.0],"scale":[0.5,0.5,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
         assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
-        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
-        assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+        let center_red = |value: &Value| {
+            let path = value["images"][0]["path"].as_str().unwrap_or_default();
+            let bytes = fs::read(fixture.root.join(path)).unwrap_or_default();
+            let frame = engine_render::decode_png(&bytes).unwrap_or(engine_render::Rgba8Frame {
+                width: 0,
+                height: 0,
+                pixels: vec![],
+            });
+            let i =
+                ((frame.height as usize / 2) * frame.width as usize + frame.width as usize / 2) * 4;
+            frame.pixels.get(i).copied().unwrap_or(0)
+        };
+        let shadowed = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(
+            !codes(&shadowed).contains(&"RENDER_MESH_WARNING"),
+            "{shadowed}"
+        );
+        let lit_scene = scene.replace(r#""cast_shadow":true"#, r#""cast_shadow":false"#);
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), &lit_scene).is_ok());
+        let lit = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(
+            u16::from(center_red(&lit)) > u16::from(center_red(&shadowed)) + 30,
+            "lit {} vs shadowed {}",
+            center_red(&lit),
+            center_red(&shadowed)
+        );
+        let scene = lit_scene
+            .replace(
+                r#""kind":"directional""#,
+                r#""kind":"spot","range":10.0,"angle_deg":60.0"#,
+            )
+            .replace(r#""cast_shadow":false"#, r#""cast_shadow":true"#);
         for bad in [
             scene.replace(r#""intensity":2.0"#, r#""intensity":-1.0"#),
             scene

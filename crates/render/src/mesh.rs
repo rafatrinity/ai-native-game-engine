@@ -112,7 +112,7 @@ pub struct MeshLight {
     pub range: Option<f64>,
     /// Ângulo total do cone em graus (spot; default 45).
     pub angle_deg: Option<f64>,
-    /// Sombras fora desta fatia: gera warning.
+    /// Shadow map CPU (direcional/spot); point gera warning.
     pub cast_shadow: bool,
 }
 /// Teto de luzes por frame CPU.
@@ -656,6 +656,189 @@ struct ResolvedLight {
     range: Option<f64>,
     cos_outer: f64,
     cos_inner: f64,
+    cast_shadow: bool,
+    shadow: Option<ShadowMap>,
+}
+
+/// Shadow map CPU determinístico (resolução fixa). Direcional:
+/// projeção ortográfica nos bounds da geometria, depth = distância
+/// ao longo da emissão (menor vence). Spot: perspectiva pelo cone,
+/// depth = 1/t (maior vence, linear na tela).
+struct ShadowMap {
+    right: V3,
+    up: V3,
+    forward: V3,
+    origin: V3,
+    min: [f64; 2],
+    extent: [f64; 2],
+    depth: Vec<f64>,
+    bias: f64,
+    perspective: bool,
+    tan_half: f64,
+}
+const SHADOW_RESOLUTION: usize = 256;
+impl ShadowMap {
+    fn project(&self, point: V3) -> Option<([f64; 2], f64)> {
+        let rel = sub(point, self.origin);
+        let t = dot(rel, self.forward);
+        if self.perspective {
+            if t <= 1e-9 {
+                return None;
+            }
+            Some((
+                [
+                    dot(rel, self.right) / (t * self.tan_half),
+                    dot(rel, self.up) / (t * self.tan_half),
+                ],
+                1.0 / t,
+            ))
+        } else {
+            Some(([dot(rel, self.right), dot(rel, self.up)], t))
+        }
+    }
+    fn occluded(&self, fragment: V3) -> bool {
+        let Some((uv, depth)) = self.project(fragment) else {
+            return false;
+        };
+        let x = ((uv[0] - self.min[0]) / self.extent[0] * SHADOW_RESOLUTION as f64).floor();
+        let y = ((uv[1] - self.min[1]) / self.extent[1] * SHADOW_RESOLUTION as f64).floor();
+        if !(0.0..SHADOW_RESOLUTION as f64).contains(&x)
+            || !(0.0..SHADOW_RESOLUTION as f64).contains(&y)
+        {
+            return false;
+        }
+        let stored = self.depth[y as usize * SHADOW_RESOLUTION + x as usize];
+        if self.perspective {
+            stored.is_finite() && depth < stored - self.bias * stored
+        } else {
+            stored.is_finite() && depth > stored + self.bias
+        }
+    }
+}
+fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<ShadowMap> {
+    let forward = normalize(light.direction)?;
+    let hint = if dot(forward, [0.0, 1.0, 0.0]).abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let right = normalize(cross(hint, forward))?;
+    let up = cross(forward, right);
+    let perspective = light.kind == MeshLightKind::Spot;
+    let tan_half = if perspective {
+        // cos_outer = cos(angle/2); tan = sin/cos.
+        let cos = light.cos_outer.clamp(0.01, 1.0);
+        (1.0 - cos * cos).sqrt() / cos
+    } else {
+        1.0
+    };
+    let mut map = ShadowMap {
+        right,
+        up,
+        forward,
+        origin: if perspective {
+            light.position
+        } else {
+            [0.0; 3]
+        },
+        min: [-1.0; 2],
+        extent: [2.0; 2],
+        depth: vec![
+            if perspective {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            SHADOW_RESOLUTION * SHADOW_RESOLUTION
+        ],
+        bias: 0.02,
+        perspective,
+        tan_half,
+    };
+    if !perspective {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for tri in casters {
+            for point in tri.points {
+                let (uv, _) = map.project(point)?;
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(uv[axis]);
+                    max[axis] = max[axis].max(uv[axis]);
+                }
+            }
+        }
+        if !min[0].is_finite() {
+            return None;
+        }
+        for axis in 0..2 {
+            let pad = ((max[axis] - min[axis]) * 0.01).max(1e-6);
+            map.min[axis] = min[axis] - pad;
+            map.extent[axis] = (max[axis] - min[axis] + 2.0 * pad).max(1e-9);
+        }
+        map.bias = map.extent[0].max(map.extent[1]) / SHADOW_RESOLUTION as f64 * 2.0;
+    }
+    for tri in casters {
+        let mut proj = [[0.0; 2]; 3];
+        let mut depths = [0.0; 3];
+        let mut valid = true;
+        for (i, point) in tri.points.iter().enumerate() {
+            match map.project(*point) {
+                Some((uv, depth)) => {
+                    proj[i] = [
+                        (uv[0] - map.min[0]) / map.extent[0] * SHADOW_RESOLUTION as f64,
+                        (uv[1] - map.min[1]) / map.extent[1] * SHADOW_RESOLUTION as f64,
+                    ];
+                    depths[i] = depth;
+                }
+                None => valid = false,
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let area = (proj[1][0] - proj[0][0]) * (proj[2][1] - proj[0][1])
+            - (proj[1][1] - proj[0][1]) * (proj[2][0] - proj[0][0]);
+        if area == 0.0 || !area.is_finite() {
+            continue;
+        }
+        let lo = |axis: usize| {
+            proj.iter()
+                .map(|p| p[axis])
+                .fold(f64::INFINITY, f64::min)
+                .floor()
+                .clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize
+        };
+        let hi = |axis: usize| {
+            proj.iter()
+                .map(|p| p[axis])
+                .fold(f64::NEG_INFINITY, f64::max)
+                .ceil()
+                .clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize
+        };
+        for row in lo(1)..=hi(1) {
+            for col in lo(0)..=hi(0) {
+                let (px, py) = (col as f64 + 0.5, row as f64 + 0.5);
+                let w0 = ((proj[1][0] - px) * (proj[2][1] - py)
+                    - (proj[1][1] - py) * (proj[2][0] - px))
+                    / area;
+                let w1 = ((proj[2][0] - px) * (proj[0][1] - py)
+                    - (proj[2][1] - py) * (proj[0][0] - px))
+                    / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let depth = w0 * depths[0] + w1 * depths[1] + w2 * depths[2];
+                let texel = &mut map.depth[row * SHADOW_RESOLUTION + col];
+                if perspective {
+                    *texel = texel.max(depth);
+                } else {
+                    *texel = texel.min(depth);
+                }
+            }
+        }
+    }
+    Some(map)
 }
 fn shade(
     resolved: &ResolvedMaterial,
@@ -736,6 +919,13 @@ fn shade(
         *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
     }
     for light in lights {
+        if light
+            .shadow
+            .as_ref()
+            .is_some_and(|shadow| shadow.occluded(fragment))
+        {
+            continue;
+        }
         let (to_light, attenuation) = match light.kind {
             MeshLightKind::Directional => (scale(light.direction, -1.0), 1.0),
             _ => {
@@ -992,7 +1182,7 @@ fn render_meshes(
         return Err(MeshRenderError::InvalidView);
     }
     let mut light_warnings = Vec::new();
-    let resolved_lights: Vec<ResolvedLight> = if lights.is_empty() {
+    let mut resolved_lights: Vec<ResolvedLight> = if lights.is_empty() {
         vec![ResolvedLight {
             kind: MeshLightKind::Directional,
             position: [0.0; 3],
@@ -1008,6 +1198,8 @@ fn render_meshes(
             range: None,
             cos_outer: -1.0,
             cos_inner: 1.0,
+            cast_shadow: false,
+            shadow: None,
         }]
     } else {
         let mut out = Vec::new();
@@ -1028,9 +1220,9 @@ fn render_meshes(
             {
                 return Err(MeshRenderError::InvalidView);
             }
-            if light.cast_shadow {
+            if light.cast_shadow && light.kind == MeshLightKind::Point {
                 light_warnings.push(
-                    "luz com cast_shadow: sombras fora desta fatia; luz aplicada sem sombra"
+                    "luz point com cast_shadow: cube map fora desta fatia; luz aplicada sem sombra"
                         .to_owned(),
                 );
             }
@@ -1044,6 +1236,8 @@ fn render_meshes(
                 range: light.range,
                 cos_outer: (angle.to_radians() / 2.0).cos(),
                 cos_inner: (angle.to_radians() / 4.0).cos(),
+                cast_shadow: light.cast_shadow,
+                shadow: None,
             });
         }
         out
@@ -1183,6 +1377,11 @@ fn render_meshes(
     }
     // Blend de trás para frente (menor z primeiro); ordem estável.
     blended.sort_by(|a, b| a.centroid_z.total_cmp(&b.centroid_z));
+    for light in &mut resolved_lights {
+        if light.cast_shadow && light.kind != MeshLightKind::Point {
+            light.shadow = build_shadow_map(light, &opaque);
+        }
+    }
 
     let (width, height) = (width_px as usize, height_px as usize);
     let mut pixels = vec![0u8; pixel_count * 4];
