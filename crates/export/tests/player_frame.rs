@@ -355,12 +355,13 @@ fn normal_map_png_externo_perturba_frame_no_player() {
 }
 
 #[test]
-fn no_gltf_deslocado_move_quad_no_frame_do_player() {
-    // Fatia 9 da #149: evidência player do critério da #147.
+fn no_gltf_transforms_no_identity_move_quad_no_frame_do_player() {
+    // Translação, rotação Z=90° e escala X=2 devem ser compostas no nó pai.
+    // Sem rotação OU escala, o pixel alto amostrado abaixo fica no fundo.
     let bin = quad_bin();
     let gltf = quad_gltf(bin.len()).replace(
         r#""nodes":[{"mesh":0}]"#,
-        r#""nodes":[{"translation":[0.75,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0],"children":[1]},{"mesh":0}]"#,
+        r#""nodes":[{"translation":[2.0,0.0,0.0],"rotation":[0.0,0.0,0.7071067811865475,0.7071067811865476],"scale":[2.0,1.0,1.0],"children":[1]},{"mesh":0}]"#,
     );
     let pak = manual_pak(
         SCENE,
@@ -380,10 +381,10 @@ fn no_gltf_deslocado_move_quad_no_frame_do_player() {
         &[16, 24, 40, 255],
         "centro livre: quad deslocado pelo nó"
     );
-    let shifted = ((90 * 320) + 227) * 4;
-    let px = &frame.pixels[shifted..shifted + 4];
+    let rotated_and_scaled = ((20 * 320) + 250) * 4;
+    let px = &frame.pixels[rotated_and_scaled..rotated_and_scaled + 4];
     assert!(
         px[0] > 100 && px[0] > px[1],
-        "quad vermelho deslocado: {px:?}"
+        "quad vermelho no extremo vertical após rotação+escala: {px:?}"
     );
 }
