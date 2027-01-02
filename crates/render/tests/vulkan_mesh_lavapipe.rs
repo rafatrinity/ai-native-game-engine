@@ -324,7 +324,7 @@ fn pixel(frame: &engine_render::Rgba8Frame, x: usize, y: usize) -> [u8; 4] {
     let i = ((y * 64) + x) * 4;
     frame.pixels[i..i + 4]
         .try_into()
-        .unwrap_or_else(|_| std::process::abort())
+        .expect("fixture PBR deve ser válido")
 }
 
 #[test]
