@@ -205,8 +205,17 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
     let layered = [draw(&opaque_blue, -1.0), draw(&translucent_red, 1.0)];
     let composited = render_meshes_vulkan(&layered, view(), &[], &vertex_spirv, &fragment_spirv)?;
     let blended_px = center(&composited.frame);
-    assert_eq!(blended_px[3], 255, "alpha composto sobre destino opaco: {blended_px:?}");
-    assert!((i16::from(blended_px[0]) - i16::from(blended_px[2])).abs() <= 1, "mistura 50/50 vermelho+azul: {blended_px:?}");
-    assert!(blended_px[1] < blended_px[0], "canal verde deve permanecer ausente: {blended_px:?}");
+    assert_eq!(
+        blended_px[3], 255,
+        "alpha composto sobre destino opaco: {blended_px:?}"
+    );
+    assert!(
+        (i16::from(blended_px[0]) - i16::from(blended_px[2])).abs() <= 1,
+        "mistura 50/50 vermelho+azul: {blended_px:?}"
+    );
+    assert!(
+        blended_px[1] < blended_px[0],
+        "canal verde deve permanecer ausente: {blended_px:?}"
+    );
     Ok(())
 }
