@@ -3672,6 +3672,9 @@ fn cena_pbr_gpu_preparada_sem_driver() {
     assert!(texture.srgb);
     assert_eq!((texture.image.width, texture.image.height), (2, 1));
     assert!(scene.vertices.iter().all(|v| v.normal == [0.0, 0.0, 1.0]));
+    // Câmera em z=3, quad em z=0: clip W precisa preservar a
+    // perspectiva (W=1 produziria interpolação affine no fragmento).
+    assert!(scene.vertices.iter().all(|v| (v.clip_w - 3.0).abs() < 1e-6));
     assert!(scene.vertices.iter().any(|v| v.uv == [1.0, 0.0]));
     assert_eq!(scene.lights.len(), 1);
     assert_eq!(scene.lights[0].shadow_index, Some(0));
