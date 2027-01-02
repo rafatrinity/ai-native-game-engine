@@ -353,6 +353,12 @@ fn textured_quad_asset(
             volume_extension_present: false,
             dispersion_extension_present: false,
             dispersion_factor: 0.0,
+            specular_glossiness_extension_present: false,
+            specular_glossiness_diffuse_factor: [1.0, 1.0, 1.0, 1.0],
+            specular_glossiness_diffuse_texture: None,
+            specular_glossiness_specular_factor: [1.0, 1.0, 1.0],
+            specular_glossiness_glossiness_factor: 1.0,
+            specular_glossiness_texture: None,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -1022,6 +1028,150 @@ fn pbr_dispersion_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
         pixel(&opaque_dispersed.frame, 32, 32)?,
         pixel(&opaque.frame, 32, 32)?,
         "dispersion sem transmissão = legado no Vulkan"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_specular_glossiness_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let _guard = lavapipe_guard();
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-specular-glossiness-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    // Também prova os 21 slots textura+sampler (bindings 5-46)
+    // acima do default wgpu de 16 por stage.
+    // SG difuso vermelho/specular preto/glossiness 0.1 equivale ao
+    // MR vermelho roughness 0.9/specular 0 (fallback MR ignorado).
+    let mut mr_asset = quad_asset([1.0, 0.0, 0.0, 1.0]);
+    mr_asset.materials[0].specular_factor = 0.0;
+    let mr = render_meshes_vulkan_pbr(
+        &[draw(&mr_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut sg_asset = quad_asset([0.0, 1.0, 0.0, 1.0]);
+    sg_asset.materials[0].metallic_factor = 1.0;
+    sg_asset.materials[0].roughness_factor = 0.0;
+    sg_asset.materials[0].specular_glossiness_extension_present = true;
+    sg_asset.materials[0].specular_glossiness_diffuse_factor = [1.0, 0.0, 0.0, 1.0];
+    sg_asset.materials[0].specular_glossiness_specular_factor = [0.0, 0.0, 0.0];
+    sg_asset.materials[0].specular_glossiness_glossiness_factor = 0.1;
+    let sg = render_meshes_vulkan_pbr(
+        &[draw(&sg_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mr_px = pixel(&mr.frame, 32, 32)?;
+    let sg_px = pixel(&sg.frame, 32, 32)?;
+    assert!(
+        sg_px[0] > sg_px[1] + 40,
+        "difuso SG tinge no Vulkan: {sg_px:?}"
+    );
+    for channel in 0..3 {
+        assert!(
+            (i16::from(sg_px[channel]) - i16::from(mr_px[channel])).abs() <= 1,
+            "SG difuso = MR equivalente no Vulkan: {sg_px:?} vs {mr_px:?}"
+        );
+    }
+    // Specular/glossiness com luz frontal: glossiness 1 concentra
+    // o highlight, 0 espalha.
+    let frontal_light = engine_render::MeshLight {
+        kind: engine_render::MeshLightKind::Directional,
+        position: [0.0, 0.0, 2.0],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let mut glossy_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
+    glossy_asset.materials[0].specular_glossiness_extension_present = true;
+    glossy_asset.materials[0].specular_glossiness_diffuse_factor = [0.0, 0.0, 0.0, 1.0];
+    glossy_asset.materials[0].specular_glossiness_specular_factor = [1.0, 1.0, 1.0];
+    glossy_asset.materials[0].specular_glossiness_glossiness_factor = 1.0;
+    let glossy = render_meshes_vulkan_pbr(
+        &[draw(&glossy_asset, 0.0)],
+        view(),
+        &[frontal_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut rough_asset = glossy_asset.clone();
+    rough_asset.materials[0].specular_glossiness_glossiness_factor = 0.0;
+    let rough = render_meshes_vulkan_pbr(
+        &[draw(&rough_asset, 0.0)],
+        view(),
+        &[frontal_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let glossy_px = pixel(&glossy.frame, 32, 32)?;
+    let rough_px = pixel(&rough.frame, 32, 32)?;
+    assert!(
+        glossy_px[0] > rough_px[0] + 40,
+        "glossiness concentra o specular no Vulkan: {glossy_px:?} vs {rough_px:?}"
+    );
+    // Texturas SG (slots 19/20): diffuseTexture esquerda vermelha/
+    // direita azul; specularGlossinessTexture tinge o F0 igual.
+    let slot = |texture: usize| {
+        Some(TextureRef {
+            texture,
+            tex_coord: 0,
+            scale: None,
+            strength: None,
+        })
+    };
+    let mut diffuse_tex_asset = textured_quad_asset(AlphaMode::Opaque, 255)?;
+    diffuse_tex_asset.materials[0].emissive_factor = [0.0, 0.0, 0.0];
+    diffuse_tex_asset.materials[0].specular_glossiness_extension_present = true;
+    diffuse_tex_asset.materials[0].specular_glossiness_diffuse_factor = [1.0, 1.0, 1.0, 1.0];
+    diffuse_tex_asset.materials[0].specular_glossiness_diffuse_texture = slot(0);
+    diffuse_tex_asset.materials[0].specular_glossiness_specular_factor = [0.0, 0.0, 0.0];
+    diffuse_tex_asset.materials[0].specular_glossiness_glossiness_factor = 0.0;
+    let diffuse_tex = render_meshes_vulkan_pbr(
+        &[draw(&diffuse_tex_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let left = pixel(&diffuse_tex.frame, 28, 32)?;
+    let right = pixel(&diffuse_tex.frame, 36, 32)?;
+    assert!(
+        left[0] > left[2] + 40 && right[2] > right[0] + 40,
+        "diffuseTexture tinge por UV no Vulkan: {left:?} {right:?}"
+    );
+    let mut sg_tex_asset = diffuse_tex_asset.clone();
+    sg_tex_asset.materials[0].specular_glossiness_diffuse_factor = [0.0, 0.0, 0.0, 1.0];
+    sg_tex_asset.materials[0].specular_glossiness_diffuse_texture = None;
+    sg_tex_asset.materials[0].specular_glossiness_specular_factor = [1.0, 1.0, 1.0];
+    sg_tex_asset.materials[0].specular_glossiness_glossiness_factor = 1.0;
+    sg_tex_asset.materials[0].specular_glossiness_texture = slot(0);
+    let sg_tex = render_meshes_vulkan_pbr(
+        &[draw(&sg_tex_asset, 0.0)],
+        view(),
+        &[frontal_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let left = pixel(&sg_tex.frame, 28, 32)?;
+    let right = pixel(&sg_tex.frame, 36, 32)?;
+    assert!(
+        left[0] > left[2] + 40 && right[2] > right[0] + 40,
+        "specularGlossinessTexture tinge o F0 por UV no Vulkan: {left:?} {right:?}"
     );
     Ok(())
 }

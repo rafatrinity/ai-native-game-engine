@@ -1445,10 +1445,76 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && material.dispersion_factor.is_finite()
             && material.dispersion_factor >= 0.0
+            && material
+                .specular_glossiness_diffuse_factor
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && material
+                .specular_glossiness_specular_factor
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && material.specular_glossiness_glossiness_factor.is_finite()
+            && (0.0..=1.0).contains(&material.specular_glossiness_glossiness_factor)
             // The importer preserves extension presence separately from
             // thickness because a valid volume may have thicknessFactor=0.
             && (!(material.dispersion_extension_present || material.dispersion_factor > 0.0)
                 || material.volume_extension_present)
+            // KHR_materials_pbrSpecularGlossiness: a presença da
+            // extensão é o que troca o workflow (mesmo com defaults);
+            // campo SG não-default/textura sem a flag é metadado
+            // inconsistente e reprova, nunca ativa em silêncio.
+            && (material.specular_glossiness_extension_present
+                || (material.specular_glossiness_diffuse_factor == [1.0, 1.0, 1.0, 1.0]
+                    && material.specular_glossiness_diffuse_texture.is_none()
+                    && material.specular_glossiness_specular_factor == [1.0, 1.0, 1.0]
+                    && material.specular_glossiness_glossiness_factor == 1.0
+                    && material.specular_glossiness_texture.is_none()))
+            // SG não combina com unlit nem com as extensões do
+            // workflow metallic-roughness avançado (ior/specular/
+            // clearcoat/sheen/transmission/volume/anisotropy/
+            // iridescence/diffuse_transmission/dispersion), mesma
+            // exclusão do importador; presença detectada por campo
+            // não-default/textura/flag, como no check de unlit.
+            // Emissive/emissive_strength/normal/occlusion/alphaMode
+            // e o fallback MR coexistem (MR ignorado no shading).
+            && !(material.specular_glossiness_extension_present
+                && (material.unlit
+                    || material.ior != 1.5
+                    || material.specular_factor != 1.0
+                    || material.specular_color_factor != [1.0, 1.0, 1.0]
+                    || material.specular_texture.is_some()
+                    || material.specular_color_texture.is_some()
+                    || material.clearcoat_factor != 0.0
+                    || material.clearcoat_texture.is_some()
+                    || material.clearcoat_roughness_factor != 0.0
+                    || material.clearcoat_roughness_texture.is_some()
+                    || material.clearcoat_normal_texture.is_some()
+                    || material.sheen_color_factor != [0.0, 0.0, 0.0]
+                    || material.sheen_color_texture.is_some()
+                    || material.sheen_roughness_factor != 0.0
+                    || material.sheen_roughness_texture.is_some()
+                    || material.transmission_factor != 0.0
+                    || material.transmission_texture.is_some()
+                    || material.volume_extension_present
+                    || material.thickness_factor != 0.0
+                    || material.thickness_texture.is_some()
+                    || material.attenuation_distance.is_some()
+                    || material.attenuation_color != [1.0, 1.0, 1.0]
+                    || material.anisotropy_strength != 0.0
+                    || material.anisotropy_rotation != 0.0
+                    || material.anisotropy_texture.is_some()
+                    || material.iridescence_factor != 0.0
+                    || material.iridescence_texture.is_some()
+                    || material.iridescence_ior != 1.3
+                    || material.iridescence_thickness_minimum != 100.0
+                    || material.iridescence_thickness_maximum != 400.0
+                    || material.iridescence_thickness_texture.is_some()
+                    || material.diffuse_transmission_factor != 0.0
+                    || material.diffuse_transmission_texture.is_some()
+                    || material.diffuse_transmission_color_factor != [1.0, 1.0, 1.0]
+                    || material.diffuse_transmission_color_texture.is_some()
+                    || material.dispersion_factor != 0.0
+                    || material.dispersion_extension_present))
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1487,7 +1553,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.diffuse_transmission_color_factor != [1.0, 1.0, 1.0]
                     || material.diffuse_transmission_color_texture.is_some()
                     || material.dispersion_factor != 0.0
-                    || material.dispersion_extension_present))
+                    || material.dispersion_extension_present
+                    || material.specular_glossiness_extension_present))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1551,6 +1618,12 @@ fn default_material() -> PbrMaterial {
         diffuse_transmission_color_texture: None,
         dispersion_extension_present: false,
         dispersion_factor: 0.0,
+        specular_glossiness_extension_present: false,
+        specular_glossiness_diffuse_factor: [1.0, 1.0, 1.0, 1.0],
+        specular_glossiness_diffuse_texture: None,
+        specular_glossiness_specular_factor: [1.0, 1.0, 1.0],
+        specular_glossiness_glossiness_factor: 1.0,
+        specular_glossiness_texture: None,
     }
 }
 
@@ -1576,6 +1649,8 @@ struct ResolvedMaterial {
     iridescence_thickness: Sampled,
     diffuse_transmission: Sampled,
     diffuse_transmission_color: Sampled,
+    diffuse: Sampled,
+    specular_glossiness: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
     clearcoat_normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
@@ -1782,6 +1857,20 @@ fn resolve_material(
             material.diffuse_transmission_color_texture,
             material_index,
             "diffuseTransmissionColor",
+            warnings,
+        ),
+        diffuse: resolve_slot(
+            asset,
+            material.specular_glossiness_diffuse_texture,
+            material_index,
+            "diffuse",
+            warnings,
+        ),
+        specular_glossiness: resolve_slot(
+            asset,
+            material.specular_glossiness_texture,
+            material_index,
+            "specularGlossiness",
             warnings,
         ),
         occlusion,
@@ -2185,14 +2274,45 @@ fn shade(
     uv: Option<([f64; 2], [[f64; 2]; 2])>,
 ) -> [f64; 4] {
     let material = &resolved.material;
-    let mut albedo = [
-        f64::from(material.base_color_factor[0]).clamp(0.0, 1.0),
-        f64::from(material.base_color_factor[1]).clamp(0.0, 1.0),
-        f64::from(material.base_color_factor[2]).clamp(0.0, 1.0),
-    ];
-    let mut alpha = f64::from(material.base_color_factor[3]).clamp(0.0, 1.0);
-    let mut metallic = f64::from(material.metallic_factor).clamp(0.0, 1.0);
+    // KHR_materials_pbrSpecularGlossiness (fatia 28 da #187): com a
+    // extensão presente o workflow SG substitui o
+    // metallic-roughness — difuso = diffuseFactor x diffuseTexture
+    // (alpha incluso, como o baseColor), F0 = specularFactor x
+    // specularGlossinessTexture.rgb, roughness =
+    // 1 - glossinessFactor x textura.a, metallic efetivo 0 e
+    // F90 = 1 (difuso pesado por 1 - max(F), conservação
+    // declarada análoga ao fresnel_mix). baseColor/metallic/
+    // roughness de um fallback MR coexistindo são ignorados.
+    // Sem a extensão, legado byte a byte.
+    let sg_active = material.specular_glossiness_extension_present;
+    let mut albedo = if sg_active {
+        [
+            f64::from(material.specular_glossiness_diffuse_factor[0]).clamp(0.0, 1.0),
+            f64::from(material.specular_glossiness_diffuse_factor[1]).clamp(0.0, 1.0),
+            f64::from(material.specular_glossiness_diffuse_factor[2]).clamp(0.0, 1.0),
+        ]
+    } else {
+        [
+            f64::from(material.base_color_factor[0]).clamp(0.0, 1.0),
+            f64::from(material.base_color_factor[1]).clamp(0.0, 1.0),
+            f64::from(material.base_color_factor[2]).clamp(0.0, 1.0),
+        ]
+    };
+    let mut alpha = if sg_active {
+        f64::from(material.specular_glossiness_diffuse_factor[3]).clamp(0.0, 1.0)
+    } else {
+        f64::from(material.base_color_factor[3]).clamp(0.0, 1.0)
+    };
+    let mut metallic = if sg_active {
+        0.0
+    } else {
+        f64::from(material.metallic_factor).clamp(0.0, 1.0)
+    };
     let mut roughness = f64::from(material.roughness_factor).clamp(0.0, 1.0);
+    let mut sg_f0 = material
+        .specular_glossiness_specular_factor
+        .map(|v| f64::from(v).clamp(0.0, 1.0));
+    let mut glossiness = f64::from(material.specular_glossiness_glossiness_factor).clamp(0.0, 1.0);
     let mut emissive = material
         .emissive_factor
         .map(|v| f64::from(v).max(0.0) * f64::from(material.emissive_strength));
@@ -2228,7 +2348,17 @@ fn shade(
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
     if let Some((uv, derivs)) = uv {
-        if let Some((image, sampler)) = &resolved.base_color {
+        if sg_active {
+            if let Some((image, sampler)) = &resolved.diffuse {
+                // diffuseTexture sRGB (RGBA): RGB convertido por
+                // texel em sample(), alpha cru multiplica o alpha.
+                let texel = sample(image, *sampler, uv, derivs, true);
+                for i in 0..3 {
+                    albedo[i] *= texel[i];
+                }
+                alpha *= texel[3];
+            }
+        } else if let Some((image, sampler)) = &resolved.base_color {
             // sRGB -> linear por texel dentro de sample(), antes do bilinear.
             let texel = sample(image, *sampler, uv, derivs, true);
             for i in 0..3 {
@@ -2240,10 +2370,23 @@ fn shade(
             // KHR_materials_unlit: só base color, sem iluminação.
             return [albedo[0], albedo[1], albedo[2], alpha];
         }
-        if let Some((image, sampler)) = &resolved.metallic_roughness {
-            let texel = sample(image, *sampler, uv, derivs, false);
-            roughness *= texel[1];
-            metallic *= texel[2];
+        if !sg_active {
+            if let Some((image, sampler)) = &resolved.metallic_roughness {
+                let texel = sample(image, *sampler, uv, derivs, false);
+                roughness *= texel[1];
+                metallic *= texel[2];
+            }
+        }
+        if sg_active {
+            if let Some((image, sampler)) = &resolved.specular_glossiness {
+                // RGB sRGB = specular (F0), A linear = glossiness:
+                // sample(srgb=true) converte só o RGB.
+                let texel = sample(image, *sampler, uv, derivs, true);
+                for i in 0..3 {
+                    sg_f0[i] *= texel[i];
+                }
+                glossiness *= texel[3];
+            }
         }
         if let Some((image, sampler)) = &resolved.emissive {
             let texel = sample(image, *sampler, uv, derivs, true);
@@ -2318,6 +2461,9 @@ fn shade(
             occlusion = 1.0 - strength + strength * texel[0];
         }
     }
+    if sg_active {
+        roughness = 1.0 - glossiness;
+    }
     let roughness = roughness.clamp(0.05, 1.0);
     let geometric_n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
     let mut n = geometric_n;
@@ -2389,7 +2535,7 @@ fn shade(
     // angular vira redistribuição de energia entre canais no
     // BTDF wrap, sem separação espacial (limite declarado).
     let dispersion = f64::from(material.dispersion_factor).clamp(0.0, 20.0);
-    let dispersion_active = dispersion > 0.0 && transmission > 0.0 && ior > 1.0;
+    let dispersion_active = !sg_active && dispersion > 0.0 && transmission > 0.0 && ior > 1.0;
     let (channel_ior, dispersion_weight) = if dispersion_active {
         let nd = ior.clamp(1.0, 10.0);
         let half_spread = (nd - 1.0) * dispersion / 40.0;
@@ -2433,9 +2579,13 @@ fn shade(
     } else {
         dielectric_f0
     };
+    // SG: F0 direto do specularFactor x textura e F90 = 1 (sem
+    // ior/specular/iridescence, excluídos com SG na validação).
+    let dielectric_f0 = if sg_active { sg_f0 } else { dielectric_f0 };
+    let f90_dielectric = if sg_active { 1.0 } else { specular_factor };
     let dielectric_fresnel_max = dielectric_f0
         .iter()
-        .map(|f0| f0 + (specular_factor - f0) * (1.0 - n_dot_v).powi(5))
+        .map(|f0| f0 + (f90_dielectric - f0) * (1.0 - n_dot_v).powi(5))
         .fold(0.0_f64, f64::max)
         .clamp(0.0, 1.0);
     let diffuse_weight = 1.0 - dielectric_fresnel_max;
@@ -2606,7 +2756,7 @@ fn shade(
             };
             for i in 0..3 {
                 let f0 = dielectric_f0[i] + (albedo[i] - dielectric_f0[i]) * metallic;
-                let f90 = specular_factor + (1.0 - specular_factor) * metallic;
+                let f90 = f90_dielectric + (1.0 - f90_dielectric) * metallic;
                 let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
                 let specular =
                     distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
@@ -3525,7 +3675,8 @@ pub struct MeshPbrTexture {
 /// specular, specularColor, clearcoat, clearcoatRoughness,
 /// clearcoatNormal, sheenColor, sheenRoughness, transmission,
 /// thickness, anisotropy, iridescence, iridescenceThickness,
-/// diffuseTransmission, diffuseTransmissionColor]`.
+/// diffuseTransmission, diffuseTransmissionColor, diffuse,
+/// specularGlossiness]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -3592,8 +3743,17 @@ pub struct MeshPbrMaterial {
     pub diffuse_transmission_color_factor: [f32; 3],
     /// Dispersão cromática (`KHR_materials_dispersion`, 20/Abbe).
     pub dispersion_factor: f32,
+    /// Workflow specular-glossiness ativo
+    /// (`KHR_materials_pbrSpecularGlossiness` presente).
+    pub specular_glossiness_extension_present: bool,
+    /// Difuso RGBA linear do workflow SG.
+    pub specular_glossiness_diffuse_factor: [f32; 4],
+    /// F0 RGB linear do workflow SG.
+    pub specular_glossiness_specular_factor: [f32; 3],
+    /// Glossiness do workflow SG (roughness = 1 - glossiness).
+    pub specular_glossiness_glossiness_factor: f32,
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 19],
+    pub textures: [Option<MeshPbrTexture>; 21],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3908,6 +4068,14 @@ fn pbr_material(
         diffuse_transmission_factor: resolved.material.diffuse_transmission_factor,
         diffuse_transmission_color_factor: resolved.material.diffuse_transmission_color_factor,
         dispersion_factor: resolved.material.dispersion_factor,
+        specular_glossiness_extension_present: resolved
+            .material
+            .specular_glossiness_extension_present,
+        specular_glossiness_diffuse_factor: resolved.material.specular_glossiness_diffuse_factor,
+        specular_glossiness_specular_factor: resolved.material.specular_glossiness_specular_factor,
+        specular_glossiness_glossiness_factor: resolved
+            .material
+            .specular_glossiness_glossiness_factor,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
@@ -3928,6 +4096,10 @@ fn pbr_material(
             slot(&resolved.iridescence_thickness, false)?,
             slot(&resolved.diffuse_transmission, false)?,
             slot(&resolved.diffuse_transmission_color, true)?,
+            // diffuse sRGB RGBA; specularGlossiness RGB sRGB com A
+            // linear (o formato sRGB converte só o RGB).
+            slot(&resolved.diffuse, true)?,
+            slot(&resolved.specular_glossiness, true)?,
         ],
     })
 }

@@ -1210,7 +1210,7 @@ pub fn render_graph_vulkan_with_passes(
 /// Device lavapipe + error scopes, compartilhado pelos caminhos.
 /// `sampled_textures` é o número de slots textura+sampler do fragment
 /// shader do caminho: o default wgpu/WebGPU é 16 por stage e o PBR
-/// por fragmento usa 19 slots (fatia 26 da #183), então o limite é
+/// por fragmento usa 21 slots (fatia 28 da #187), então o limite é
 /// pedido explicitamente ao adapter — adapter abaixo do pedido
 /// reprova estruturado ([`VulkanError::DeviceRequest`]), nunca
 /// fallback silencioso para menos slots.
@@ -2499,7 +2499,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–42 texturas/samplers dos dezenove slots.
+/// 4 material, 5–46 texturas/samplers dos vinte e um slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2533,6 +2533,8 @@ struct Material {
     float4 iridescenceParams;
     float4 diffuseTransmissionColor;
     float4 slotFlags5;
+    float4 sgDiffuse;
+    float4 sgSpecularGlossiness;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2577,6 +2579,10 @@ struct Material {
 [[vk::binding(40, 0)]] SamplerState diffuseTransmissionSampler;
 [[vk::binding(41, 0)]] Texture2D<float4> diffuseTransmissionColorTex;
 [[vk::binding(42, 0)]] SamplerState diffuseTransmissionColorSampler;
+[[vk::binding(43, 0)]] Texture2D<float4> diffuseTex;
+[[vk::binding(44, 0)]] SamplerState diffuseSampler;
+[[vk::binding(45, 0)]] Texture2D<float4> specularGlossinessTex;
+[[vk::binding(46, 0)]] SamplerState specularGlossinessSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2645,7 +2651,26 @@ float4 main(FSIn input) : SV_Target
     float diffuseTransmission = clamp(material.diffuseTransmissionColor.w, 0.0, 1.0);
     float3 diffuseTransmissionColor = clamp(
         material.diffuseTransmissionColor.rgb, 0.0, 1.0);
-    if (useTextures && material.slotFlags.x > 0.5) {
+    // KHR_materials_pbrSpecularGlossiness, mesma semantica
+    // declarada do CPU: extensionFlags.w = workflow SG ativo,
+    // difuso = sgDiffuse x diffuseTexture (alpha incluso),
+    // F0 = sgSpecularGlossiness.rgb x textura.rgb (sRGB),
+    // roughness = 1 - glossiness x textura.a (linear),
+    // metallic efetivo 0, F90 = 1. Fallback MR ignorado.
+    bool sgActive = material.extensionFlags.w > 0.5;
+    float3 sgF0 = clamp(material.sgSpecularGlossiness.rgb, 0.0, 1.0);
+    float glossiness = clamp(material.sgSpecularGlossiness.w, 0.0, 1.0);
+    if (sgActive) {
+        albedo = clamp(material.sgDiffuse.rgb, 0.0, 1.0);
+        alpha = clamp(material.sgDiffuse.a, 0.0, 1.0);
+        metallic = 0.0;
+    }
+    if (sgActive && useTextures && material.slotFlags5.z > 0.5) {
+        float4 texel = diffuseTex.Sample(diffuseSampler, input.uv);
+        albedo *= texel.rgb;
+        alpha *= texel.a;
+    }
+    if (!sgActive && useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
         alpha *= texel.a;
@@ -2660,10 +2685,17 @@ float4 main(FSIn input) : SV_Target
         float outAlphaUnlit = material.modeFlags.x > 1.5 ? clamp(alpha, 0.0, 1.0) : 1.0;
         return float4(encodedUnlit, outAlphaUnlit);
     }
-    if (useTextures && material.slotFlags.y > 0.5) {
+    if (!sgActive && useTextures && material.slotFlags.y > 0.5) {
         float4 texel = metallicRoughnessTex.Sample(metallicRoughnessSampler, input.uv);
         roughness *= texel.g;
         metallic *= texel.b;
+    }
+    if (sgActive && useTextures && material.slotFlags5.w > 0.5) {
+        // RGB sRGB (formato converte so o RGB), A linear.
+        float4 texel = specularGlossinessTex.Sample(
+            specularGlossinessSampler, input.uv);
+        sgF0 *= texel.rgb;
+        glossiness *= texel.a;
     }
     if (useTextures && material.slotFlags.w > 0.5) {
         float4 texel = emissiveTex.Sample(emissiveSampler, input.uv);
@@ -2733,6 +2765,9 @@ float4 main(FSIn input) : SV_Target
         float strength = clamp(material.roughnessCutoffNormalScaleOcclusion.w, 0.0, 1.0);
         occlusion = 1.0 - strength + strength * texel.r;
     }
+    if (sgActive) {
+        roughness = 1.0 - glossiness;
+    }
     roughness = clamp(roughness, 0.05, 1.0);
     float3 geometricN = normalize(input.normal);
     float3 n = geometricN;
@@ -2792,7 +2827,7 @@ float4 main(FSIn input) : SV_Target
     // redistribuicao de energia entre canais (limite declarado).
     float3 channelIor = float3(ior, ior, ior);
     float3 dispersionWeight = float3(1.0, 1.0, 1.0);
-    if (dispersion > 0.0 && transmission > 0.0 && ior > 1.0) {
+    if (!sgActive && dispersion > 0.0 && transmission > 0.0 && ior > 1.0) {
         float nd = clamp(ior, 1.0, 10.0);
         float halfSpread = (nd - 1.0) * dispersion / 40.0;
         channelIor = float3(max(nd - halfSpread, 1.0), nd,
@@ -2822,11 +2857,16 @@ float4 main(FSIn input) : SV_Target
         dielectricF0 = dielectricF0
             + (filmF0 - dielectricF0) * iridescenceFactor;
     }
+    // SG: F0 direto e F90 = 1 (sem ior/specular/iridescence).
+    if (sgActive) {
+        dielectricF0 = sgF0;
+    }
+    float f90Dielectric = sgActive ? 1.0 : specularFactor;
     float omv = 1.0 - nDotV;
     float omv2 = omv * omv;
     float omv5 = omv2 * omv2 * omv;
     float3 dielectricFresnel = dielectricF0
-        + (specularFactor - dielectricF0) * omv5;
+        + (f90Dielectric - dielectricF0) * omv5;
     float diffuseWeight = 1.0 - clamp(
         max(dielectricFresnel.x, max(dielectricFresnel.y, dielectricFresnel.z)),
         0.0, 1.0);
@@ -2957,7 +2997,7 @@ float4 main(FSIn input) : SV_Target
                     / (3.141592653589793 * denom * denom);
             }
             float3 f0 = dielectricF0 + (albedo - dielectricF0) * metallic;
-            float f90 = specularFactor + (1.0 - specularFactor) * metallic;
+            float f90 = f90Dielectric + (1.0 - f90Dielectric) * metallic;
             float3 fresnel = f0 + (f90 - f0) * omv5;
             float3 specular = distribution * fresnel * nDotL
                 / (4.0 * max(nDotV, 0.001) + 0.001);
@@ -3068,8 +3108,8 @@ pub fn render_meshes_vulkan_pbr(
     validate_pbr_shadow_inputs(&scene)?;
     let triangles = scene.triangles;
     let warnings = scene.warnings.clone();
-    // 19 slots textura+sampler (bindings 5-42) > default wgpu 16.
-    let frame = run_with_device(19, |device, queue| {
+    // 21 slots textura+sampler (bindings 5-46) > default wgpu 16.
+    let frame = run_with_device(21, |device, queue| {
         render_meshes_pbr_with_device(
             device,
             queue,
@@ -3335,7 +3375,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–42 textura+sampler dos dezenove slots.
+    // 4 material, 5–46 textura+sampler dos vinte e um slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3383,7 +3423,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..19u32 {
+    for slot in 0..21u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3405,7 +3445,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 72] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 80] {
     // Sigma Beer-Lambert por canal: -ln(attenuationColor) /
     // attenuationDistance; distância infinita ou cor branca => 0,
     // cor zero com distância finita => infinito (shader limita o
@@ -3463,7 +3503,12 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         material.emissive_strength,
         material.ior,
         material.specular_factor,
-        0.0,
+        // extensionFlags.w = workflow specular-glossiness ativo.
+        if material.specular_glossiness_extension_present {
+            1.0
+        } else {
+            0.0
+        },
         material.specular_color_factor[0],
         material.specular_color_factor[1],
         material.specular_color_factor[2],
@@ -3513,8 +3558,18 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         material.diffuse_transmission_factor,
         slot_flag(17),
         slot_flag(18),
-        0.0,
-        0.0,
+        slot_flag(19),
+        slot_flag(20),
+        // sgDiffuse: diffuseFactor RGBA linear do workflow SG.
+        material.specular_glossiness_diffuse_factor[0],
+        material.specular_glossiness_diffuse_factor[1],
+        material.specular_glossiness_diffuse_factor[2],
+        material.specular_glossiness_diffuse_factor[3],
+        // sgSpecularGlossiness: specularFactor RGB + glossiness.
+        material.specular_glossiness_specular_factor[0],
+        material.specular_glossiness_specular_factor[1],
+        material.specular_glossiness_specular_factor[2],
+        material.specular_glossiness_glossiness_factor,
     ]
 }
 
@@ -3732,7 +3787,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..19)
+            (0..21)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })

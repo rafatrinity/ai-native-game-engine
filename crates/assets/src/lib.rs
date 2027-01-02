@@ -34,8 +34,9 @@
 //! `KHR_materials_transmission`/`KHR_materials_volume` na
 //! fatia 24 da #179, `KHR_materials_anisotropy`/
 //! `KHR_materials_iridescence` na fatia 25 da #181,
-//! `KHR_materials_diffuse_transmission` na fatia 26 da #183 e
-//! `KHR_materials_dispersion` na fatia 27 da #185.
+//! `KHR_materials_diffuse_transmission` na fatia 26 da #183,
+//! `KHR_materials_dispersion` na fatia 27 da #185 e
+//! `KHR_materials_pbrSpecularGlossiness` na fatia 28 da #187.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
@@ -46,8 +47,9 @@
 //! `KHR_materials_sheen`, `KHR_materials_transmission`,
 //! `KHR_materials_volume`, `KHR_materials_anisotropy`,
 //! `KHR_materials_iridescence`,
-//! `KHR_materials_diffuse_transmission` e
-//! `KHR_materials_dispersion`, suportadas).
+//! `KHR_materials_diffuse_transmission`,
+//! `KHR_materials_dispersion` e
+//! `KHR_materials_pbrSpecularGlossiness`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +68,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 18;
+pub const IMPORTER_VERSION: u32 = 19;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -382,6 +384,31 @@ pub struct PbrMaterial {
     /// cromática do volume transmissivo. 0 = sem dispersão.
     #[serde(default)]
     pub dispersion_factor: f32,
+    /// Presença de `KHR_materials_pbrSpecularGlossiness` na origem:
+    /// o workflow specular-glossiness substitui o
+    /// metallic-roughness no shading mesmo com todos os defaults,
+    /// então a presença viaja separada dos fatores.
+    #[serde(default)]
+    pub specular_glossiness_extension_present: bool,
+    /// `KHR_materials_pbrSpecularGlossiness.diffuseFactor` (RGBA
+    /// linear, default branco, [0,1] por canal).
+    #[serde(default = "default_specular_glossiness_diffuse_factor")]
+    pub specular_glossiness_diffuse_factor: [f32; 4],
+    /// Textura difusa specular-glossiness (sRGB, RGBA), se declarada.
+    #[serde(default)]
+    pub specular_glossiness_diffuse_texture: Option<TextureRef>,
+    /// `KHR_materials_pbrSpecularGlossiness.specularFactor` (RGB
+    /// linear, default branco, [0,1] por canal): o F0 do workflow.
+    #[serde(default = "default_specular_glossiness_specular_factor")]
+    pub specular_glossiness_specular_factor: [f32; 3],
+    /// `KHR_materials_pbrSpecularGlossiness.glossinessFactor`
+    /// (default 1, [0,1]): roughness = 1 - glossiness.
+    #[serde(default = "default_specular_glossiness_glossiness_factor")]
+    pub specular_glossiness_glossiness_factor: f32,
+    /// Textura specular-glossiness (RGB sRGB = specular, A linear
+    /// = glossiness), se declarada.
+    #[serde(default)]
+    pub specular_glossiness_texture: Option<TextureRef>,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -418,6 +445,18 @@ fn default_iridescence_thickness_maximum() -> f32 {
 
 fn default_diffuse_transmission_color_factor() -> [f32; 3] {
     [1.0, 1.0, 1.0]
+}
+
+fn default_specular_glossiness_diffuse_factor() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+
+fn default_specular_glossiness_specular_factor() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_specular_glossiness_glossiness_factor() -> f32 {
+    1.0
 }
 
 /// Morph target importado (`primitives[].targets[]`, fatia 14 da
@@ -2362,6 +2401,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_iridescence"
                         | "KHR_materials_diffuse_transmission"
                         | "KHR_materials_dispersion"
+                        | "KHR_materials_pbrSpecularGlossiness"
                 )
             ) {
                 continue;
@@ -2746,6 +2786,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut iridescence_used = false;
     let mut diffuse_transmission_used = false;
     let mut dispersion_used = false;
+    let mut specular_glossiness_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2910,6 +2951,18 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_dispersion",
                                 &["dispersion", "extensions", "extras"][..],
                             ),
+                            (
+                                "KHR_materials_pbrSpecularGlossiness",
+                                &[
+                                    "diffuseFactor",
+                                    "diffuseTexture",
+                                    "specularFactor",
+                                    "glossinessFactor",
+                                    "specularGlossinessTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2936,7 +2989,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_diffuse_transmission" => {
                                     diffuse_transmission_used = true;
                                 }
-                                _ => dispersion_used = true,
+                                "KHR_materials_dispersion" => {
+                                    dispersion_used = true;
+                                }
+                                _ => specular_glossiness_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -3229,6 +3285,30 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             }
                                         }
                                     }
+                                    if name == "KHR_materials_pbrSpecularGlossiness" {
+                                        validate_factor_array(
+                                            &mut out,
+                                            source_path,
+                                            object.get("diffuseFactor"),
+                                            4,
+                                            &format!("{ext_pointer}/diffuseFactor"),
+                                        );
+                                        validate_factor_array(
+                                            &mut out,
+                                            source_path,
+                                            object.get("specularFactor"),
+                                            3,
+                                            &format!("{ext_pointer}/specularFactor"),
+                                        );
+                                        if let Some(factor) = object.get("glossinessFactor") {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                factor,
+                                                &format!("{ext_pointer}/glossinessFactor"),
+                                            );
+                                        }
+                                    }
                                     if name == "KHR_materials_volume" {
                                         if let Some(thickness) = object.get("thicknessFactor") {
                                             let ok = thickness.as_f64().is_some_and(|v| {
@@ -3343,6 +3423,27 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     Some("Adicione KHR_materials_volume ao mesmo material.".into()),
                 );
             }
+            // KHR_materials_pbrSpecularGlossiness não combina com
+            // unlit; as demais exclusões (ior/specular/clearcoat/
+            // sheen/transmission/volume/anisotropy/iridescence/
+            // diffuse_transmission/dispersion) saem do loop abaixo,
+            // que já reprova essas extensões ao lado do SG.
+            // Emissive/emissive_strength/normal/occlusion/alphaMode
+            // e o fallback pbrMetallicRoughness coexistem (o MR é
+            // ignorado no shading com SG ativo, declarado na #187).
+            if material.get("extensions").is_some_and(|e| {
+                e.get("KHR_materials_pbrSpecularGlossiness").is_some()
+                    && e.get("KHR_materials_unlit").is_some()
+            }) {
+                push_diag(
+                    &mut out,
+                    source_path,
+                    "ASSET_INVALID_MATERIAL",
+                    format!("{pointer}/extensions/KHR_materials_pbrSpecularGlossiness"),
+                    "KHR_materials_pbrSpecularGlossiness não combina com unlit".into(),
+                    None,
+                );
+            }
             for ext_name in [
                 "KHR_materials_specular",
                 "KHR_materials_ior",
@@ -3397,6 +3498,9 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             let diffuse_transmission_ext = material
                 .get("extensions")
                 .and_then(|e| e.get("KHR_materials_diffuse_transmission"));
+            let specular_glossiness_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
@@ -3473,6 +3577,16 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     diffuse_transmission_ext,
                     "/extensions/KHR_materials_diffuse_transmission",
                 ),
+                (
+                    "diffuseTexture",
+                    specular_glossiness_ext,
+                    "/extensions/KHR_materials_pbrSpecularGlossiness",
+                ),
+                (
+                    "specularGlossinessTexture",
+                    specular_glossiness_ext,
+                    "/extensions/KHR_materials_pbrSpecularGlossiness",
+                ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
                     let slot_pointer = format!("{pointer}{prefix}/{slot}");
@@ -3539,6 +3653,10 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             diffuse_transmission_used,
         ),
         ("KHR_materials_dispersion", dispersion_used),
+        (
+            "KHR_materials_pbrSpecularGlossiness",
+            specular_glossiness_used,
+        ),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -4741,6 +4859,44 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                     .and_then(|e| e.get("dispersion"))
                     .and_then(Value::as_f64)
                     .map_or(0.0, |v| v as f32),
+                specular_glossiness_extension_present: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+                    .is_some(),
+                specular_glossiness_diffuse_factor: factor_array(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+                        .and_then(|e| e.get("diffuseFactor")),
+                    [1.0, 1.0, 1.0, 1.0],
+                ),
+                specular_glossiness_diffuse_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+                        .and_then(|e| e.get("diffuseTexture")),
+                    None,
+                ),
+                specular_glossiness_specular_factor: factor_array(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+                        .and_then(|e| e.get("specularFactor")),
+                    [1.0, 1.0, 1.0],
+                ),
+                specular_glossiness_glossiness_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+                    .and_then(|e| e.get("glossinessFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.0, |v| v as f32),
+                specular_glossiness_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+                        .and_then(|e| e.get("specularGlossinessTexture")),
+                    None,
+                ),
             }
         })
         .collect()

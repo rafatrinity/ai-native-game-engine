@@ -1,6 +1,7 @@
 //! Fatia 20 da #171: emissive_strength + unlit; fatia 21 da
 //! #173: ior + specular; fatia 26 da #183: diffuse_transmission;
-//! fatia 27 da #185: dispersion.
+//! fatia 27 da #185: dispersion; fatia 28 da #187:
+//! pbrSpecularGlossiness.
 use engine_artifact::ArtifactToolchain;
 use engine_assets::{GltfImporter, IMPORTER_VERSION};
 use serde_json::{json, Value};
@@ -42,7 +43,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 18);
+    assert_eq!(IMPORTER_VERSION, 19);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);
@@ -973,6 +974,219 @@ fn dispersion_invalido_reprova_fail_closed() {
         assert!(
             errors.iter().any(|e| {
                 e.code == "ASSET_INVALID_MATERIAL" && e.json_pointer.as_deref() == Some(pointer)
+            }),
+            "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
+        );
+    }
+}
+
+fn specular_glossiness_document() -> Value {
+    let mut doc = document();
+    doc["extensionsUsed"] = json!([
+        "KHR_materials_emissive_strength",
+        "KHR_materials_unlit",
+        "KHR_materials_pbrSpecularGlossiness"
+    ]);
+    doc["extensionsRequired"] = json!(["KHR_materials_pbrSpecularGlossiness"]);
+    // Fallback MR coexistindo (ignorado no shading com SG ativo) e
+    // emissive_strength válido ao lado do SG.
+    doc["materials"][0]["pbrMetallicRoughness"] = json!({
+        "baseColorFactor": [0.0, 1.0, 0.0, 1.0],
+        "metallicFactor": 1.0,
+        "roughnessFactor": 0.0
+    });
+    doc["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"] = json!({
+        "diffuseFactor": [0.9, 0.5, 0.25, 0.75],
+        "diffuseTexture": {"index": 0},
+        "specularFactor": [0.8, 0.4, 0.2],
+        "glossinessFactor": 0.6,
+        "specularGlossinessTexture": {"index": 0}
+    });
+    doc["materials"][2]["extensions"] = json!({
+        "KHR_materials_pbrSpecularGlossiness": {}
+    });
+    doc["textures"] = json!([{"source": 0}]);
+    doc["images"] = json!([{
+        "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg=="
+    }]);
+    doc
+}
+
+#[test]
+fn specular_glossiness_importado_com_defaults_e_texturas() {
+    let asset = import(&specular_glossiness_document()).unwrap_or_else(|_| std::process::abort());
+    assert!(asset.materials[0].specular_glossiness_extension_present);
+    assert_eq!(
+        asset.materials[0].specular_glossiness_diffuse_factor,
+        [0.9, 0.5, 0.25, 0.75]
+    );
+    assert!(asset.materials[0]
+        .specular_glossiness_diffuse_texture
+        .is_some());
+    assert_eq!(
+        asset.materials[0].specular_glossiness_specular_factor,
+        [0.8, 0.4, 0.2]
+    );
+    assert_eq!(
+        asset.materials[0].specular_glossiness_glossiness_factor,
+        0.6
+    );
+    assert!(asset.materials[0].specular_glossiness_texture.is_some());
+    // Extensão presente só com defaults: flag ligada, fatores default.
+    assert!(asset.materials[2].specular_glossiness_extension_present);
+    assert_eq!(
+        asset.materials[2].specular_glossiness_diffuse_factor,
+        [1.0, 1.0, 1.0, 1.0]
+    );
+    assert!(asset.materials[2]
+        .specular_glossiness_diffuse_texture
+        .is_none());
+    assert_eq!(
+        asset.materials[2].specular_glossiness_specular_factor,
+        [1.0, 1.0, 1.0]
+    );
+    assert_eq!(
+        asset.materials[2].specular_glossiness_glossiness_factor,
+        1.0
+    );
+    assert!(asset.materials[2].specular_glossiness_texture.is_none());
+    // Legado sem extensão: flag desligada e defaults serde/importador.
+    assert!(!asset.materials[1].specular_glossiness_extension_present);
+    assert_eq!(
+        asset.materials[1].specular_glossiness_diffuse_factor,
+        [1.0, 1.0, 1.0, 1.0]
+    );
+    assert_eq!(
+        asset.materials[1].specular_glossiness_glossiness_factor,
+        1.0
+    );
+}
+
+#[test]
+fn specular_glossiness_invalido_reprova_fail_closed() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let sg = "/materials/0/extensions/KHR_materials_pbrSpecularGlossiness";
+    let cases: Vec<(Mutate, String)> = vec![
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["diffuseFactor"] = json!([1.5, 0.0, 0.0, 1.0])
+            }),
+            format!("{sg}/diffuseFactor"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["diffuseFactor"] = json!([0.5, 0.5, 0.5])
+            }),
+            format!("{sg}/diffuseFactor"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["specularFactor"] = json!([0.0, -0.1, 0.0])
+            }),
+            format!("{sg}/specularFactor"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["specularFactor"] = json!([0.5, 0.5, 0.5, 0.5])
+            }),
+            format!("{sg}/specularFactor"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["glossinessFactor"] = json!(1.5)
+            }),
+            format!("{sg}/glossinessFactor"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["glossinessFactor"] = json!("muito")
+            }),
+            format!("{sg}/glossinessFactor"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]["extra"] =
+                    json!(1)
+            }),
+            format!("{sg}/extra"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"] = json!(true)
+            }),
+            sg.to_string(),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["diffuseTexture"] = json!({"index": 9})
+            }),
+            format!("{sg}/diffuseTexture/index"),
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"]
+                    ["specularGlossinessTexture"] = json!({"index": 9})
+            }),
+            format!("{sg}/specularGlossinessTexture/index"),
+        ),
+        (
+            // SG + unlit no mesmo material (materials[1] é unlit).
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_pbrSpecularGlossiness"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_pbrSpecularGlossiness".to_string(),
+        ),
+        (
+            // SG + ior: o loop de exclusão reprova no pointer do ior.
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_ior"] = json!({});
+            }),
+            "/materials/0/extensions/KHR_materials_ior".to_string(),
+        ),
+        (
+            // SG + clearcoat: idem.
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_clearcoat"] = json!({});
+            }),
+            "/materials/0/extensions/KHR_materials_clearcoat".to_string(),
+        ),
+        (
+            // Uso sem declaração em extensionsUsed.
+            Box::new(|d| {
+                d["extensionsUsed"] =
+                    json!(["KHR_materials_emissive_strength", "KHR_materials_unlit"]);
+            }),
+            "/extensionsUsed".to_string(),
+        ),
+        (
+            // Declaração sem uso.
+            Box::new(|d| {
+                d["materials"][0]["extensions"]
+                    .as_object_mut()
+                    .unwrap_or_else(|| std::process::abort())
+                    .remove("KHR_materials_pbrSpecularGlossiness");
+                d["materials"][2]["extensions"] = json!({});
+            }),
+            "/extensionsUsed".to_string(),
+        ),
+    ];
+    for (mutate, pointer) in cases {
+        let mut doc = specular_glossiness_document();
+        mutate(&mut doc);
+        let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
+        assert!(
+            errors.iter().any(|e| {
+                matches!(
+                    e.code.as_str(),
+                    "ASSET_INVALID_MATERIAL" | "ASSET_INVALID_REFERENCE"
+                ) && e.json_pointer.as_deref() == Some(pointer.as_str())
             }),
             "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
         );
