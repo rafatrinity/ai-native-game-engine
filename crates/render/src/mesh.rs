@@ -1445,9 +1445,9 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && material.dispersion_factor.is_finite()
             && material.dispersion_factor >= 0.0
-            // Direct assets lack extension-presence metadata; require an
-            // active volume when a positive dispersion value is supplied.
-            && (material.dispersion_factor == 0.0 || material.thickness_factor > 0.0)
+            // The importer preserves extension presence separately from
+            // thickness because a valid volume may have thicknessFactor=0.
+            && (material.dispersion_factor == 0.0 || material.volume_extension_present)
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1545,6 +1545,7 @@ fn default_material() -> PbrMaterial {
         diffuse_transmission_factor: 0.0,
         diffuse_transmission_texture: None,
         diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
+        volume_extension_present: false,
         diffuse_transmission_color_texture: None,
         dispersion_factor: 0.0,
     }
