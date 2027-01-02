@@ -188,3 +188,71 @@ fn mais_invalidos_de_skin_e_animacao() {
         assert!(import(&doc).is_err());
     }
 }
+
+#[test]
+fn matriz_de_invalidos_cobre_ramos() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<Mutate> = vec![
+        Box::new(|d| {
+            d["skins"][0].as_object_mut().map(|s| s.remove("joints"));
+        }),
+        Box::new(|d| d["skins"][0]["joints"] = json!([])),
+        Box::new(|d| d["skins"][0]["joints"] = json!(["x"])),
+        Box::new(|d| d["accessors"][3]["count"] = json!(2)),
+        Box::new(|d| {
+            d["animations"][0]
+                .as_object_mut()
+                .map(|a| a.remove("channels"));
+        }),
+        Box::new(|d| {
+            d["animations"][0]
+                .as_object_mut()
+                .map(|a| a.remove("samplers"));
+        }),
+        Box::new(|d| d["animations"][0]["channels"] = json!([])),
+        Box::new(|d| d["animations"][0]["channels"][0]["sampler"] = json!(9)),
+        Box::new(|d| {
+            d["animations"][0]["channels"][0]
+                .as_object_mut()
+                .map(|c| c.remove("target"));
+        }),
+        Box::new(|d| d["animations"][0]["channels"][0]["target"]["path"] = json!("bogus")),
+        Box::new(|d| {
+            d["nodes"][1]["matrix"] = json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+        }),
+        Box::new(|d| {
+            let sampler = d["animations"][0]["samplers"][0].clone();
+            d["animations"][0]["samplers"]
+                .as_array_mut()
+                .map(|s| s.push(sampler));
+        }),
+        Box::new(|d| {
+            d["animations"][0]["samplers"][0]
+                .as_object_mut()
+                .map(|s| s.remove("input"));
+        }),
+        Box::new(|d| {
+            d["animations"][0]["samplers"][0]
+                .as_object_mut()
+                .map(|s| s.remove("output"));
+        }),
+        Box::new(|d| d["animations"][0]["samplers"][0]["input"] = json!(0)),
+        Box::new(|d| d["accessors"][4]["count"] = json!(1)),
+        Box::new(|d| d["accessors"][5]["count"] = json!(1)),
+        Box::new(|d| d["meshes"][0]["primitives"][0]["attributes"]["JOINTS_0"] = json!(0)),
+        Box::new(|d| d["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"] = json!(0)),
+        Box::new(|d| d["accessors"][1]["count"] = json!(2)),
+        Box::new(|d| d["accessors"][2]["count"] = json!(2)),
+    ];
+    for mutate in cases {
+        let mut doc = document();
+        // Nó com matrix não pode ter TRS junto.
+        mutate(&mut doc);
+        if doc["nodes"][1].get("matrix").is_some() {
+            doc["nodes"][1]
+                .as_object_mut()
+                .map(|n| n.remove("translation"));
+        }
+        assert!(import(&doc).is_err(), "deveria reprovar: {doc}");
+    }
+}

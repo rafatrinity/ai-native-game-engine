@@ -2002,3 +2002,82 @@ fn animacao_rotacao_e_escala_e_invalidos() {
         assert!(render_meshes_ortho(&[draw], view()).is_err());
     }
 }
+
+#[test]
+fn skin_e_sampler_invalidos_diretos_reprovam() {
+    let base = || {
+        let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+        asset.meshes[0].primitives[0].joints = Some(vec![[0, 0, 0, 0]; 4]);
+        asset.meshes[0].primitives[0].weights = Some(vec![[1.0, 0.0, 0.0, 0.0]; 4]);
+        let node = |mesh, skin| Node {
+            name: None,
+            mesh,
+            children: vec![],
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            skin,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            has_matrix: false,
+        };
+        asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
+        asset.scene_roots = vec![0, 1];
+        asset.skins = vec![Skin {
+            name: None,
+            joints: vec![1],
+            skeleton: None,
+            inverse_bind_matrices: vec![[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ]],
+        }];
+        asset.animations = vec![Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 1,
+                path: AnimationPath::Translation,
+            }],
+            samplers: vec![AnimationSampler {
+                times: vec![0.0, 1.0],
+                components: 3,
+                interpolation: AnimationInterpolation::Linear,
+                values: vec![[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            }],
+        }];
+        asset
+    };
+    type Mutate = Box<dyn Fn(&mut ImportedAsset)>;
+    let cases: Vec<Mutate> = vec![
+        Box::new(|a| a.skins[0].joints = vec![]),
+        Box::new(|a| a.skins[0].joints = vec![9]),
+        Box::new(|a| a.skins[0].inverse_bind_matrices[0][0][0] = f64::NAN),
+        Box::new(|a| a.nodes[0].skin = None),
+        Box::new(|a| a.meshes[0].primitives[0].joints = None),
+        Box::new(|a| a.meshes[0].primitives[0].joints = Some(vec![[7, 0, 0, 0]; 4])),
+        Box::new(|a| a.animations[0].channels[0].node = 9),
+        Box::new(|a| a.animations[0].channels[0].sampler = 9),
+        Box::new(|a| a.animations[0].samplers[0].components = 4),
+        Box::new(|a| a.animations[0].samplers[0].times = vec![1.0, 0.0]),
+        Box::new(|a| a.animations[0].samplers[0].values = vec![[0.0; 4]]),
+        Box::new(|a| a.nodes[1].has_matrix = true),
+    ];
+    for mutate in cases {
+        let mut asset = base();
+        mutate(&mut asset);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: Some(MeshAnimation {
+                index: 0,
+                time_seconds: 0.5,
+            }),
+        };
+        assert!(render_meshes_ortho(&[draw], view()).is_err());
+    }
+}
