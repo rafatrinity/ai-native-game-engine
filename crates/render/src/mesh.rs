@@ -1401,11 +1401,23 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .specular_color_factor
                 .iter()
                 .all(|v| v.is_finite() && *v >= 0.0)
+            && material.clearcoat_factor.is_finite()
+            && (0.0..=1.0).contains(&material.clearcoat_factor)
+            && material.clearcoat_roughness_factor.is_finite()
+            && (0.0..=1.0).contains(&material.clearcoat_roughness_factor)
+            && material
+                .clearcoat_normal_texture
+                .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()))
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
             && !(material.unlit
-                && (material.ior != 1.5
+                && (material.clearcoat_factor != 0.0
+                    || material.clearcoat_texture.is_some()
+                    || material.clearcoat_roughness_factor != 0.0
+                    || material.clearcoat_roughness_texture.is_some()
+                    || material.clearcoat_normal_texture.is_some()
+                    || material.ior != 1.5
                     || material.specular_factor != 1.0
                     || material.specular_color_factor != [1.0, 1.0, 1.0]
                     || material.specular_texture.is_some()
@@ -1442,6 +1454,11 @@ fn default_material() -> PbrMaterial {
         specular_color_factor: [1.0, 1.0, 1.0],
         specular_texture: None,
         specular_color_texture: None,
+        clearcoat_factor: 0.0,
+        clearcoat_texture: None,
+        clearcoat_roughness_factor: 0.0,
+        clearcoat_roughness_texture: None,
+        clearcoat_normal_texture: None,
     }
 }
 
@@ -1456,8 +1473,11 @@ struct ResolvedMaterial {
     emissive: Sampled,
     specular: Sampled,
     specular_color: Sampled,
+    clearcoat: Sampled,
+    clearcoat_roughness: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
+    clearcoat_normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
 }
 
 fn resolve_slot(
@@ -1515,6 +1535,23 @@ fn resolve_material(
             material.normal_texture.and_then(|t| t.scale).unwrap_or(1.0),
         )
     });
+    let clearcoat_normal = resolve_slot(
+        asset,
+        material.clearcoat_normal_texture,
+        material_index,
+        "clearcoatNormal",
+        warnings,
+    )
+    .map(|(image, sampler)| {
+        (
+            image,
+            sampler,
+            material
+                .clearcoat_normal_texture
+                .and_then(|t| t.scale)
+                .unwrap_or(1.0),
+        )
+    });
     let occlusion = resolve_slot(
         asset,
         material.occlusion_texture,
@@ -1569,8 +1606,23 @@ fn resolve_material(
             "specularColor",
             warnings,
         ),
+        clearcoat: resolve_slot(
+            asset,
+            material.clearcoat_texture,
+            material_index,
+            "clearcoat",
+            warnings,
+        ),
+        clearcoat_roughness: resolve_slot(
+            asset,
+            material.clearcoat_roughness_texture,
+            material_index,
+            "clearcoatRoughness",
+            warnings,
+        ),
         occlusion,
         normal,
+        clearcoat_normal,
     })
 }
 
@@ -1985,6 +2037,8 @@ fn shade(
     let mut specular_color = material
         .specular_color_factor
         .map(|v| f64::from(v).max(0.0));
+    let mut clearcoat = f64::from(material.clearcoat_factor).clamp(0.0, 1.0);
+    let mut clearcoat_roughness = f64::from(material.clearcoat_roughness_factor).clamp(0.0, 1.0);
     if material.unlit && uv.is_none() {
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
@@ -2022,6 +2076,14 @@ fn shade(
                 specular_color[i] *= texel[i];
             }
         }
+        if let Some((image, sampler)) = &resolved.clearcoat {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            clearcoat *= texel[0];
+        }
+        if let Some((image, sampler)) = &resolved.clearcoat_roughness {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            clearcoat_roughness *= texel[1];
+        }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
             let texel = sample(image, *sampler, uv, derivs, false);
             let strength = f64::from(*strength).clamp(0.0, 1.0);
@@ -2029,7 +2091,8 @@ fn shade(
         }
     }
     let roughness = roughness.clamp(0.05, 1.0);
-    let mut n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
+    let geometric_n = normalize(normal).unwrap_or([0.0, 0.0, 1.0]);
+    let mut n = geometric_n;
     if let (Some((uv, derivs)), Some(tangent), Some((image, sampler, scale_factor))) =
         (uv, tangent, &resolved.normal)
     {
@@ -2054,6 +2117,31 @@ fn shade(
             }
         }
     }
+    // Normal da camada clearcoat: mapa próprio sobre a normal
+    // geométrica; sem mapa, a normal da base (com o mapa dela).
+    let mut clearcoat_n = n;
+    if let (Some((uv, derivs)), Some(tangent), Some((image, sampler, scale_factor))) =
+        (uv, tangent, &resolved.clearcoat_normal)
+    {
+        let texel = sample(image, *sampler, uv, derivs, false);
+        let scale_factor = f64::from(*scale_factor);
+        let tangent_space = [
+            (texel[0] * 2.0 - 1.0) * scale_factor,
+            (texel[1] * 2.0 - 1.0) * scale_factor,
+            texel[2] * 2.0 - 1.0,
+        ];
+        let t_raw = [tangent[0], tangent[1], tangent[2]];
+        if let Some(t) = normalize(sub(t_raw, scale(geometric_n, dot(geometric_n, t_raw)))) {
+            let handedness = if tangent[3] < 0.0 { -1.0 } else { 1.0 };
+            let b = scale(cross(geometric_n, t), handedness);
+            if let Some(perturbed) = normalize(add(
+                add(scale(t, tangent_space[0]), scale(b, tangent_space[1])),
+                scale(geometric_n, tangent_space[2]),
+            )) {
+                clearcoat_n = perturbed;
+            }
+        }
+    }
     let n_dot_v = dot(n, view).max(0.0);
     let a2 = (roughness * roughness).powi(2);
     // KHR_materials_specular `fresnel_mix`: a base difusa é pesada por
@@ -2069,6 +2157,17 @@ fn shade(
         .fold(0.0_f64, f64::max)
         .clamp(0.0, 1.0);
     let diffuse_weight = 1.0 - dielectric_fresnel_max;
+    // KHR_materials_clearcoat `fresnel_coat`: camada GGX própria
+    // pesada por `clearcoat * F`, base por `1 - clearcoat * F`.
+    let clearcoat_n_dot_v = dot(clearcoat_n, view).max(0.0);
+    // Clearcoat usa IOR fixo 1.5 (F0 = 0.04), independente do IOR da base.
+    let clearcoat_fresnel = 0.04 + 0.96 * (1.0 - clearcoat_n_dot_v).powi(5);
+    let coat_weight = (clearcoat * clearcoat_fresnel).clamp(0.0, 1.0);
+    let clearcoat_a2 = {
+        let r = clearcoat_roughness.clamp(0.05, 1.0);
+        (r * r).powi(2)
+    };
+    let mut coat_rgb = [0.0; 3];
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
         *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
@@ -2108,21 +2207,38 @@ fn shade(
             }
         };
         let n_dot_l = dot(n, to_light).max(0.0);
-        if n_dot_l == 0.0 {
-            continue;
+        if n_dot_l > 0.0 {
+            let half = normalize(add(to_light, view)).unwrap_or(view);
+            let n_dot_h = dot(n, half).max(0.0);
+            let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+            let distribution = a2 / (std::f64::consts::PI * denom * denom);
+            for i in 0..3 {
+                let f0 = dielectric_f0[i] + (albedo[i] - dielectric_f0[i]) * metallic;
+                let f90 = specular_factor + (1.0 - specular_factor) * metallic;
+                let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
+                let specular =
+                    distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
+                let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight;
+                rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
+            }
         }
-        let half = normalize(add(to_light, view)).unwrap_or(view);
-        let n_dot_h = dot(n, half).max(0.0);
-        let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-        let distribution = a2 / (std::f64::consts::PI * denom * denom);
-        for i in 0..3 {
-            let f0 = dielectric_f0[i] + (albedo[i] - dielectric_f0[i]) * metallic;
-            let f90 = specular_factor + (1.0 - specular_factor) * metallic;
-            let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
-            let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
-            let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight;
-            rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
+        if coat_weight > 0.0 {
+            let coat_n_dot_l = dot(clearcoat_n, to_light).max(0.0);
+            if coat_n_dot_l > 0.0 {
+                let half = normalize(add(to_light, view)).unwrap_or(view);
+                let coat_n_dot_h = dot(clearcoat_n, half).max(0.0);
+                let denom = coat_n_dot_h * coat_n_dot_h * (clearcoat_a2 - 1.0) + 1.0;
+                let distribution = clearcoat_a2 / (std::f64::consts::PI * denom * denom);
+                let coat_specular = distribution * coat_weight * coat_n_dot_l
+                    / (4.0 * clearcoat_n_dot_v.max(0.001) + 0.001);
+                for i in 0..3 {
+                    coat_rgb[i] += coat_specular * light.radiance[i] * attenuation;
+                }
+            }
         }
+    }
+    for i in 0..3 {
+        rgb[i] = rgb[i] * (1.0 - coat_weight) + coat_rgb[i];
     }
     [rgb[0], rgb[1], rgb[2], alpha]
 }
@@ -2962,7 +3078,8 @@ pub struct MeshPbrTexture {
 
 /// Material resolvido da cena PBR GPU: fatores + texturas por slot na
 /// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive,
-/// specular, specularColor]`.
+/// specular, specularColor, clearcoat, clearcoatRoughness,
+/// clearcoatNormal]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -2993,8 +3110,14 @@ pub struct MeshPbrMaterial {
     pub specular_factor: f32,
     /// Cor F0 especular dielétrica (RGB linear).
     pub specular_color_factor: [f32; 3],
+    /// Intensidade da camada clearcoat (`KHR_materials_clearcoat`).
+    pub clearcoat_factor: f32,
+    /// Rugosidade da camada clearcoat.
+    pub clearcoat_roughness_factor: f32,
+    /// Escala do normal map clearcoat.
+    pub clearcoat_normal_scale: f32,
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 7],
+    pub textures: [Option<MeshPbrTexture>; 10],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3270,6 +3393,10 @@ fn pbr_material(
         .occlusion
         .as_ref()
         .map(|(image, sampler, _)| (Rc::clone(image), *sampler));
+    let clearcoat_normal_sampled: Sampled = resolved
+        .clearcoat_normal
+        .as_ref()
+        .map(|(image, sampler, _)| (Rc::clone(image), *sampler));
     Ok(MeshPbrMaterial {
         base_color_factor: resolved.material.base_color_factor,
         metallic_factor: resolved.material.metallic_factor,
@@ -3284,6 +3411,12 @@ fn pbr_material(
         ior: resolved.material.ior,
         specular_factor: resolved.material.specular_factor,
         specular_color_factor: resolved.material.specular_color_factor,
+        clearcoat_factor: resolved.material.clearcoat_factor,
+        clearcoat_roughness_factor: resolved.material.clearcoat_roughness_factor,
+        clearcoat_normal_scale: resolved
+            .clearcoat_normal
+            .as_ref()
+            .map_or(1.0, |(_, _, s)| *s),
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
@@ -3292,6 +3425,9 @@ fn pbr_material(
             slot(&resolved.emissive, true)?,
             slot(&resolved.specular, false)?,
             slot(&resolved.specular_color, true)?,
+            slot(&resolved.clearcoat, false)?,
+            slot(&resolved.clearcoat_roughness, false)?,
+            slot(&clearcoat_normal_sampled, false)?,
         ],
     })
 }

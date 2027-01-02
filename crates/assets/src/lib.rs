@@ -28,15 +28,17 @@
 //! da #159. Câmeras na fatia 15 da #161 e luzes
 //! `KHR_lights_punctual` na fatia 16 da #163. Materiais
 //! `KHR_materials_emissive_strength`/`KHR_materials_unlit` na
-//! fatia 20 da #171 e `KHR_materials_ior`/`KHR_materials_specular`
-//! na fatia 21 da #173.
+//! fatia 20 da #171, `KHR_materials_ior`/`KHR_materials_specular`
+//! na fatia 21 da #173 e `KHR_materials_clearcoat` na fatia 22
+//! da #175.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
 //! sparse e `extensionsRequired` não suportadas (exceto
 //! `KHR_lights_punctual`, `KHR_materials_emissive_strength`,
-//! `KHR_materials_unlit`, `KHR_materials_ior` e
-//! `KHR_materials_specular`, suportadas).
+//! `KHR_materials_unlit`, `KHR_materials_ior`,
+//! `KHR_materials_specular` e `KHR_materials_clearcoat`,
+//! suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,7 +57,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 12;
+pub const IMPORTER_VERSION: u32 = 13;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -254,6 +256,22 @@ pub struct PbrMaterial {
     /// Textura de cor especular (RGB sRGB), se declarada.
     #[serde(default)]
     pub specular_color_texture: Option<TextureRef>,
+    /// `KHR_materials_clearcoat.clearcoatFactor` (default 0, [0,1]).
+    #[serde(default)]
+    pub clearcoat_factor: f32,
+    /// Textura de intensidade clearcoat (canal R), se declarada.
+    #[serde(default)]
+    pub clearcoat_texture: Option<TextureRef>,
+    /// `KHR_materials_clearcoat.clearcoatRoughnessFactor`
+    /// (default 0, [0,1]).
+    #[serde(default)]
+    pub clearcoat_roughness_factor: f32,
+    /// Textura de rugosidade clearcoat (canal G), se declarada.
+    #[serde(default)]
+    pub clearcoat_roughness_texture: Option<TextureRef>,
+    /// Normal map da camada clearcoat (linear, `scale`), se declarado.
+    #[serde(default)]
+    pub clearcoat_normal_texture: Option<TextureRef>,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -2206,6 +2224,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_unlit"
                         | "KHR_materials_ior"
                         | "KHR_materials_specular"
+                        | "KHR_materials_clearcoat"
                 )
             ) {
                 continue;
@@ -2582,6 +2601,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut unlit_used = false;
     let mut ior_used = false;
     let mut specular_used = false;
+    let mut clearcoat_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2665,6 +2685,18 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                     "extras",
                                 ][..],
                             ),
+                            (
+                                "KHR_materials_clearcoat",
+                                &[
+                                    "clearcoatFactor",
+                                    "clearcoatTexture",
+                                    "clearcoatRoughnessFactor",
+                                    "clearcoatRoughnessTexture",
+                                    "clearcoatNormalTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2675,7 +2707,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 }
                                 "KHR_materials_unlit" => unlit_used = true,
                                 "KHR_materials_ior" => ior_used = true,
-                                _ => specular_used = true,
+                                "KHR_materials_specular" => specular_used = true,
+                                _ => clearcoat_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -2751,6 +2784,19 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             }
                                         }
                                     }
+                                    if name == "KHR_materials_clearcoat" {
+                                        for field in ["clearcoatFactor", "clearcoatRoughnessFactor"]
+                                        {
+                                            if let Some(factor) = object.get(field) {
+                                                validate_unit_factor(
+                                                    &mut out,
+                                                    source_path,
+                                                    factor,
+                                                    &format!("{ext_pointer}/{field}"),
+                                                );
+                                            }
+                                        }
+                                    }
                                     if name == "KHR_materials_specular" {
                                         if let Some(factor) = object.get("specularFactor") {
                                             validate_unit_factor(
@@ -2790,7 +2836,11 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     }
                 }
             }
-            for ext_name in ["KHR_materials_specular", "KHR_materials_ior"] {
+            for ext_name in [
+                "KHR_materials_specular",
+                "KHR_materials_ior",
+                "KHR_materials_clearcoat",
+            ] {
                 if material
                     .get("extensions")
                     .is_some_and(|e| e.get(ext_name).is_some())
@@ -2812,6 +2862,9 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             let specular_ext = material
                 .get("extensions")
                 .and_then(|e| e.get("KHR_materials_specular"));
+            let clearcoat_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_clearcoat"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
@@ -2828,6 +2881,21 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     specular_ext,
                     "/extensions/KHR_materials_specular",
                 ),
+                (
+                    "clearcoatTexture",
+                    clearcoat_ext,
+                    "/extensions/KHR_materials_clearcoat",
+                ),
+                (
+                    "clearcoatRoughnessTexture",
+                    clearcoat_ext,
+                    "/extensions/KHR_materials_clearcoat",
+                ),
+                (
+                    "clearcoatNormalTexture",
+                    clearcoat_ext,
+                    "/extensions/KHR_materials_clearcoat",
+                ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
                     let slot_pointer = format!("{pointer}{prefix}/{slot}");
@@ -2837,7 +2905,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         "textures",
                         format!("{slot_pointer}/index"),
                     );
-                    if slot == "normalTexture" {
+                    if slot == "normalTexture" || slot == "clearcoatNormalTexture" {
                         if let Some(scale) = texture_info.get("scale") {
                             if !scale.as_f64().is_some_and(|v| v.is_finite()) {
                                 push_diag(
@@ -2883,6 +2951,7 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         ("KHR_materials_unlit", unlit_used),
         ("KHR_materials_ior", ior_used),
         ("KHR_materials_specular", specular_used),
+        ("KHR_materials_clearcoat", clearcoat_used),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -3887,6 +3956,39 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("KHR_materials_specular"))
                         .and_then(|e| e.get("specularColorTexture")),
                     None,
+                ),
+                clearcoat_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_clearcoat"))
+                    .and_then(|e| e.get("clearcoatFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                clearcoat_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_clearcoat"))
+                        .and_then(|e| e.get("clearcoatTexture")),
+                    None,
+                ),
+                clearcoat_roughness_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_clearcoat"))
+                    .and_then(|e| e.get("clearcoatRoughnessFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                clearcoat_roughness_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_clearcoat"))
+                        .and_then(|e| e.get("clearcoatRoughnessTexture")),
+                    None,
+                ),
+                clearcoat_normal_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_clearcoat"))
+                        .and_then(|e| e.get("clearcoatNormalTexture")),
+                    Some("scale"),
                 ),
             }
         })

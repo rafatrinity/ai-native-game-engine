@@ -2475,7 +2475,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–18 texturas/samplers dos sete slots.
+/// 4 material, 5–24 texturas/samplers dos dez slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2499,6 +2499,7 @@ struct Material {
     float4 extensionFlags;
     float4 specularColor;
     float4 slotFlags2;
+    float4 clearcoatFlags;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2519,6 +2520,12 @@ struct Material {
 [[vk::binding(16, 0)]] SamplerState specularSampler;
 [[vk::binding(17, 0)]] Texture2D<float4> specularColorTex;
 [[vk::binding(18, 0)]] SamplerState specularColorSampler;
+[[vk::binding(19, 0)]] Texture2D<float4> clearcoatTex;
+[[vk::binding(20, 0)]] SamplerState clearcoatSampler;
+[[vk::binding(21, 0)]] Texture2D<float4> clearcoatRoughnessTex;
+[[vk::binding(22, 0)]] SamplerState clearcoatRoughnessSampler;
+[[vk::binding(23, 0)]] Texture2D<float4> clearcoatNormalTex;
+[[vk::binding(24, 0)]] SamplerState clearcoatNormalSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2567,6 +2574,8 @@ float4 main(FSIn input) : SV_Target
     float occlusion = 1.0;
     float specularFactor = clamp(material.extensionFlags.z, 0.0, 1.0);
     float3 specularColor = max(material.specularColor.rgb, 0.0);
+    float clearcoat = clamp(material.clearcoatFlags.x, 0.0, 1.0);
+    float clearcoatRoughness = clamp(material.clearcoatFlags.y, 0.0, 1.0);
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
@@ -2599,6 +2608,14 @@ float4 main(FSIn input) : SV_Target
         float4 texel = specularColorTex.Sample(specularColorSampler, input.uv);
         specularColor *= texel.rgb;
     }
+    if (useTextures && material.slotFlags2.z > 0.5) {
+        float4 texel = clearcoatTex.Sample(clearcoatSampler, input.uv);
+        clearcoat *= texel.r;
+    }
+    if (useTextures && material.slotFlags2.w > 0.5) {
+        float4 texel = clearcoatRoughnessTex.Sample(clearcoatRoughnessSampler, input.uv);
+        clearcoatRoughness *= texel.g;
+    }
     if (useTextures && material.slotFlags.z > 0.5) {
         // slotFlags.z is occlusion presence; normal presence is modeFlags.z
         float4 texel = occlusionTex.Sample(occlusionSampler, input.uv);
@@ -2606,7 +2623,8 @@ float4 main(FSIn input) : SV_Target
         occlusion = 1.0 - strength + strength * texel.r;
     }
     roughness = clamp(roughness, 0.05, 1.0);
-    float3 n = normalize(input.normal);
+    float3 geometricN = normalize(input.normal);
+    float3 n = geometricN;
     if (material.modeFlags.z > 0.5) {
         float4 texel = normalTex.Sample(normalSampler, input.uv);
         float scaleFactor = material.roughnessCutoffNormalScaleOcclusion.z;
@@ -2623,6 +2641,27 @@ float4 main(FSIn input) : SV_Target
             float3 perturbed = t * tangentSpace.x + b * tangentSpace.y + n * tangentSpace.z;
             if (dot(perturbed, perturbed) > 0.0) {
                 n = normalize(perturbed);
+            }
+        }
+    }
+    float3 clearcoatN = n;
+    if (useTextures && material.clearcoatFlags.w > 0.5) {
+        float4 texel = clearcoatNormalTex.Sample(clearcoatNormalSampler, input.uv);
+        float scaleFactor = material.clearcoatFlags.z;
+        float3 tangentSpace = float3(
+            (texel.r * 2.0 - 1.0) * scaleFactor,
+            (texel.g * 2.0 - 1.0) * scaleFactor,
+            texel.b * 2.0 - 1.0);
+        float3 tRaw = input.tangent.xyz;
+        float3 t = tRaw - geometricN * dot(geometricN, tRaw);
+        if (dot(t, t) > 0.0) {
+            t = normalize(t);
+            float handedness = input.tangent.w < 0.0 ? -1.0 : 1.0;
+            float3 b = cross(geometricN, t) * handedness;
+            float3 perturbed = t * tangentSpace.x + b * tangentSpace.y
+                + geometricN * tangentSpace.z;
+            if (dot(perturbed, perturbed) > 0.0) {
+                clearcoatN = normalize(perturbed);
             }
         }
     }
@@ -2644,6 +2683,17 @@ float4 main(FSIn input) : SV_Target
     float diffuseWeight = 1.0 - clamp(
         max(dielectricFresnel.x, max(dielectricFresnel.y, dielectricFresnel.z)),
         0.0, 1.0);
+    // KHR_materials_clearcoat fresnel_coat, mesma camada do CPU.
+    float clearcoatNDotV = max(dot(clearcoatN, view), 0.0);
+    float coatOmv = 1.0 - clearcoatNDotV;
+    float coatOmv2 = coatOmv * coatOmv;
+    // KHR_materials_clearcoat fixa IOR da camada em 1.5: F0 = 0.04,
+    // independente do IOR configurado para o dielétrico da camada base.
+    float clearcoatFresnel = 0.04 + 0.96 * (coatOmv2 * coatOmv2 * coatOmv);
+    float coatWeight = clamp(clearcoat * clearcoatFresnel, 0.0, 1.0);
+    float coatR = clamp(clearcoatRoughness, 0.05, 1.0);
+    float coatA2 = (coatR * coatR) * (coatR * coatR);
+    float3 coatRgb = float3(0.0, 0.0, 0.0);
     float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive;
     // Sem `continue` aninhado no loop: a forma com desvios travava o
     // llvmpipe (observado localmente); flags/fatores clampados dão a
@@ -2698,7 +2748,21 @@ float4 main(FSIn input) : SV_Target
             float3 diffuse = albedo * (1.0 - metallic) * nDotL * diffuseWeight;
             rgb += (diffuse + specular) * light.radianceCosOuter.rgb * attenuation;
         }
+        float coatNDotL = max(dot(clearcoatN, toLight), 0.0);
+        if (active && coatWeight > 0.0 && coatNDotL > 0.0) {
+            float3 halfSum = toLight + view;
+            float3 halfVec = dot(halfSum, halfSum) > 0.0
+                ? normalize(halfSum)
+                : view;
+            float coatNDotH = max(dot(clearcoatN, halfVec), 0.0);
+            float denom = coatNDotH * coatNDotH * (coatA2 - 1.0) + 1.0;
+            float distribution = coatA2 / (3.141592653589793 * denom * denom);
+            float coatSpecular = distribution * coatWeight * coatNDotL
+                / (4.0 * max(clearcoatNDotV, 0.001) + 0.001);
+            coatRgb += coatSpecular * light.radianceCosOuter.rgb * attenuation;
+        }
     }
+    rgb = rgb * (1.0 - coatWeight) + coatRgb;
     float3 encoded = pow(clamp(rgb, 0.0, 1.0), 1.0 / 2.2);
     float outAlpha = material.modeFlags.x > 1.5 ? clamp(alpha, 0.0, 1.0) : 1.0;
     return float4(encoded, outAlpha);
@@ -2863,7 +2927,9 @@ fn pbr_texture_view(
     material: &MeshPbrMaterial,
     slot: usize,
 ) -> (wgpu::TextureView, wgpu::Sampler) {
-    let srgb = matches!(slot, 0 | 4);
+    let srgb = material.textures[slot]
+        .as_ref()
+        .is_some_and(|texture| texture.srgb);
     let format = if srgb {
         wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
@@ -3023,7 +3089,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–18 textura+sampler dos sete slots.
+    // 4 material, 5–24 textura+sampler dos dez slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3071,7 +3137,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..7u32 {
+    for slot in 0..10u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3093,7 +3159,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 32] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 36] {
     let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => 0.0,
         AlphaMode::Mask => 1.0,
@@ -3139,8 +3205,12 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         0.0,
         slot_flag(5),
         slot_flag(6),
-        0.0,
-        0.0,
+        slot_flag(7),
+        slot_flag(8),
+        material.clearcoat_factor,
+        material.clearcoat_roughness_factor,
+        material.clearcoat_normal_scale,
+        slot_flag(9),
     ]
 }
 
@@ -3358,7 +3428,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..7)
+            (0..10)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })

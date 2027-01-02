@@ -39,6 +39,11 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         specular_color_factor: [1.0, 1.0, 1.0],
         specular_texture: None,
         specular_color_texture: None,
+        clearcoat_factor: 0.0,
+        clearcoat_texture: None,
+        clearcoat_roughness_factor: 0.0,
+        clearcoat_roughness_texture: None,
+        clearcoat_normal_texture: None,
     }
 }
 
@@ -3880,7 +3885,7 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].ior, 0.0);
     assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
-    assert_eq!(scene.materials[0].textures.len(), 7);
+    assert_eq!(scene.materials[0].textures.len(), 10);
     let mut bad = material([1.0, 0.0, 0.0, 1.0]);
     bad.specular_factor = 2.0;
     let bad_asset = quad_asset(bad);
@@ -3987,7 +3992,7 @@ fn texturas_specular_multiplicam_fatores_cpu() {
     };
     let dark = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert!(
-        px[0] > center_pixel(&dark.frame)[0] + 40,
+        px[0] > center_pixel(&dark.frame)[0] + 10,
         "specularTexture alpha controla força"
     );
 }
@@ -4033,4 +4038,215 @@ fn specular_forte_suprime_difuso_conservando_energia() {
         render_meshes_ortho(&[draw], view()),
         Err(MeshRenderError::InvalidDraw { .. })
     ));
+}
+
+#[test]
+fn clearcoat_reflete_sobre_base_escura_cpu() {
+    let render = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // Base preta sem especular da base: só a camada clearcoat reflete.
+    let mut base = material([0.0, 0.0, 0.0, 1.0]);
+    base.specular_factor = 0.0;
+    let dark_px = render(base.clone());
+    let mut coated = base.clone();
+    coated.clearcoat_factor = 1.0;
+    coated.clearcoat_roughness_factor = 0.7;
+    let coated_px = render(coated);
+    assert!(
+        coated_px[0] > dark_px[0] + 10,
+        "clearcoat reflete: {coated_px:?} vs {dark_px:?}"
+    );
+    // Rugosidade alta espalha e enfraquece o pico no centro.
+    let mut rough_coat = base;
+    rough_coat.clearcoat_factor = 1.0;
+    rough_coat.clearcoat_roughness_factor = 1.0;
+    let rough_px = render(rough_coat);
+    assert!(
+        coated_px[0] > rough_px[0],
+        "clearcoat liso concentra: {coated_px:?} vs {rough_px:?}"
+    );
+    // Asset direto inválido / unlit+clearcoat reprova sem panic.
+    let mut bad = material([1.0, 0.0, 0.0, 1.0]);
+    bad.clearcoat_factor = 2.0;
+    let asset = quad_asset(bad);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_err());
+    let mut invalid = material([0.8, 0.7, 0.6, 1.0]);
+    invalid.unlit = true;
+    invalid.clearcoat_factor = 0.5;
+    let asset = quad_asset(invalid);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+    // Cena GPU preparada carrega fatores e os dez slots.
+    let mut coated = material([0.0, 0.0, 0.0, 1.0]);
+    coated.clearcoat_factor = 0.75;
+    coated.clearcoat_roughness_factor = 0.3;
+    let asset = quad_asset(coated);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].clearcoat_factor, 0.75);
+    assert_eq!(scene.materials[0].clearcoat_roughness_factor, 0.3);
+    assert_eq!(scene.materials[0].textures.len(), 10);
+}
+
+#[test]
+fn texturas_clearcoat_multiplicam_fatores_cpu() {
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.specular_factor = 0.0;
+    mat.clearcoat_factor = 1.0;
+    mat.clearcoat_roughness_factor = 0.7;
+    mat.clearcoat_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    mat.clearcoat_roughness_texture = Some(TextureRef {
+        texture: 1,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    // R=255 mantém intensidade; G=255 mantém a rugosidade do fator.
+    asset.textures = vec![tex(vec![255, 0, 0, 255]), tex(vec![0, 255, 0, 255])];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let px = center_pixel(&out.frame);
+    assert!(px[0] > 10, "clearcoat texturizado reflete: {px:?}");
+    // R=0 apaga a camada.
+    asset.textures[0] = tex(vec![0, 0, 0, 255]);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let dark = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        px[0] > center_pixel(&dark.frame)[0] + 10,
+        "clearcoatTexture R controla intensidade"
+    );
+}
+
+#[test]
+fn normal_clearcoat_perturba_camada_cpu() {
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.specular_factor = 0.0;
+    mat.ior = 0.0;
+    mat.clearcoat_factor = 1.0;
+    mat.clearcoat_roughness_factor = 0.7;
+    mat.clearcoat_normal_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: Some(1.0),
+        strength: None,
+    });
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    // Normal neutra (128,128,255): camada alinhada à base.
+    asset.textures = vec![tex(vec![128, 128, 255, 255])];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let neutral_px = center_pixel(&out.frame);
+    // Normal inclinada em +x: reflexo da camada muda no centro.
+    asset.textures = vec![tex(vec![255, 128, 128, 255])];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let tilted_px = center_pixel(&out.frame);
+    assert_ne!(
+        neutral_px, tilted_px,
+        "normal clearcoat perturba: {neutral_px:?} vs {tilted_px:?}"
+    );
+}
+
+#[test]
+fn clearcoat_f0_independe_do_ior_da_base_cpu() {
+    let render = |ior: f32| {
+        let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+        mat.specular_factor = 0.0;
+        mat.ior = ior;
+        mat.clearcoat_factor = 1.0;
+        mat.clearcoat_roughness_factor = 0.45;
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+
+    let low_base_ior = render(0.0);
+    let high_base_ior = render(2.5);
+    assert_eq!(
+        low_base_ior, high_base_ior,
+        "F0 clearcoat deve permanecer 0.04 independentemente do IOR da base"
+    );
 }

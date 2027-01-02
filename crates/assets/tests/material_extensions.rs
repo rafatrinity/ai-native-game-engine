@@ -41,7 +41,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 12);
+    assert_eq!(IMPORTER_VERSION, 13);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);
@@ -208,6 +208,107 @@ fn ior_specular_invalido_reprova_fail_closed() {
     ];
     for (mutate, pointer) in cases {
         let mut doc = ior_specular_document();
+        mutate(&mut doc);
+        let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
+        assert!(
+            errors.iter().any(|e| {
+                matches!(
+                    e.code.as_str(),
+                    "ASSET_INVALID_MATERIAL" | "ASSET_INVALID_REFERENCE"
+                ) && e.json_pointer.as_deref() == Some(pointer)
+            }),
+            "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
+        );
+    }
+}
+
+fn clearcoat_document() -> Value {
+    let mut doc = document();
+    doc["extensionsUsed"] = json!([
+        "KHR_materials_emissive_strength",
+        "KHR_materials_unlit",
+        "KHR_materials_clearcoat"
+    ]);
+    doc["extensionsRequired"] = json!(["KHR_materials_clearcoat"]);
+    doc["materials"][0]["extensions"]["KHR_materials_clearcoat"] = json!({
+        "clearcoatFactor": 0.8,
+        "clearcoatTexture": {"index": 0},
+        "clearcoatRoughnessFactor": 0.25,
+        "clearcoatRoughnessTexture": {"index": 0},
+        "clearcoatNormalTexture": {"index": 0, "scale": 0.5}
+    });
+    doc["materials"][2]["extensions"] = json!({"KHR_materials_clearcoat": {}});
+    doc["textures"] = json!([{"source": 0}]);
+    doc["images"] = json!([{
+        "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg=="
+    }]);
+    doc
+}
+
+#[test]
+fn clearcoat_importado_com_defaults_e_texturas() {
+    let asset = import(&clearcoat_document()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.materials[0].clearcoat_factor, 0.8);
+    assert_eq!(asset.materials[0].clearcoat_roughness_factor, 0.25);
+    assert!(asset.materials[0].clearcoat_texture.is_some());
+    assert!(asset.materials[0].clearcoat_roughness_texture.is_some());
+    assert_eq!(
+        asset.materials[0]
+            .clearcoat_normal_texture
+            .and_then(|t| t.scale),
+        Some(0.5)
+    );
+    assert_eq!(asset.materials[2].clearcoat_factor, 0.0);
+    assert_eq!(asset.materials[2].clearcoat_roughness_factor, 0.0);
+}
+
+#[test]
+fn clearcoat_invalido_reprova_fail_closed() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Mutate, &str)> = vec![
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"] =
+                    json!(1.5)
+            }),
+            "/materials/0/extensions/KHR_materials_clearcoat/clearcoatFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_clearcoat"]
+                    ["clearcoatRoughnessFactor"] = json!(-0.1)
+            }),
+            "/materials/0/extensions/KHR_materials_clearcoat/clearcoatRoughnessFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_clearcoat"]["extra"] = json!(1)
+            }),
+            "/materials/0/extensions/KHR_materials_clearcoat/extra",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_clearcoat"]["clearcoatTexture"] =
+                    json!({"index": 9})
+            }),
+            "/materials/0/extensions/KHR_materials_clearcoat/clearcoatTexture/index",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_clearcoat"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_clearcoat",
+        ),
+        (
+            Box::new(|d| {
+                d["extensionsUsed"] =
+                    json!(["KHR_materials_emissive_strength", "KHR_materials_unlit"]);
+            }),
+            "/extensionsUsed",
+        ),
+    ];
+    for (mutate, pointer) in cases {
+        let mut doc = clearcoat_document();
         mutate(&mut doc);
         let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
         assert!(
