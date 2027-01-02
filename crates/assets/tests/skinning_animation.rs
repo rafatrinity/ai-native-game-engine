@@ -194,7 +194,9 @@ fn matriz_de_invalidos_cobre_ramos() {
     type Mutate = Box<dyn Fn(&mut Value)>;
     let cases: Vec<Mutate> = vec![
         Box::new(|d| {
-            d["skins"][0].as_object_mut().map(|s| s.remove("joints"));
+            if let Some(s) = d["skins"][0].as_object_mut() {
+                s.remove("joints");
+            }
         }),
         Box::new(|d| d["skins"][0]["joints"] = json!([])),
         Box::new(|d| d["skins"][0]["joints"] = json!(["x"])),
@@ -222,9 +224,9 @@ fn matriz_de_invalidos_cobre_ramos() {
         }),
         Box::new(|d| {
             let sampler = d["animations"][0]["samplers"][0].clone();
-            d["animations"][0]["samplers"]
-                .as_array_mut()
-                .map(|s| s.push(sampler));
+            if let Some(s) = d["animations"][0]["samplers"].as_array_mut() {
+                s.push(sampler);
+            }
         }),
         Box::new(|d| {
             d["animations"][0]["samplers"][0]
