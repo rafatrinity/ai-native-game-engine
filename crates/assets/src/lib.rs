@@ -304,7 +304,7 @@ pub enum CameraProjection {
         /// Plano próximo `> 0`.
         znear: f64,
     },
-    /// Ortográfica: semi-extensões com sinal (negativo espelha o eixo).
+    /// Ortográfica: semi-extensões positivas conforme glTF 2.0.
     Orthographic {
         /// Semi-largura em metros, não-nula.
         xmag: f64,
@@ -1747,11 +1747,11 @@ fn parse_camera(value: &Value) -> Result<Camera, (String, String)> {
             };
             let (xmag, ymag, zfar, znear) =
                 (get("xmag")?, get("ymag")?, get("zfar")?, get("znear")?);
-            if xmag == 0.0 {
-                return err("/orthographic/xmag", "xmag deve ser não-nulo");
+            if xmag <= 0.0 {
+                return err("/orthographic/xmag", "xmag deve ser > 0");
             }
-            if ymag == 0.0 {
-                return err("/orthographic/ymag", "ymag deve ser não-nulo");
+            if ymag <= 0.0 {
+                return err("/orthographic/ymag", "ymag deve ser > 0");
             }
             if znear < 0.0 {
                 return err("/orthographic/znear", "znear orthographic deve ser >= 0");
