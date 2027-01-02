@@ -1571,3 +1571,42 @@ fn render_meshes(
         warnings,
     })
 }
+
+#[cfg(test)]
+mod shadow_clip_tests {
+    use super::{clip_spot_triangle_near, dot, sub, V3};
+
+    #[test]
+    fn spot_shadow_clips_crossing_triangle_instead_of_dropping_it() {
+        let origin: V3 = [0.0; 3];
+        let forward: V3 = [0.0, 0.0, 1.0];
+        let crossing = [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 1.0, 2.0],
+        ];
+        let clipped = clip_spot_triangle_near(crossing, origin, forward);
+        assert_eq!(clipped.len(), 2, "um vértice fora gera quad clipado/fan");
+        for triangle in &clipped {
+            for point in triangle {
+                assert!(dot(sub(*point, origin), forward) >= 1e-6 - 1e-12);
+            }
+        }
+        // O polígono recortado permanece no plano original (z = função linear de x).
+        for triangle in &clipped {
+            for point in triangle {
+                assert!((point[2] - (1.5 * point[0] + 0.5)).abs() < 1e-9);
+            }
+        }
+        assert!(clip_spot_triangle_near(
+            [[0.0, 0.0, -3.0], [1.0, 0.0, -2.0], [0.0, 1.0, -1.0]],
+            origin,
+            forward,
+        ).is_empty());
+        assert_eq!(clip_spot_triangle_near(
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 3.0]],
+            origin,
+            forward,
+        ).len(), 1);
+    }
+}
