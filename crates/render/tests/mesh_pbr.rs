@@ -68,6 +68,7 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         diffuse_transmission_color_factor: [1.0, 1.0, 1.0],
         diffuse_transmission_color_texture: None,
         volume_extension_present: false,
+        dispersion_extension_present: false,
         dispersion_factor: 0.0,
     }
 }
@@ -5132,6 +5133,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     base.specular_factor = 0.0;
     base.transmission_factor = 1.0;
     base.volume_extension_present = true;
+    base.dispersion_extension_present = true;
     base.thickness_factor = 1.0;
     let plain_back = render_back(base.clone());
     assert!(
@@ -5154,6 +5156,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     // Sem transmissão, dispersion é legado exato (declarado).
     let mut opaque = material([1.0, 1.0, 1.0, 1.0]);
     opaque.volume_extension_present = true;
+    opaque.dispersion_extension_present = true;
     opaque.thickness_factor = 1.0;
     let opaque_front = render_front(opaque.clone());
     opaque.dispersion_factor = 2.04;
@@ -5173,7 +5176,8 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
             m.dispersion_factor = 0.36;
         },
         |m: &mut PbrMaterial| {
-            m.dispersion_factor = 0.36;
+            m.dispersion_factor = 0.0;
+            m.dispersion_extension_present = true;
             m.volume_extension_present = false;
             m.thickness_factor = 0.0;
         },
@@ -5194,6 +5198,7 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     // Cena GPU preparada carrega o escalar; slots seguem 19.
     let mut mat = material([1.0, 1.0, 1.0, 1.0]);
     mat.dispersion_factor = 0.36;
+    mat.dispersion_extension_present = true;
     mat.volume_extension_present = true;
     mat.thickness_factor = 1.0;
     let asset = quad_asset(mat);
