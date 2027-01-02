@@ -3595,7 +3595,11 @@ fn validate_skinning(
     for (index, node) in nodes.iter().enumerate() {
         let Some(skin_index) = node.skin else {
             if let Some(mesh) = node.mesh.and_then(|m| meshes.get(m)) {
-                if mesh.primitives.iter().any(|prim| prim.joints.is_some() || prim.weights.is_some()) {
+                if mesh
+                    .primitives
+                    .iter()
+                    .any(|prim| prim.joints.is_some() || prim.weights.is_some())
+                {
                     diagnostics.push(diag(
                         "ASSET_INVALID_SKIN",
                         &prepared.source_path,
