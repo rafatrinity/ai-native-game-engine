@@ -3891,3 +3891,67 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
     };
     assert!(render_meshes_ortho(&[bad_draw], view()).is_err());
 }
+
+#[test]
+fn texturas_specular_multiplicam_fatores_cpu() {
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.roughness_factor = 0.5;
+    mat.ior = 0.0;
+    mat.specular_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    mat.specular_color_texture = Some(TextureRef {
+        texture: 1,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.textures = vec![
+        Texture {
+            sampler: Sampler::default(),
+            image: TextureImage::Decoded(DecodedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 255],
+            }),
+        },
+        Texture {
+            sampler: Sampler::default(),
+            image: TextureImage::Decoded(DecodedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 0, 0, 255],
+            }),
+        },
+    ];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let px = center_pixel(&out.frame);
+    assert!(px[0] > px[1] + 40, "specularColorTexture vermelha: {px:?}");
+    // Alpha 0 na specularTexture apaga o especular.
+    asset.textures[0].image = TextureImage::Decoded(DecodedImage {
+        width: 1,
+        height: 1,
+        pixels: vec![0, 0, 0, 0],
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let dark = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        px[0] > center_pixel(&dark.frame)[0] + 40,
+        "specularTexture alpha controla força"
+    );
+}
