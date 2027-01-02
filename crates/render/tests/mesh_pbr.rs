@@ -3658,7 +3658,7 @@ fn cena_pbr_gpu_preparada_sem_driver() {
         cast_shadow: true,
     };
     let scene = build_mesh_pbr_scene_perspective(&[draw], view, &[light])
-        .unwrap_or_else(|_| std::process::abort());
+        .expect("fixture PBR deve ser válido");
     // Mask não descarta triângulo na preparação: quem decide é o fragmento.
     assert_eq!(scene.triangles, 2);
     assert_eq!(scene.vertices.len(), 6);
@@ -3668,7 +3668,7 @@ fn cena_pbr_gpu_preparada_sem_driver() {
     assert_eq!(scene.materials.len(), 1);
     let texture = scene.materials[0].textures[0]
         .as_ref()
-        .unwrap_or_else(|| std::process::abort());
+        .expect("fixture PBR deve estar presente");
     assert!(texture.srgb);
     assert_eq!((texture.image.width, texture.image.height), (2, 1));
     assert!(scene.vertices.iter().all(|v| v.normal == [0.0, 0.0, 1.0]));
@@ -3696,7 +3696,7 @@ fn cena_pbr_gpu_preparada_sem_driver() {
         animation: None,
     };
     let scene = build_mesh_pbr_scene_perspective(&[blend_draw, draw], view, &[])
-        .unwrap_or_else(|_| std::process::abort());
+        .expect("fixture PBR deve ser válido");
     assert_eq!(scene.triangles, 4);
     assert!(!scene.batches[0].blended);
     assert!(scene.batches.last().is_some_and(|batch| batch.blended));
