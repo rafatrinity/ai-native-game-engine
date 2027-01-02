@@ -1,4 +1,5 @@
-//! Fatia 20 da #171: KHR_materials_emissive_strength + unlit.
+//! Fatia 20 da #171: emissive_strength + unlit; fatia 21 da
+//! #173: ior + specular.
 use engine_artifact::ArtifactToolchain;
 use engine_assets::{GltfImporter, IMPORTER_VERSION};
 use serde_json::{json, Value};
@@ -40,7 +41,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 11);
+    assert_eq!(IMPORTER_VERSION, 12);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);
@@ -101,6 +102,120 @@ fn extensao_invalida_reprova_fail_closed() {
         assert!(
             errors.iter().any(|e| {
                 e.code == "ASSET_INVALID_MATERIAL" && e.json_pointer.as_deref() == Some(pointer)
+            }),
+            "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
+        );
+    }
+}
+
+fn ior_specular_document() -> Value {
+    let mut doc = document();
+    doc["extensionsUsed"] = json!([
+        "KHR_materials_emissive_strength",
+        "KHR_materials_unlit",
+        "KHR_materials_ior",
+        "KHR_materials_specular"
+    ]);
+    doc["extensionsRequired"] = json!(["KHR_materials_ior", "KHR_materials_specular"]);
+    doc["materials"][0]["extensions"]["KHR_materials_ior"] = json!({"ior": 2.0});
+    doc["materials"][0]["extensions"]["KHR_materials_specular"] = json!({
+        "specularFactor": 0.5,
+        "specularColorFactor": [2.0, 0.5, 0.25],
+        "specularTexture": {"index": 0},
+        "specularColorTexture": {"index": 0}
+    });
+    doc["materials"][2]["extensions"] = json!({
+        "KHR_materials_ior": {},
+        "KHR_materials_specular": {}
+    });
+    doc["textures"] = json!([{"source": 0}]);
+    doc["images"] = json!([{
+        "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg=="
+    }]);
+    doc
+}
+
+#[test]
+fn ior_specular_importados_com_defaults_e_texturas() {
+    let asset = import(&ior_specular_document()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.materials[0].ior, 2.0);
+    assert_eq!(asset.materials[0].specular_factor, 0.5);
+    assert_eq!(asset.materials[0].specular_color_factor, [2.0, 0.5, 0.25]);
+    assert!(asset.materials[0].specular_texture.is_some());
+    assert!(asset.materials[0].specular_color_texture.is_some());
+    assert_eq!(asset.materials[2].ior, 1.5);
+    assert_eq!(asset.materials[2].specular_factor, 1.0);
+    assert_eq!(asset.materials[2].specular_color_factor, [1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn ior_specular_invalido_reprova_fail_closed() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Mutate, &str)> = vec![
+        (
+            Box::new(|d| d["materials"][0]["extensions"]["KHR_materials_ior"]["ior"] = json!(-0.5)),
+            "/materials/0/extensions/KHR_materials_ior/ior",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_specular"]["specularFactor"] =
+                    json!(1.5)
+            }),
+            "/materials/0/extensions/KHR_materials_specular/specularFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_specular"]["specularColorFactor"] =
+                    json!([1.0, -1.0, 1.0])
+            }),
+            "/materials/0/extensions/KHR_materials_specular/specularColorFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_specular"]["extra"] = json!(1)
+            }),
+            "/materials/0/extensions/KHR_materials_specular/extra",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_specular"]["specularTexture"] =
+                    json!({"index": 9})
+            }),
+            "/materials/0/extensions/KHR_materials_specular/specularTexture/index",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_specular"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_specular",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_ior"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_ior",
+        ),
+        (
+            Box::new(|d| {
+                d["extensionsUsed"] = json!([
+                    "KHR_materials_emissive_strength",
+                    "KHR_materials_unlit",
+                    "KHR_materials_specular"
+                ]);
+            }),
+            "/extensionsUsed",
+        ),
+    ];
+    for (mutate, pointer) in cases {
+        let mut doc = ior_specular_document();
+        mutate(&mut doc);
+        let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
+        assert!(
+            errors.iter().any(|e| {
+                matches!(
+                    e.code.as_str(),
+                    "ASSET_INVALID_MATERIAL" | "ASSET_INVALID_REFERENCE"
+                ) && e.json_pointer.as_deref() == Some(pointer)
             }),
             "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
         );

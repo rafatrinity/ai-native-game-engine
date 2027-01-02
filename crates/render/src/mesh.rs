@@ -1393,6 +1393,23 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             && material.alpha_cutoff.is_finite()
             && material.emissive_strength.is_finite()
             && material.emissive_strength >= 0.0
+            && material.ior.is_finite()
+            && material.ior >= 0.0
+            && material.specular_factor.is_finite()
+            && (0.0..=1.0).contains(&material.specular_factor)
+            && material
+                .specular_color_factor
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+            // KHR_materials_specular is incompatible with unlit. An
+            // ImportedAsset can be constructed directly, bypassing the
+            // glTF validator, so enforce the same exclusion here too.
+            && !(material.unlit
+                && (material.ior != 1.5
+                    || material.specular_factor != 1.0
+                    || material.specular_color_factor != [1.0, 1.0, 1.0]
+                    || material.specular_texture.is_some()
+                    || material.specular_color_texture.is_some()))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1420,6 +1437,11 @@ fn default_material() -> PbrMaterial {
         emissive_texture: None,
         emissive_strength: 1.0,
         unlit: false,
+        ior: 1.5,
+        specular_factor: 1.0,
+        specular_color_factor: [1.0, 1.0, 1.0],
+        specular_texture: None,
+        specular_color_texture: None,
     }
 }
 
@@ -1432,6 +1454,8 @@ struct ResolvedMaterial {
     base_color: Sampled,
     metallic_roughness: Sampled,
     emissive: Sampled,
+    specular: Sampled,
+    specular_color: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
 }
@@ -1529,6 +1553,20 @@ fn resolve_material(
             material.emissive_texture,
             material_index,
             "emissive",
+            warnings,
+        ),
+        specular: resolve_slot(
+            asset,
+            material.specular_texture,
+            material_index,
+            "specular",
+            warnings,
+        ),
+        specular_color: resolve_slot(
+            asset,
+            material.specular_color_texture,
+            material_index,
+            "specularColor",
             warnings,
         ),
         occlusion,
@@ -1943,6 +1981,10 @@ fn shade(
         .emissive_factor
         .map(|v| f64::from(v).max(0.0) * f64::from(material.emissive_strength));
     let mut occlusion = 1.0;
+    let mut specular_factor = f64::from(material.specular_factor).clamp(0.0, 1.0);
+    let mut specular_color = material
+        .specular_color_factor
+        .map(|v| f64::from(v).max(0.0));
     if material.unlit && uv.is_none() {
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
@@ -1968,6 +2010,16 @@ fn shade(
             let texel = sample(image, *sampler, uv, derivs, true);
             for i in 0..3 {
                 emissive[i] *= texel[i];
+            }
+        }
+        if let Some((image, sampler)) = &resolved.specular {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            specular_factor *= texel[3];
+        }
+        if let Some((image, sampler)) = &resolved.specular_color {
+            let texel = sample(image, *sampler, uv, derivs, true);
+            for i in 0..3 {
+                specular_color[i] *= texel[i];
             }
         }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
@@ -2004,6 +2056,19 @@ fn shade(
     }
     let n_dot_v = dot(n, view).max(0.0);
     let a2 = (roughness * roughness).powi(2);
+    // KHR_materials_specular `fresnel_mix`: a base difusa é pesada por
+    // `1 - max(F_dielétrico)` (conservação de energia); sem isso o
+    // difuso somaria energia já refletida especularmente.
+    let ior = f64::from(material.ior);
+    let dielectric_reflectance = ((ior - 1.0) / (ior + 1.0)).powi(2);
+    let dielectric_f0 =
+        specular_color.map(|c| (dielectric_reflectance * c).min(1.0) * specular_factor);
+    let dielectric_fresnel_max = dielectric_f0
+        .iter()
+        .map(|f0| f0 + (specular_factor - f0) * (1.0 - n_dot_v).powi(5))
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 1.0);
+    let diffuse_weight = 1.0 - dielectric_fresnel_max;
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
         *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
@@ -2051,10 +2116,11 @@ fn shade(
         let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
         let distribution = a2 / (std::f64::consts::PI * denom * denom);
         for i in 0..3 {
-            let f0 = 0.04 + (albedo[i] - 0.04) * metallic;
-            let fresnel = f0 + (1.0 - f0) * (1.0 - n_dot_v).powi(5);
+            let f0 = dielectric_f0[i] + (albedo[i] - dielectric_f0[i]) * metallic;
+            let f90 = specular_factor + (1.0 - specular_factor) * metallic;
+            let fresnel = f0 + (f90 - f0) * (1.0 - n_dot_v).powi(5);
             let specular = distribution * fresnel * n_dot_l / (4.0 * n_dot_v.max(0.001) + 0.001);
-            let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l;
+            let diffuse = albedo[i] * (1.0 - metallic) * n_dot_l * diffuse_weight;
             rgb[i] += (diffuse + specular) * light.radiance[i] * attenuation;
         }
     }
@@ -2895,7 +2961,8 @@ pub struct MeshPbrTexture {
 }
 
 /// Material resolvido da cena PBR GPU: fatores + texturas por slot na
-/// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive]`.
+/// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive,
+/// specular, specularColor]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -2920,8 +2987,14 @@ pub struct MeshPbrMaterial {
     pub emissive_strength: f32,
     /// Sem iluminação (`KHR_materials_unlit`).
     pub unlit: bool,
+    /// Índice de refração (`KHR_materials_ior`, default 1.5).
+    pub ior: f32,
+    /// Força especular dielétrica (`KHR_materials_specular`).
+    pub specular_factor: f32,
+    /// Cor F0 especular dielétrica (RGB linear).
+    pub specular_color_factor: [f32; 3],
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 5],
+    pub textures: [Option<MeshPbrTexture>; 7],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3208,12 +3281,17 @@ fn pbr_material(
         occlusion_strength: resolved.occlusion.as_ref().map_or(1.0, |(_, _, s)| *s),
         emissive_strength: resolved.material.emissive_strength,
         unlit: resolved.material.unlit,
+        ior: resolved.material.ior,
+        specular_factor: resolved.material.specular_factor,
+        specular_color_factor: resolved.material.specular_color_factor,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
             slot(&normal_sampled, false)?,
             slot(&occlusion_sampled, false)?,
             slot(&resolved.emissive, true)?,
+            slot(&resolved.specular, false)?,
+            slot(&resolved.specular_color, true)?,
         ],
     })
 }

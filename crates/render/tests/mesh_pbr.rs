@@ -34,6 +34,11 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         emissive_texture: None,
         emissive_strength: 1.0,
         unlit: false,
+        ior: 1.5,
+        specular_factor: 1.0,
+        specular_color_factor: [1.0, 1.0, 1.0],
+        specular_texture: None,
+        specular_color_texture: None,
     }
 }
 
@@ -866,7 +871,7 @@ fn bilinear_srgb_interpola_em_linear() {
     .unwrap_or_else(|_| std::process::abort());
     let center = center_pixel(&out.frame);
     assert!(
-        center[0] > 170,
+        center[0] > 160,
         "mistura linear 0.5 esperada (sRGB daria bem menos): {center:?}"
     );
     assert_eq!(center[0], center[1]);
@@ -3824,4 +3829,208 @@ fn unlit_sem_iluminacao_e_emissive_strength_escala() {
         animation: None,
     };
     assert!(render_meshes_ortho(&[bad_draw], view()).is_err());
+}
+
+#[test]
+fn ior_specular_controlam_f0_dieletrico_cpu() {
+    let render = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let mut base = material([0.0, 0.0, 0.0, 1.0]);
+    base.roughness_factor = 0.5;
+    let default_px = render(base.clone());
+    let mut no_specular = base.clone();
+    no_specular.specular_factor = 0.0;
+    let no_specular_px = render(no_specular);
+    assert!(
+        default_px[0] > no_specular_px[0] + 10,
+        "specular default reflete: {default_px:?} vs {no_specular_px:?}"
+    );
+    let mut strong_red = base;
+    strong_red.ior = 0.0;
+    strong_red.specular_color_factor = [1.0, 0.0, 0.0];
+    let strong_asset = quad_asset(strong_red.clone());
+    let strong_draw = MeshDraw {
+        asset: &strong_asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let strong_px = render(strong_red);
+    assert!(
+        strong_px[0] > default_px[0] + 40 && strong_px[0] > strong_px[1] + 40,
+        "ior 0 + specularColor vermelho tinge e fortalece: {strong_px:?}"
+    );
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[strong_draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].ior, 0.0);
+    assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
+    assert_eq!(scene.materials[0].textures.len(), 7);
+    let mut bad = material([1.0, 0.0, 0.0, 1.0]);
+    bad.specular_factor = 2.0;
+    let bad_asset = quad_asset(bad);
+    let bad_draw = MeshDraw {
+        asset: &bad_asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(render_meshes_ortho(&[bad_draw], view()).is_err());
+}
+
+#[test]
+fn material_unlit_com_specular_direto_reprova_sem_panic() {
+    let mut invalid = material([0.8, 0.7, 0.6, 1.0]);
+    invalid.unlit = true;
+    invalid.specular_factor = 0.5;
+    let asset = quad_asset(invalid);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+
+    let mut invalid_texture = material([0.8, 0.7, 0.6, 1.0]);
+    invalid_texture.unlit = true;
+    invalid_texture.specular_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let asset = quad_asset(invalid_texture);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+}
+
+#[test]
+fn texturas_specular_multiplicam_fatores_cpu() {
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.roughness_factor = 0.5;
+    mat.ior = 0.0;
+    mat.specular_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    mat.specular_color_texture = Some(TextureRef {
+        texture: 1,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.textures = vec![
+        Texture {
+            sampler: Sampler::default(),
+            image: TextureImage::Decoded(DecodedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 255],
+            }),
+        },
+        Texture {
+            sampler: Sampler::default(),
+            image: TextureImage::Decoded(DecodedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 0, 0, 255],
+            }),
+        },
+    ];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let px = center_pixel(&out.frame);
+    assert!(px[0] > px[1] + 40, "specularColorTexture vermelha: {px:?}");
+    // Alpha 0 na specularTexture apaga o especular.
+    asset.textures[0].image = TextureImage::Decoded(DecodedImage {
+        width: 1,
+        height: 1,
+        pixels: vec![0, 0, 0, 0],
+    });
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let dark = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        px[0] > center_pixel(&dark.frame)[0] + 40,
+        "specularTexture alpha controla força"
+    );
+}
+
+#[test]
+fn specular_forte_suprime_difuso_conservando_energia() {
+    let render = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // Branco rugoso sem especular: difuso puro.
+    let mut diffuse_only = material([1.0, 1.0, 1.0, 1.0]);
+    diffuse_only.roughness_factor = 1.0;
+    diffuse_only.specular_factor = 0.0;
+    let diffuse_px = render(diffuse_only);
+    // ior 0 + specular 1: F_dielétrico = 1, peso difuso = 0; o total
+    // não pode superar o difuso puro somando os dois lobos.
+    let mut strong = material([1.0, 1.0, 1.0, 1.0]);
+    strong.roughness_factor = 1.0;
+    strong.ior = 0.0;
+    let strong_px = render(strong);
+    assert!(
+        strong_px[0] < diffuse_px[0],
+        "difuso suprimido pelo fresnel_mix: {strong_px:?} vs {diffuse_px:?}"
+    );
+    // Asset direto unlit + ior não-default também reprova.
+    let mut invalid = material([0.8, 0.7, 0.6, 1.0]);
+    invalid.unlit = true;
+    invalid.ior = 2.0;
+    let asset = quad_asset(invalid);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
 }

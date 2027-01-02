@@ -307,6 +307,11 @@ fn textured_quad_asset(
             emissive_texture: slot(4),
             emissive_strength: 1.0,
             unlit: false,
+            ior: 1.5,
+            specular_factor: 1.0,
+            specular_color_factor: [1.0, 1.0, 1.0],
+            specular_texture: None,
+            specular_color_texture: None,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -499,6 +504,48 @@ fn pbr_unlit_e_emissive_strength_no_lavapipe() -> Result<(), Box<dyn std::error:
     assert!(
         pixel(&strong_out.frame, 32, 32)?[0] > pixel(&weak_out.frame, 32, 32)?[0] + 80,
         "strength escala emissivo no Vulkan"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_ior_specular_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-ior-specular-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    let mut no_specular = quad_asset([0.0, 0.0, 0.0, 1.0]);
+    no_specular.materials[0].roughness_factor = 0.5;
+    no_specular.materials[0].specular_factor = 0.0;
+    let dark = render_meshes_vulkan_pbr(
+        &[draw(&no_specular, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut strong_red = no_specular.clone();
+    strong_red.materials[0].specular_factor = 1.0;
+    strong_red.materials[0].ior = 0.0;
+    strong_red.materials[0].specular_color_factor = [1.0, 0.0, 0.0];
+    let bright = render_meshes_vulkan_pbr(
+        &[draw(&strong_red, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let dark_px = pixel(&dark.frame, 32, 32)?;
+    let bright_px = pixel(&bright.frame, 32, 32)?;
+    assert!(
+        bright_px[0] > dark_px[0] + 40 && bright_px[0] > bright_px[1] + 40,
+        "ior/specular no Vulkan: {bright_px:?} vs {dark_px:?}"
     );
     Ok(())
 }
