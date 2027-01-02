@@ -2496,6 +2496,7 @@ struct Material {
     float4 roughnessCutoffNormalScaleOcclusion;
     float4 slotFlags;
     float4 modeFlags;
+    float4 extensionFlags;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2555,7 +2556,8 @@ float4 main(FSIn input) : SV_Target
     float alpha = clamp(material.baseColor.a, 0.0, 1.0);
     float metallic = clamp(material.emissiveMetallic.w, 0.0, 1.0);
     float roughness = clamp(material.roughnessCutoffNormalScaleOcclusion.x, 0.0, 1.0);
-    float3 emissive = max(material.emissiveMetallic.rgb, 0.0);
+    float3 emissive = max(material.emissiveMetallic.rgb, 0.0)
+        * max(material.extensionFlags.x, 0.0);
     float occlusion = 1.0;
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
@@ -2565,6 +2567,12 @@ float4 main(FSIn input) : SV_Target
     if (material.modeFlags.x > 0.5 && material.modeFlags.x < 1.5
         && alpha < material.roughnessCutoffNormalScaleOcclusion.y) {
         discard;
+    }
+    if (material.modeFlags.w > 0.5) {
+        // KHR_materials_unlit: só base color, sem iluminação.
+        float3 encodedUnlit = pow(clamp(albedo, 0.0, 1.0), 1.0 / 2.2);
+        float outAlphaUnlit = material.modeFlags.x > 1.5 ? clamp(alpha, 0.0, 1.0) : 1.0;
+        return float4(encodedUnlit, outAlphaUnlit);
     }
     if (useTextures && material.slotFlags.y > 0.5) {
         float4 texel = metallicRoughnessTex.Sample(metallicRoughnessSampler, input.uv);
@@ -3056,7 +3064,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 20] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 24] {
     let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => 0.0,
         AlphaMode::Mask => 1.0,
@@ -3091,6 +3099,10 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         alpha_mode,
         if batch.use_textures { 1.0 } else { 0.0 },
         if batch.use_normal_map { 1.0 } else { 0.0 },
+        if material.unlit { 1.0 } else { 0.0 },
+        material.emissive_strength,
+        0.0,
+        0.0,
         0.0,
     ]
 }

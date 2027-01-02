@@ -1391,6 +1391,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             && material.metallic_factor.is_finite()
             && material.roughness_factor.is_finite()
             && material.alpha_cutoff.is_finite()
+            && material.emissive_strength.is_finite()
+            && material.emissive_strength >= 0.0
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1416,6 +1418,8 @@ fn default_material() -> PbrMaterial {
         normal_texture: None,
         occlusion_texture: None,
         emissive_texture: None,
+        emissive_strength: 1.0,
+        unlit: false,
     }
 }
 
@@ -1935,8 +1939,13 @@ fn shade(
     let mut alpha = f64::from(material.base_color_factor[3]).clamp(0.0, 1.0);
     let mut metallic = f64::from(material.metallic_factor).clamp(0.0, 1.0);
     let mut roughness = f64::from(material.roughness_factor).clamp(0.0, 1.0);
-    let mut emissive = material.emissive_factor.map(|v| f64::from(v).max(0.0));
+    let mut emissive = material
+        .emissive_factor
+        .map(|v| f64::from(v).max(0.0) * f64::from(material.emissive_strength));
     let mut occlusion = 1.0;
+    if material.unlit && uv.is_none() {
+        return [albedo[0], albedo[1], albedo[2], alpha];
+    }
     if let Some((uv, derivs)) = uv {
         if let Some((image, sampler)) = &resolved.base_color {
             // sRGB -> linear por texel dentro de sample(), antes do bilinear.
@@ -1945,6 +1954,10 @@ fn shade(
                 albedo[i] *= texel[i];
             }
             alpha *= texel[3];
+        }
+        if material.unlit {
+            // KHR_materials_unlit: só base color, sem iluminação.
+            return [albedo[0], albedo[1], albedo[2], alpha];
         }
         if let Some((image, sampler)) = &resolved.metallic_roughness {
             let texel = sample(image, *sampler, uv, derivs, false);
@@ -2903,6 +2916,10 @@ pub struct MeshPbrMaterial {
     pub normal_scale: f32,
     /// Força da oclusão.
     pub occlusion_strength: f32,
+    /// Multiplicador emissivo (`KHR_materials_emissive_strength`).
+    pub emissive_strength: f32,
+    /// Sem iluminação (`KHR_materials_unlit`).
+    pub unlit: bool,
     /// Texturas por slot (ordem documentada acima).
     pub textures: [Option<MeshPbrTexture>; 5],
 }
@@ -3189,6 +3206,8 @@ fn pbr_material(
         alpha_cutoff: resolved.material.alpha_cutoff,
         normal_scale: resolved.normal.as_ref().map_or(1.0, |(_, _, s)| *s),
         occlusion_strength: resolved.occlusion.as_ref().map_or(1.0, |(_, _, s)| *s),
+        emissive_strength: resolved.material.emissive_strength,
+        unlit: resolved.material.unlit,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,

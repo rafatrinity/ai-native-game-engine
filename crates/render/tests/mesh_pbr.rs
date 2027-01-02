@@ -32,6 +32,8 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         normal_texture: None,
         occlusion_texture: None,
         emissive_texture: None,
+        emissive_strength: 1.0,
+        unlit: false,
     }
 }
 
@@ -3748,4 +3750,78 @@ fn cena_pbr_gpu_preparada_sem_driver() -> Result<(), Box<dyn std::error::Error>>
         Err(MeshRenderError::TooManyTexturePixels { .. })
     ));
     Ok(())
+}
+
+#[test]
+fn unlit_sem_iluminacao_e_emissive_strength_escala() {
+    // Unlit: cor base pura, independente de luz (sem luz declarada
+    // entraria a luz fixa legada no caminho PBR).
+    let mut unlit = material([0.25, 0.5, 1.0, 1.0]);
+    unlit.unlit = true;
+    unlit.emissive_factor = [1.0, 0.0, 0.0];
+    let asset = quad_asset(unlit);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let px = center_pixel(&out.frame);
+    // Gama de [0.25, 0.5, 1.0]: ~[136, 187, 255].
+    assert!((130..=142).contains(&px[0]), "unlit R: {px:?}");
+    assert!((181..=193).contains(&px[1]), "unlit G: {px:?}");
+    assert_eq!(px[2], 255);
+    // Cena GPU preparada carrega as extensões.
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert!(scene.materials[0].unlit);
+    assert_eq!(scene.materials[0].emissive_strength, 1.0);
+
+    // Emissive strength multiplica o emissivo: preto com emissivo
+    // fraco fica escuro; strength 8 satura o canal.
+    let mut weak = material([0.0, 0.0, 0.0, 1.0]);
+    weak.emissive_factor = [0.1, 0.0, 0.0];
+    let weak_asset = quad_asset(weak.clone());
+    let weak_draw = MeshDraw {
+        asset: &weak_asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let weak_out =
+        render_meshes_ortho(&[weak_draw], view()).unwrap_or_else(|_| std::process::abort());
+    let mut strong = weak;
+    strong.emissive_strength = 8.0;
+    let strong_asset = quad_asset(strong);
+    let strong_draw = MeshDraw {
+        asset: &strong_asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let strong_out =
+        render_meshes_ortho(&[strong_draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        center_pixel(&strong_out.frame)[0] > center_pixel(&weak_out.frame)[0] + 80,
+        "strength escala emissivo: {:?} vs {:?}",
+        center_pixel(&strong_out.frame),
+        center_pixel(&weak_out.frame)
+    );
+    // Asset direto inválido reprova estruturado, sem panic.
+    let mut bad = material([1.0, 0.0, 0.0, 1.0]);
+    bad.emissive_strength = -1.0;
+    let bad_asset = quad_asset(bad);
+    let bad_draw = MeshDraw {
+        asset: &bad_asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(render_meshes_ortho(&[bad_draw], view()).is_err());
 }
