@@ -1445,6 +1445,9 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && material.dispersion_factor.is_finite()
             && material.dispersion_factor >= 0.0
+            // Direct assets lack extension-presence metadata; require an
+            // active volume when a positive dispersion value is supplied.
+            && (material.dispersion_factor == 0.0 || material.thickness_factor > 0.0)
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
