@@ -91,6 +91,23 @@ fn document() -> Value {
         "VEC3",
         false,
     );
+    let cubic = add(
+        &f32s(&[
+            0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0,
+            0.0,
+        ]),
+        5126,
+        6,
+        "VEC3",
+        false,
+    );
+    let rotations = add(
+        &f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.7071068, 0.7071068]),
+        5126,
+        2,
+        "VEC4",
+        false,
+    );
     json!({
         "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1]}],
         "nodes":[{"mesh":0,"skin":0},{"name":"joint","translation":[0.5,0.0,0.0]}],
