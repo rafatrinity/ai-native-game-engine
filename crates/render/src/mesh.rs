@@ -1485,7 +1485,8 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.diffuse_transmission_texture.is_some()
                     || material.diffuse_transmission_color_factor != [1.0, 1.0, 1.0]
                     || material.diffuse_transmission_color_texture.is_some()
-                    || material.dispersion_factor != 0.0))
+                    || material.dispersion_factor != 0.0
+                    || material.dispersion_extension_present))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
