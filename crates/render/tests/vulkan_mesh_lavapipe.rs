@@ -372,7 +372,12 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
 
     // Textura amostrada por fragmento: mesmo quad, metade esquerda
     // vermelha e direita azul (por vértice seria uma cor só).
-    let opaque = textured_quad_asset(AlphaMode::Opaque, 255);
+    let mut opaque = textured_quad_asset(AlphaMode::Opaque, 255);
+    // A aresta esquerda fica mais distante. No pixel x=33, a
+    // interpolação perspectiva correta leva u acima de 0.5 (azul);
+    // interpolação affine com W=1 manteria u abaixo de 0.5 (vermelho).
+    opaque.meshes[0].primitives[0].positions[0][2] = -1.0;
+    opaque.meshes[0].primitives[0].positions[3][2] = -1.0;
     let draws = [draw(&opaque, 0.0)];
     let first = render_meshes_vulkan_pbr(
         &draws,
@@ -394,6 +399,11 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
     let right = pixel(&first.frame, 38, 32);
     assert!(left[0] > left[2], "esquerda vermelha da textura: {left:?}");
     assert!(right[2] > right[0], "direita azul da textura: {right:?}");
+    let perspective_probe = pixel(&first.frame, 33, 32);
+    assert!(
+        perspective_probe[2] > perspective_probe[0],
+        "UV precisa de interpolação perspectiva (azul em x=33): {perspective_probe:?}"
+    );
     assert_eq!(&first.frame.pixels[0..4], &BACKGROUND_RGBA);
 
     // Mask decide por fragmento: metade transparente vira fundo, a
