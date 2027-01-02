@@ -318,3 +318,40 @@ fn canais_duplicados_para_mesmo_no_e_path_reprovam() {
         "diagnóstico preciso esperado; obtido: {diagnostics:?}"
     );
 }
+
+
+#[test]
+fn no_sem_skin_com_atributos_de_skinning_reprova() {
+    let mut doc = document();
+    doc["nodes"][0]
+        .as_object_mut()
+        .map(|node| { node.remove("skin"); });
+    let diagnostics = import(&doc).err().unwrap_or_default();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "ASSET_INVALID_SKIN"
+                && diagnostic.json_pointer.as_deref() == Some("/nodes/0/skin")
+                && diagnostic.message.contains("não declara skin")
+        }),
+        "diagnóstico de nó sem skin esperado; obtido: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn mesh_skinned_sem_skin_node_reprova_mesmo_compartilhado() {
+    let mut doc = document();
+    let mut unskinned_node = doc["nodes"][0].clone();
+    unskinned_node.as_object_mut().map(|node| {
+        node.remove("skin");
+        node["translation"] = json!([2.0, 0.0, 0.0]);
+    });
+    doc["nodes"].as_array_mut().unwrap().push(unskinned_node);
+    let diagnostics = import(&doc).err().unwrap_or_default();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "ASSET_INVALID_SKIN"
+                && diagnostic.json_pointer.as_deref() == Some("/nodes/2/skin")
+        }),
+        "instância sem skin do mesh compartilhado deve reprovar: {diagnostics:?}"
+    );
+}
