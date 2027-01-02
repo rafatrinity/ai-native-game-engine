@@ -989,8 +989,10 @@ struct MeshSpec {
 }
 
 /// Diretório exclusivo por invocação para os shaders Slang.
+#[cfg(feature = "vulkan")]
 struct VulkanShaderTempDir(std::path::PathBuf);
 
+#[cfg(feature = "vulkan")]
 impl VulkanShaderTempDir {
     fn create(prefix: &str) -> std::io::Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -1016,6 +1018,7 @@ impl VulkanShaderTempDir {
     }
 }
 
+#[cfg(feature = "vulkan")]
 impl Drop for VulkanShaderTempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -2290,6 +2293,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(feature = "vulkan")]
     #[test]
     fn vulkan_shader_temp_dirs_are_unique_under_concurrency_and_cleaned() {
         let workers: Vec<_> = (0..16)
@@ -2304,8 +2308,9 @@ mod tests {
             .into_iter()
             .map(|worker| worker.join().unwrap_or_else(|_| std::process::abort()))
             .collect();
-        let paths: std::collections::HashSet<_> =
-            dirs.iter().map(|dir| dir.path().to_path_buf()).collect();
+        let mut paths: Vec<_> = dirs.iter().map(|dir| dir.path().to_path_buf()).collect();
+        paths.sort();
+        paths.dedup();
         assert_eq!(
             paths.len(),
             dirs.len(),
