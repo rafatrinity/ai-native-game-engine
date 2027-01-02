@@ -2296,3 +2296,56 @@ fn amostragem_ramos_restantes() {
         }
     }
 }
+
+#[test]
+fn skinning_matriz_misturada_singular_reprova() {
+    // Duas juntas válidas com rotações opostas (0° e 180° em Z) e pesos
+    // 0.5/0.5: cada junta é individualmente válida (det = +1), mas a
+    // mistura linear zera a submatriz XY (det = 0) e deve falhar fechada.
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.meshes[0].primitives[0].joints = Some(vec![[0, 1, 0, 0]; 4]);
+    asset.meshes[0].primitives[0].weights = Some(vec![[0.5, 0.5, 0.0, 0.0]; 4]);
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let rot_180_z = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let node = |mesh, skin, transform| Node {
+        name: None,
+        mesh,
+        children: vec![],
+        transform,
+        skin,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+    };
+    asset.nodes = vec![
+        node(Some(0), Some(0), identity),
+        node(None, None, identity),
+        node(None, None, rot_180_z),
+    ];
+    asset.scene_roots = vec![0, 1, 2];
+    asset.skins = vec![Skin {
+        name: None,
+        joints: vec![1, 2],
+        skeleton: Some(1),
+        inverse_bind_matrices: vec![identity, identity],
+    }];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let result = render_meshes_ortho(&[draw], view());
+    assert!(
+        matches!(result, Err(MeshRenderError::InvalidDraw { index: 0, ref reason }) if reason.contains("misturada")),
+        "resultado inesperado: {result:?}"
+    );
+}

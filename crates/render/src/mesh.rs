@@ -1692,7 +1692,7 @@ fn render_meshes(
                 );
                 let material = &resolved.material;
                 // Transform por vértice: instância ou mistura de juntas.
-                let vertex_transform = |i: usize| -> AffineTransform {
+                let vertex_transform = |i: usize| -> Result<AffineTransform, MeshRenderError> {
                     match (&prim.joints, &prim.weights) {
                         (Some(joints), Some(weights)) => {
                             let mut matrix = [[0.0; 4]; 3];
@@ -1705,14 +1705,27 @@ fn render_meshes(
                                     }
                                 }
                             }
-                            AffineTransform { matrix }
+                            let blended = AffineTransform { matrix };
+                            if !blended.is_valid() {
+                                return Err(MeshRenderError::InvalidDraw {
+                                    index: draw_index,
+                                    reason: format!(
+                                        "matriz de skinning misturada do vértice {i} não-finita, singular ou determinante <= 0"
+                                    ),
+                                });
+                            }
+                            Ok(blended)
                         }
-                        _ => transform,
+                        _ => Ok(transform),
                     }
                 };
                 for tri in prim.indices.as_chunks::<3>().0 {
                     let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                    let transforms = idx.map(vertex_transform);
+                    let transforms = [
+                        vertex_transform(idx[0])?,
+                        vertex_transform(idx[1])?,
+                        vertex_transform(idx[2])?,
+                    ];
                     let points = idx
                         .iter()
                         .enumerate()
