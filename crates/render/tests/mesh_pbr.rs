@@ -3047,7 +3047,7 @@ fn camera_gltf_direta_invalida_reprova_sem_panic() {
         };
         assert!(asset_camera_view(0, &draw, 32, 32).is_err());
         // Referência/valores inválidos reprovam qualquer render;
-        // shear/escala da pose só reprova ao resolver a câmera.
+        // shear só reprova ao resolver a câmera.
         if case < 3 {
             assert!(render_meshes_ortho(&[draw], view()).is_err());
         }
