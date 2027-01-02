@@ -101,7 +101,7 @@ fn quad_asset(color: [f32; 4]) -> ImportedAsset {
     );
     importer
         .import("assets/quad.gltf", document.as_bytes(), &|_, _| None)
-        .expect("pixel de teste deve conter RGBA")
+.unwrap_or_else(|_| std::process::abort())
 }
 
 fn view() -> MeshPerspectiveView {
