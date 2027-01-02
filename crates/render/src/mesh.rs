@@ -984,8 +984,8 @@ pub fn asset_camera_view(
                 let camera = &draw.asset.cameras[camera_index];
                 let transform =
                     world[node_index].ok_or_else(|| invalid("nó de câmera sem mundo resolvido"))?;
-                let (camera_position, camera_rotation) = camera_pose(transform)
-                    .ok_or_else(|| invalid("pose de câmera com shear"))?;
+                let (camera_position, camera_rotation) =
+                    camera_pose(transform).ok_or_else(|| invalid("pose de câmera com shear"))?;
                 let view = match camera.projection {
                     CameraProjection::Perspective {
                         aspect_ratio,
