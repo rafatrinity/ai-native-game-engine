@@ -9,7 +9,7 @@ fn document() -> Value {
         "nodes":[{"mesh":0},{"camera":0,"translation":[0.0,0.0,8.0]}],
         "cameras":[
             {"name":"main","type":"perspective","perspective":{"aspectRatio":1.5,"yfov":1.0,"zfar":100.0,"znear":0.1}},
-            {"type":"orthographic","orthographic":{"xmag":-2.0,"ymag":1.0,"zfar":50.0,"znear":0.0}},
+            {"type":"orthographic","orthographic":{"xmag":2.0,"ymag":1.0,"zfar":50.0,"znear":0.0}},
             {"type":"perspective","perspective":{"yfov":0.5,"znear":0.01}}
         ],
         "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
@@ -53,7 +53,7 @@ fn cameras_perspectiva_e_ortografica_importadas() {
     assert_eq!(
         asset.cameras[1].projection,
         CameraProjection::Orthographic {
-            xmag: -2.0,
+            xmag: 2.0,
             ymag: 1.0,
             zfar: 50.0,
             znear: 0.0,
@@ -127,6 +127,14 @@ fn camera_invalida_reprova_fail_closed() {
         (
             Box::new(|d| d["cameras"][1]["orthographic"]["xmag"] = json!(0.0)),
             "/cameras/1/orthographic/xmag",
+        ),
+        (
+            Box::new(|d| d["cameras"][1]["orthographic"]["xmag"] = json!(-1.0)),
+            "/cameras/1/orthographic/xmag",
+        ),
+        (
+            Box::new(|d| d["cameras"][1]["orthographic"]["ymag"] = json!(-1.0)),
+            "/cameras/1/orthographic/ymag",
         ),
         (
             Box::new(|d| d["cameras"][1]["orthographic"]["ymag"] = json!("1")),
