@@ -301,6 +301,10 @@ pub struct PbrMaterial {
     /// Textura de transmissão (canal R linear), se declarada.
     #[serde(default)]
     pub transmission_texture: Option<TextureRef>,
+    /// Presença de `KHR_materials_volume` no material de origem.
+    /// Necessário separadamente de thickness (que pode ser zero).
+    #[serde(default)]
+    pub volume_extension_present: bool,
     /// `KHR_materials_volume.thicknessFactor` (default 0,
     /// finito >= 0, unidades do mundo).
     #[serde(default)]
@@ -4609,6 +4613,10 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("transmissionTexture")),
                     None,
                 ),
+                volume_extension_present: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_volume"))
+                    .is_some(),
                 thickness_factor: material
                     .get("extensions")
                     .and_then(|e| e.get("KHR_materials_volume"))
