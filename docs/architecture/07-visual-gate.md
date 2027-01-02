@@ -239,8 +239,10 @@ caminho por vértice acima nem o raster CPU/player/MCP. A fronteira
 compartilhada é `build_mesh_pbr_scene_perspective` (testável sem
 driver): mesma resolução — hierarquia/nós, morph, skinning/animação,
 culling/clipping near/far, materiais resolvidos, luzes e shadow maps
-CPU 256² — emitindo vértices crus (NDC, posição/normal/tangente em
-espaço de câmera, UV0), materiais/texturas por slot, batches em ordem
+CPU 256² — emitindo vértices crus (NDC + W homogêneo = profundidade positiva,
+posição/normal/tangente em espaço de câmera, UV0); o W é restaurado
+no clip-space para interpolação perspectiva correta de todos os varyings.
+Materiais/texturas por slot, batches em ordem
 de emissão e luzes/sombras para upload. O fragment shader replica o
 contrato do `shade` CPU: fatores × texturas
 baseColor/metallicRoughness/normal/occlusion/emissive com UV
@@ -248,7 +250,7 @@ interpolado (sRGB só baseColor/emissive, via formato da textura),
 normal map com tangente/handedness, ambiente+emissivo, luzes
 directional/point/spot com atenuação/cone, GGX simplificado, sombras
 directional/spot amostrando o shadow map CPU (storage buffer por
-texel), codificação gama do frame CPU, mask decidindo por fragmento
+texel, com validação de índice de camada e limite linear antes da leitura), codificação gama do frame CPU, mask decidindo por fragmento
 com `discard` (a limitação da fatia 17 não vale neste caminho) e
 blend com alpha composto source-over sem escrever depth. Um único
 descriptor set (regra do pipeline Slang): cena, luzes, sombras,
