@@ -109,7 +109,14 @@ rede de autoria). O crate nunca toca disco ou rede.
   `min(((ior-1)/(ior+1))²·specularColor,1)·specular` e F90
   `specular`, misturados ao metal pelo metallic, com a base difusa
   pesada por `1 - max(F_dielétrico)` (`fresnel_mix`, conservação
-  de energia).
+  de energia). Clearcoat na fatia 22 da #175
+  (`IMPORTER_VERSION` 13): `KHR_materials_clearcoat`
+  (`clearcoatFactor`/`clearcoatRoughnessFactor` em [0,1] default 0,
+  texturas R/G multiplicando, `clearcoatNormalTexture` linear com
+  `scale`), exclusão com unlit/specular-glossiness, declaração nos
+  dois sentidos e `extensionsRequired` suportado; CPU/Vulkan somam
+  a camada GGX própria pesada por `clearcoat·F` com a base pesada
+  por `1 - clearcoat·F` (`fresnel_coat`); clearcoat 0 é o legado.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo

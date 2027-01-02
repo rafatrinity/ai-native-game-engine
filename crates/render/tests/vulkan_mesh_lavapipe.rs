@@ -312,6 +312,11 @@ fn textured_quad_asset(
             specular_color_factor: [1.0, 1.0, 1.0],
             specular_texture: None,
             specular_color_texture: None,
+            clearcoat_factor: 0.0,
+            clearcoat_texture: None,
+            clearcoat_roughness_factor: 0.0,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal_texture: None,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -546,6 +551,47 @@ fn pbr_ior_specular_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         bright_px[0] > dark_px[0] + 40 && bright_px[0] > bright_px[1] + 40,
         "ior/specular no Vulkan: {bright_px:?} vs {dark_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_clearcoat_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-clearcoat-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    let mut dark_asset = quad_asset([0.0, 0.0, 0.0, 1.0]);
+    dark_asset.materials[0].specular_factor = 0.0;
+    let dark = render_meshes_vulkan_pbr(
+        &[draw(&dark_asset, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut coated = dark_asset.clone();
+    coated.materials[0].ior = 0.0;
+    coated.materials[0].clearcoat_factor = 1.0;
+    coated.materials[0].clearcoat_roughness_factor = 0.5;
+    let bright = render_meshes_vulkan_pbr(
+        &[draw(&coated, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let dark_px = pixel(&dark.frame, 32, 32)?;
+    let bright_px = pixel(&bright.frame, 32, 32)?;
+    assert!(
+        bright_px[0] > dark_px[0] + 40,
+        "clearcoat no Vulkan: {bright_px:?} vs {dark_px:?}"
     );
     Ok(())
 }
