@@ -935,6 +935,7 @@ fn dispersion_invalido_reprova_fail_closed() {
         ),
         (
             Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_dispersion"]["dispersion"] = json!(0.0);
                 d["materials"][0]["extensions"]
                     .as_object_mut()
                     .unwrap_or_else(|| std::process::abort())
