@@ -41,7 +41,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 13);
+    assert_eq!(IMPORTER_VERSION, 14);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);
@@ -309,6 +309,100 @@ fn clearcoat_invalido_reprova_fail_closed() {
     ];
     for (mutate, pointer) in cases {
         let mut doc = clearcoat_document();
+        mutate(&mut doc);
+        let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
+        assert!(
+            errors.iter().any(|e| {
+                matches!(
+                    e.code.as_str(),
+                    "ASSET_INVALID_MATERIAL" | "ASSET_INVALID_REFERENCE"
+                ) && e.json_pointer.as_deref() == Some(pointer)
+            }),
+            "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
+        );
+    }
+}
+
+fn sheen_document() -> Value {
+    let mut doc = document();
+    doc["extensionsUsed"] = json!([
+        "KHR_materials_emissive_strength",
+        "KHR_materials_unlit",
+        "KHR_materials_sheen"
+    ]);
+    doc["extensionsRequired"] = json!(["KHR_materials_sheen"]);
+    doc["materials"][0]["extensions"]["KHR_materials_sheen"] = json!({
+        "sheenColorFactor": [0.9, 0.5, 0.25],
+        "sheenColorTexture": {"index": 0},
+        "sheenRoughnessFactor": 0.6,
+        "sheenRoughnessTexture": {"index": 0}
+    });
+    doc["materials"][2]["extensions"] = json!({"KHR_materials_sheen": {}});
+    doc["textures"] = json!([{"source": 0}]);
+    doc["images"] = json!([{
+        "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg=="
+    }]);
+    doc
+}
+
+#[test]
+fn sheen_importado_com_defaults_e_texturas() {
+    let asset = import(&sheen_document()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.materials[0].sheen_color_factor, [0.9, 0.5, 0.25]);
+    assert_eq!(asset.materials[0].sheen_roughness_factor, 0.6);
+    assert!(asset.materials[0].sheen_color_texture.is_some());
+    assert!(asset.materials[0].sheen_roughness_texture.is_some());
+    assert_eq!(asset.materials[2].sheen_color_factor, [0.0, 0.0, 0.0]);
+    assert_eq!(asset.materials[2].sheen_roughness_factor, 0.0);
+}
+
+#[test]
+fn sheen_invalido_reprova_fail_closed() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Mutate, &str)> = vec![
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_sheen"]["sheenColorFactor"] =
+                    json!([1.5, 0.0, 0.0])
+            }),
+            "/materials/0/extensions/KHR_materials_sheen/sheenColorFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_sheen"]["sheenRoughnessFactor"] =
+                    json!(-0.1)
+            }),
+            "/materials/0/extensions/KHR_materials_sheen/sheenRoughnessFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_sheen"]["extra"] = json!(1)
+            }),
+            "/materials/0/extensions/KHR_materials_sheen/extra",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_sheen"]["sheenColorTexture"] =
+                    json!({"index": 9})
+            }),
+            "/materials/0/extensions/KHR_materials_sheen/sheenColorTexture/index",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_sheen"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_sheen",
+        ),
+        (
+            Box::new(|d| {
+                d["extensionsUsed"] =
+                    json!(["KHR_materials_emissive_strength", "KHR_materials_unlit"]);
+            }),
+            "/extensionsUsed",
+        ),
+    ];
+    for (mutate, pointer) in cases {
+        let mut doc = sheen_document();
         mutate(&mut doc);
         let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
         assert!(

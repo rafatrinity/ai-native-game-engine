@@ -1408,6 +1408,12 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
             && material
                 .clearcoat_normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()))
+            && material
+                .sheen_color_factor
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && material.sheen_roughness_factor.is_finite()
+            && (0.0..=1.0).contains(&material.sheen_roughness_factor)
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1421,7 +1427,11 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.specular_factor != 1.0
                     || material.specular_color_factor != [1.0, 1.0, 1.0]
                     || material.specular_texture.is_some()
-                    || material.specular_color_texture.is_some()))
+                    || material.specular_color_texture.is_some()
+                    || material.sheen_color_factor != [0.0, 0.0, 0.0]
+                    || material.sheen_color_texture.is_some()
+                    || material.sheen_roughness_factor != 0.0
+                    || material.sheen_roughness_texture.is_some()))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1459,6 +1469,10 @@ fn default_material() -> PbrMaterial {
         clearcoat_roughness_factor: 0.0,
         clearcoat_roughness_texture: None,
         clearcoat_normal_texture: None,
+        sheen_color_factor: [0.0, 0.0, 0.0],
+        sheen_color_texture: None,
+        sheen_roughness_factor: 0.0,
+        sheen_roughness_texture: None,
     }
 }
 
@@ -1475,6 +1489,8 @@ struct ResolvedMaterial {
     specular_color: Sampled,
     clearcoat: Sampled,
     clearcoat_roughness: Sampled,
+    sheen_color: Sampled,
+    sheen_roughness: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
     clearcoat_normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
@@ -1618,6 +1634,20 @@ fn resolve_material(
             material.clearcoat_roughness_texture,
             material_index,
             "clearcoatRoughness",
+            warnings,
+        ),
+        sheen_color: resolve_slot(
+            asset,
+            material.sheen_color_texture,
+            material_index,
+            "sheenColor",
+            warnings,
+        ),
+        sheen_roughness: resolve_slot(
+            asset,
+            material.sheen_roughness_texture,
+            material_index,
+            "sheenRoughness",
             warnings,
         ),
         occlusion,
@@ -2039,6 +2069,10 @@ fn shade(
         .map(|v| f64::from(v).max(0.0));
     let mut clearcoat = f64::from(material.clearcoat_factor).clamp(0.0, 1.0);
     let mut clearcoat_roughness = f64::from(material.clearcoat_roughness_factor).clamp(0.0, 1.0);
+    let mut sheen_color = material
+        .sheen_color_factor
+        .map(|v| f64::from(v).clamp(0.0, 1.0));
+    let mut sheen_roughness = f64::from(material.sheen_roughness_factor).clamp(0.0, 1.0);
     if material.unlit && uv.is_none() {
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
@@ -2083,6 +2117,16 @@ fn shade(
         if let Some((image, sampler)) = &resolved.clearcoat_roughness {
             let texel = sample(image, *sampler, uv, derivs, false);
             clearcoat_roughness *= texel[1];
+        }
+        if let Some((image, sampler)) = &resolved.sheen_color {
+            let texel = sample(image, *sampler, uv, derivs, true);
+            for i in 0..3 {
+                sheen_color[i] *= texel[i];
+            }
+        }
+        if let Some((image, sampler)) = &resolved.sheen_roughness {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            sheen_roughness *= texel[3];
         }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
             let texel = sample(image, *sampler, uv, derivs, false);
@@ -2167,6 +2211,17 @@ fn shade(
         let r = clearcoat_roughness.clamp(0.05, 1.0);
         (r * r).powi(2)
     };
+    // KHR_materials_sheen: camada Charlie sobre a base e sob o
+    // clearcoat. Albedo-scaling simplificado (só VdotN, declarado):
+    // E aproximado pelo fator grazing `1 - NdotV`; cor zero => escala
+    // 1 e contribuição zero (legado byte a byte).
+    let sheen_max = sheen_color.iter().copied().fold(0.0_f64, f64::max);
+    let sheen_scaling = (1.0 - sheen_max * (1.0 - n_dot_v)).clamp(0.0, 1.0);
+    let sheen_alpha_g = {
+        let r = sheen_roughness.clamp(0.05, 1.0);
+        r * r
+    };
+    let mut sheen_rgb = [0.0; 3];
     let mut coat_rgb = [0.0; 3];
     let mut rgb = [0.0; 3];
     for (i, out) in rgb.iter_mut().enumerate() {
@@ -2236,9 +2291,23 @@ fn shade(
                 }
             }
         }
+        if sheen_max > 0.0 && n_dot_l > 0.0 {
+            let half = normalize(add(to_light, view)).unwrap_or(view);
+            let n_dot_h = dot(n, half).max(0.0);
+            let sin2h = (1.0 - n_dot_h * n_dot_h).max(0.0);
+            let inv_r = 1.0 / sheen_alpha_g;
+            let distribution =
+                (2.0 + inv_r) * sin2h.powf(inv_r * 0.5) / (2.0 * std::f64::consts::PI);
+            // Visibilidade Ashikhmin-Premoze (declarada na issue).
+            let visibility = 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v).max(0.001));
+            let sheen_brdf = distribution * visibility * n_dot_l;
+            for i in 0..3 {
+                sheen_rgb[i] += sheen_color[i] * sheen_brdf * light.radiance[i] * attenuation;
+            }
+        }
     }
     for i in 0..3 {
-        rgb[i] = rgb[i] * (1.0 - coat_weight) + coat_rgb[i];
+        rgb[i] = (rgb[i] * sheen_scaling + sheen_rgb[i]) * (1.0 - coat_weight) + coat_rgb[i];
     }
     [rgb[0], rgb[1], rgb[2], alpha]
 }
@@ -3079,7 +3148,7 @@ pub struct MeshPbrTexture {
 /// Material resolvido da cena PBR GPU: fatores + texturas por slot na
 /// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive,
 /// specular, specularColor, clearcoat, clearcoatRoughness,
-/// clearcoatNormal]`.
+/// clearcoatNormal, sheenColor, sheenRoughness]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -3116,8 +3185,12 @@ pub struct MeshPbrMaterial {
     pub clearcoat_roughness_factor: f32,
     /// Escala do normal map clearcoat.
     pub clearcoat_normal_scale: f32,
+    /// Cor da camada sheen (RGB linear, `KHR_materials_sheen`).
+    pub sheen_color_factor: [f32; 3],
+    /// Rugosidade da camada sheen.
+    pub sheen_roughness_factor: f32,
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 10],
+    pub textures: [Option<MeshPbrTexture>; 12],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3417,6 +3490,8 @@ fn pbr_material(
             .clearcoat_normal
             .as_ref()
             .map_or(1.0, |(_, _, s)| *s),
+        sheen_color_factor: resolved.material.sheen_color_factor,
+        sheen_roughness_factor: resolved.material.sheen_roughness_factor,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
@@ -3428,6 +3503,8 @@ fn pbr_material(
             slot(&resolved.clearcoat, false)?,
             slot(&resolved.clearcoat_roughness, false)?,
             slot(&clearcoat_normal_sampled, false)?,
+            slot(&resolved.sheen_color, true)?,
+            slot(&resolved.sheen_roughness, false)?,
         ],
     })
 }

@@ -2475,7 +2475,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–24 texturas/samplers dos dez slots.
+/// 4 material, 5–28 texturas/samplers dos doze slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2500,6 +2500,8 @@ struct Material {
     float4 specularColor;
     float4 slotFlags2;
     float4 clearcoatFlags;
+    float4 sheenColor;
+    float4 slotFlags3;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2526,6 +2528,10 @@ struct Material {
 [[vk::binding(22, 0)]] SamplerState clearcoatRoughnessSampler;
 [[vk::binding(23, 0)]] Texture2D<float4> clearcoatNormalTex;
 [[vk::binding(24, 0)]] SamplerState clearcoatNormalSampler;
+[[vk::binding(25, 0)]] Texture2D<float4> sheenColorTex;
+[[vk::binding(26, 0)]] SamplerState sheenColorSampler;
+[[vk::binding(27, 0)]] Texture2D<float4> sheenRoughnessTex;
+[[vk::binding(28, 0)]] SamplerState sheenRoughnessSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2576,6 +2582,8 @@ float4 main(FSIn input) : SV_Target
     float3 specularColor = max(material.specularColor.rgb, 0.0);
     float clearcoat = clamp(material.clearcoatFlags.x, 0.0, 1.0);
     float clearcoatRoughness = clamp(material.clearcoatFlags.y, 0.0, 1.0);
+    float3 sheenColor = clamp(material.sheenColor.rgb, 0.0, 1.0);
+    float sheenRoughness = clamp(material.sheenColor.w, 0.0, 1.0);
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
@@ -2615,6 +2623,14 @@ float4 main(FSIn input) : SV_Target
     if (useTextures && material.slotFlags2.w > 0.5) {
         float4 texel = clearcoatRoughnessTex.Sample(clearcoatRoughnessSampler, input.uv);
         clearcoatRoughness *= texel.g;
+    }
+    if (useTextures && material.slotFlags3.x > 0.5) {
+        float4 texel = sheenColorTex.Sample(sheenColorSampler, input.uv);
+        sheenColor *= texel.rgb;
+    }
+    if (useTextures && material.slotFlags3.y > 0.5) {
+        float4 texel = sheenRoughnessTex.Sample(sheenRoughnessSampler, input.uv);
+        sheenRoughness *= texel.a;
     }
     if (useTextures && material.slotFlags.z > 0.5) {
         // slotFlags.z is occlusion presence; normal presence is modeFlags.z
@@ -2693,6 +2709,13 @@ float4 main(FSIn input) : SV_Target
     float coatWeight = clamp(clearcoat * clearcoatFresnel, 0.0, 1.0);
     float coatR = clamp(clearcoatRoughness, 0.05, 1.0);
     float coatA2 = (coatR * coatR) * (coatR * coatR);
+    // KHR_materials_sheen Charlie + albedo-scaling simplificado,
+    // mesma semantica declarada do CPU.
+    float sheenMax = max(sheenColor.x, max(sheenColor.y, sheenColor.z));
+    float sheenScaling = clamp(1.0 - sheenMax * (1.0 - nDotV), 0.0, 1.0);
+    float sheenR = clamp(sheenRoughness, 0.05, 1.0);
+    float sheenAlphaG = sheenR * sheenR;
+    float3 sheenRgb = float3(0.0, 0.0, 0.0);
     float3 coatRgb = float3(0.0, 0.0, 0.0);
     float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive;
     // Sem `continue` aninhado no loop: a forma com desvios travava o
@@ -2761,8 +2784,24 @@ float4 main(FSIn input) : SV_Target
                 / (4.0 * max(clearcoatNDotV, 0.001) + 0.001);
             coatRgb += coatSpecular * light.radianceCosOuter.rgb * attenuation;
         }
+        if (active && sheenMax > 0.0 && nDotL > 0.0) {
+            float3 halfSum = toLight + view;
+            float3 halfVec = dot(halfSum, halfSum) > 0.0
+                ? normalize(halfSum)
+                : view;
+            float nDotH = max(dot(n, halfVec), 0.0);
+            float sin2h = max(1.0 - nDotH * nDotH, 0.0);
+            float invR = 1.0 / sheenAlphaG;
+            float distribution = (2.0 + invR) * pow(sin2h, invR * 0.5)
+                / (2.0 * 3.141592653589793);
+            float visibility = 1.0
+                / (4.0 * max(nDotL + nDotV - nDotL * nDotV, 0.001));
+            float sheenBrdf = distribution * visibility * nDotL;
+            sheenRgb += sheenColor * sheenBrdf
+                * light.radianceCosOuter.rgb * attenuation;
+        }
     }
-    rgb = rgb * (1.0 - coatWeight) + coatRgb;
+    rgb = (rgb * sheenScaling + sheenRgb) * (1.0 - coatWeight) + coatRgb;
     float3 encoded = pow(clamp(rgb, 0.0, 1.0), 1.0 / 2.2);
     float outAlpha = material.modeFlags.x > 1.5 ? clamp(alpha, 0.0, 1.0) : 1.0;
     return float4(encoded, outAlpha);
@@ -3089,7 +3128,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–24 textura+sampler dos dez slots.
+    // 4 material, 5–28 textura+sampler dos doze slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3137,7 +3176,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..10u32 {
+    for slot in 0..12u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3159,7 +3198,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 36] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 44] {
     let alpha_mode = match material.alpha_mode {
         AlphaMode::Opaque => 0.0,
         AlphaMode::Mask => 1.0,
@@ -3211,6 +3250,14 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         material.clearcoat_roughness_factor,
         material.clearcoat_normal_scale,
         slot_flag(9),
+        material.sheen_color_factor[0],
+        material.sheen_color_factor[1],
+        material.sheen_color_factor[2],
+        material.sheen_roughness_factor,
+        slot_flag(10),
+        slot_flag(11),
+        0.0,
+        0.0,
     ]
 }
 
@@ -3428,7 +3475,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..10)
+            (0..12)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })

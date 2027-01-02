@@ -44,6 +44,10 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         clearcoat_roughness_factor: 0.0,
         clearcoat_roughness_texture: None,
         clearcoat_normal_texture: None,
+        sheen_color_factor: [0.0, 0.0, 0.0],
+        sheen_color_texture: None,
+        sheen_roughness_factor: 0.0,
+        sheen_roughness_texture: None,
     }
 }
 
@@ -3885,7 +3889,7 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].ior, 0.0);
     assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
-    assert_eq!(scene.materials[0].textures.len(), 10);
+    assert_eq!(scene.materials[0].textures.len(), 12);
     let mut bad = material([1.0, 0.0, 0.0, 1.0]);
     bad.specular_factor = 2.0;
     let bad_asset = quad_asset(bad);
@@ -4096,7 +4100,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         render_meshes_ortho(&[draw], view()),
         Err(MeshRenderError::InvalidDraw { .. })
     ));
-    // Cena GPU preparada carrega fatores e os dez slots.
+    // Cena GPU preparada carrega fatores e os doze slots.
     let mut coated = material([0.0, 0.0, 0.0, 1.0]);
     coated.clearcoat_factor = 0.75;
     coated.clearcoat_roughness_factor = 0.3;
@@ -4119,7 +4123,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].clearcoat_factor, 0.75);
     assert_eq!(scene.materials[0].clearcoat_roughness_factor, 0.3);
-    assert_eq!(scene.materials[0].textures.len(), 10);
+    assert_eq!(scene.materials[0].textures.len(), 12);
 }
 
 #[test]
@@ -4248,5 +4252,131 @@ fn clearcoat_f0_independe_do_ior_da_base_cpu() {
     assert_eq!(
         low_base_ior, high_base_ior,
         "F0 clearcoat deve permanecer 0.04 independentemente do IOR da base"
+    );
+}
+
+#[test]
+fn sheen_reflete_sobre_base_escura_cpu() {
+    let render = |mat: PbrMaterial| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let mut base = material([0.0, 0.0, 0.0, 1.0]);
+    base.specular_factor = 0.0;
+    let dark_px = render(base.clone());
+    let mut sheened = base.clone();
+    sheened.sheen_color_factor = [1.0, 0.0, 0.0];
+    sheened.sheen_roughness_factor = 1.0;
+    let sheen_px = render(sheened);
+    assert!(
+        sheen_px[0] > dark_px[0] + 10 && sheen_px[0] > sheen_px[1] + 10,
+        "sheen vermelho reflete: {sheen_px:?} vs {dark_px:?}"
+    );
+    // Asset direto inválido / unlit+sheen reprova sem panic.
+    let mut bad = material([1.0, 0.0, 0.0, 1.0]);
+    bad.sheen_roughness_factor = 2.0;
+    let asset = quad_asset(bad);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_err());
+    let mut invalid = material([0.8, 0.7, 0.6, 1.0]);
+    invalid.unlit = true;
+    invalid.sheen_color_factor = [0.5, 0.0, 0.0];
+    let asset = quad_asset(invalid);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        render_meshes_ortho(&[draw], view()),
+        Err(MeshRenderError::InvalidDraw { .. })
+    ));
+    // Cena GPU preparada carrega fatores sheen e os doze slots.
+    let mut sheened = material([0.0, 0.0, 0.0, 1.0]);
+    sheened.sheen_color_factor = [0.9, 0.5, 0.25];
+    sheened.sheen_roughness_factor = 0.6;
+    let asset = quad_asset(sheened);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].sheen_color_factor, [0.9, 0.5, 0.25]);
+    assert_eq!(scene.materials[0].sheen_roughness_factor, 0.6);
+    assert_eq!(scene.materials[0].textures.len(), 12);
+}
+
+#[test]
+fn texturas_sheen_multiplicam_fatores_cpu() {
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.specular_factor = 0.0;
+    mat.sheen_color_factor = [1.0, 1.0, 1.0];
+    mat.sheen_roughness_factor = 1.0;
+    mat.sheen_color_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    mat.sheen_roughness_texture = Some(TextureRef {
+        texture: 1,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    // Cor branca sRGB mantém; A=255 mantém a rugosidade do fator.
+    asset.textures = vec![tex(vec![255, 255, 255, 255]), tex(vec![0, 0, 0, 255])];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let px = center_pixel(&out.frame);
+    assert!(px[0] > 10, "sheen texturizado reflete: {px:?}");
+    // Cor preta apaga a camada.
+    asset.textures[0] = tex(vec![0, 0, 0, 255]);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let dark = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        px[0] > center_pixel(&dark.frame)[0] + 10,
+        "sheenColorTexture controla a camada"
     );
 }
