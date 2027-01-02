@@ -1946,6 +1946,21 @@ fn animacao_rotacao_e_escala_e_invalidos() {
                 values: vec![[1.0, 1.0, 1.0, 0.0], [0.2, 0.2, 1.0, 0.0]],
             }],
         },
+        Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 0,
+                path: AnimationPath::Rotation,
+            }],
+            samplers: vec![AnimationSampler {
+                times: vec![0.0, 1.0],
+                components: 4,
+                interpolation: AnimationInterpolation::Step,
+                // Não-unitário construído direto: normaliza no uso.
+                values: vec![[0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 2.0]],
+            }],
+        },
     ];
     let red = |animation| {
         let draw = MeshDraw {
@@ -1980,6 +1995,13 @@ fn animacao_rotacao_e_escala_e_invalidos() {
         }),
     };
     assert!(render_meshes_ortho(&[draw], view()).is_ok());
+    assert_eq!(
+        red(Some(MeshAnimation {
+            index: 2,
+            time_seconds: 0.0
+        })),
+        red(None)
+    );
     for bad in [
         MeshAnimation {
             index: 9,
@@ -2057,6 +2079,8 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
         Box::new(|a| a.skins[0].joints = vec![]),
         Box::new(|a| a.skins[0].joints = vec![9]),
         Box::new(|a| a.skins[0].inverse_bind_matrices[0][0][0] = f64::NAN),
+        Box::new(|a| a.skins[0].inverse_bind_matrices[0][0] = [0.0; 4]),
+        Box::new(|a| a.skins[0].inverse_bind_matrices[0][0][0] = -1.0),
         Box::new(|a| a.nodes[0].skin = None),
         Box::new(|a| a.meshes[0].primitives[0].joints = None),
         Box::new(|a| a.meshes[0].primitives[0].joints = Some(vec![[7, 0, 0, 0]; 4])),
@@ -2065,6 +2089,26 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
         Box::new(|a| a.animations[0].samplers[0].components = 4),
         Box::new(|a| a.animations[0].samplers[0].times = vec![1.0, 0.0]),
         Box::new(|a| a.animations[0].samplers[0].values = vec![[0.0; 4]]),
+        // Quaternion zero também reprova no clamp inicial, no clamp
+        // final e no STEP (não só na interpolação linear).
+        Box::new(|a| {
+            a.animations[0].channels[0].path = AnimationPath::Rotation;
+            a.animations[0].samplers[0].components = 4;
+            a.animations[0].samplers[0].times = vec![1.0, 2.0];
+            a.animations[0].samplers[0].values = vec![[0.0; 4], [0.0, 0.0, 0.0, 1.0]];
+        }),
+        Box::new(|a| {
+            a.animations[0].channels[0].path = AnimationPath::Rotation;
+            a.animations[0].samplers[0].components = 4;
+            a.animations[0].samplers[0].times = vec![0.0, 0.25];
+            a.animations[0].samplers[0].values = vec![[0.0, 0.0, 0.0, 1.0], [0.0; 4]];
+        }),
+        Box::new(|a| {
+            a.animations[0].channels[0].path = AnimationPath::Rotation;
+            a.animations[0].samplers[0].components = 4;
+            a.animations[0].samplers[0].interpolation = AnimationInterpolation::Step;
+            a.animations[0].samplers[0].values = vec![[0.0; 4], [0.0, 0.0, 0.0, 1.0]];
+        }),
         Box::new(|a| a.nodes[1].has_matrix = true),
     ];
     for mutate in cases {

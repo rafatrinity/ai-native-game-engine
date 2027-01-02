@@ -314,6 +314,21 @@ fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
     ]
 }
 
+fn normalize_quaternion(q: [f64; 4]) -> Option<[f64; 4]> {
+    if !q.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Escala pelo maior componente antes de elevar ao quadrado: asset
+    // construído direto pode trazer magnitude extrema sem overflow.
+    let scale = q.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let scaled = q.map(|v| v / scale);
+    let len = scaled.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (len.is_finite() && len > 0.0).then(|| scaled.map(|v| v / len))
+}
+
 /// Amostra um sampler no tempo (clamp nas pontas). `None` = dados inválidos.
 fn sample_sampler(
     sampler: &engine_assets::AnimationSampler,
@@ -344,27 +359,30 @@ fn sample_sampler(
         };
         raw.map(f64::from)
     };
+    let finish = |value: [f64; 4]| {
+        if rotation {
+            normalize_quaternion(value)
+        } else {
+            Some(value)
+        }
+    };
     if time <= f64::from(sampler.times[0]) {
-        return Some(value_at(0));
+        return finish(value_at(0));
     }
     let last = sampler.times.len() - 1;
     if time >= f64::from(sampler.times[last]) {
-        return Some(value_at(last));
+        return finish(value_at(last));
     }
     let upper = sampler.times.partition_point(|t| f64::from(*t) <= time);
     let (i0, i1) = (upper - 1, upper);
     let (t0, t1) = (f64::from(sampler.times[i0]), f64::from(sampler.times[i1]));
     let t = (time - t0) / (t1 - t0);
     match sampler.interpolation {
-        AnimationInterpolation::Step => Some(value_at(i0)),
+        AnimationInterpolation::Step => finish(value_at(i0)),
         AnimationInterpolation::Linear => {
             let (a, b) = (value_at(i0), value_at(i1));
             if rotation {
-                let norm = |q: [f64; 4]| {
-                    let l = q.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    (l > 0.0).then(|| q.map(|v| v / l))
-                };
-                Some(slerp(norm(a)?, norm(b)?, t))
+                Some(slerp(normalize_quaternion(a)?, normalize_quaternion(b)?, t))
             } else {
                 Some([0, 1, 2, 3].map(|i| a[i] + t * (b[i] - a[i])))
             }
@@ -384,14 +402,7 @@ fn sample_sampler(
                     + (-2.0 * t3 + 3.0 * t2) * p1[i]
                     + (t3 - t2) * dt * m1[i];
             }
-            if rotation {
-                let len = out.iter().map(|v| v * v).sum::<f64>().sqrt();
-                if !(len.is_finite() && len > 0.0) {
-                    return None;
-                }
-                out = out.map(|v| v / len);
-            }
-            Some(out)
+            finish(out)
         }
     }
 }
@@ -585,10 +596,18 @@ fn resolve_instances(index: usize, draw: &MeshDraw<'_>) -> Result<Vec<Instance>,
                                 .flatten()
                                 .ok_or_else(|| invalid("junta fora dos nós"))?;
                             let inverse = AffineTransform { matrix: *inverse };
-                            if !inverse.matrix.iter().flatten().all(|v| v.is_finite()) {
-                                return Err(invalid("inverse bind não-finita"));
+                            if !inverse.is_valid() {
+                                return Err(invalid(
+                                    "inverse bind não-finita, singular ou determinante <= 0",
+                                ));
                             }
-                            matrices.push(inverse.then(joint_world));
+                            let joint_matrix = inverse.then(joint_world);
+                            if !joint_matrix.is_valid() {
+                                return Err(invalid(
+                                    "matriz de junta não-finita, singular ou determinante <= 0",
+                                ));
+                            }
+                            matrices.push(joint_matrix);
                         }
                         matrices
                     }

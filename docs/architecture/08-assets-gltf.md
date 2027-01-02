@@ -52,7 +52,8 @@ rede de autoria). O crate nunca toca disco ou rede.
   de fallback: `extensionsRequired`, primitivas não triangulares, accessors
   sparse, versões diferentes de 2.0. Skinning/animação importados na
   fatia 12 da #155 (`IMPORTER_VERSION` 7): `JOINTS_0`/`WEIGHTS_0`,
-  `skins[]` com inverse bind e `animations[]` STEP/LINEAR/CUBICSPLINE
+  `skins[]` com inverse bind (finita, não-singular, determinante > 0)
+  e `animations[]` STEP/LINEAR/CUBICSPLINE
   (translation/rotation/scale); canal morph `weights` reprova
   explicitamente.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
@@ -197,7 +198,9 @@ consumidor executa com o decodificador da plataforma.
   12 da #155 — render CPU mistura matrizes de junta (pose dos nós ×
   inverse bind) por vértice (posição/normal/tangente); `MeshDraw`
   seleciona animação+tempo opcionalmente (slerp p/ rotação, Hermite
-  p/ cubic spline, clamp nas pontas). Player/MCP ainda não selecionam
+  p/ cubic spline, clamp nas pontas; quaternion validado/normalizado
+  também no clamp e no STEP, inverse bind e matriz de junta
+  fail-closed). Player/MCP ainda não selecionam
   animação (pose de repouso com skinning); ligar o tempo do
   IR/player/MCP é fatia própria.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com

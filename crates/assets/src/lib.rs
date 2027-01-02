@@ -20,14 +20,15 @@
 //! Fatia 2 da #12: imagens KTX2 (`image/ktx2` ou URI `.ktx2`) são
 //! validadas como contêiner e expostas em
 //! [`ImportedAsset::ktx2_textures`], com plano de transcodificação por
-//! suporte real do dispositivo em [`ktx2`]. Fora do escopo (explícito,
-//! nunca silencioso): decodificação Basis em si (PNG e JPEG são
+//! suporte real do dispositivo em [`ktx2`]. PNG e JPEG são
 //! decodificados para RGBA8 com tetos de pixels conferidos no header
-//! antes de alocar — fatia 2 da #135 e fatia 10 da #151; KTX2 segue
-//! plano de transcodificação), skinning/animação importados
-//! (fatia 12 da #155; morph/`weights` reprova explicitamente),
-//! primitivas não triangulares,
-//! accessors sparse e qualquer `extensionsRequired`.
+//! antes de alocar (fatia 2 da #135 e fatia 10 da #151; KTX2 segue
+//! plano de transcodificação). Skinning e animação TRS são importados
+//! na fatia 12 da #155.
+//!
+//! Fora do escopo (explícito, nunca silencioso): decodificação Basis
+//! em si, morph/`weights` (reprova explicitamente), primitivas não
+//! triangulares, accessors sparse e qualquer `extensionsRequired`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -3551,7 +3552,7 @@ fn decode_skins(prepared: &Prepared) -> Result<Vec<Skin>, Vec<Diagnostic>> {
                             "matriz não-afim ou não-finita".into(),
                         ));
                     }
-                    matrices.push([
+                    let matrix = [
                         [
                             f64::from(m[0]),
                             f64::from(m[4]),
@@ -3570,7 +3571,20 @@ fn decode_skins(prepared: &Prepared) -> Result<Vec<Skin>, Vec<Diagnostic>> {
                             f64::from(m[10]),
                             f64::from(m[14]),
                         ],
-                    ]);
+                    ];
+                    let determinant = matrix[0][0]
+                        * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+                        - matrix[0][1]
+                            * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+                        + matrix[0][2]
+                            * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+                    if !determinant.is_finite() || determinant <= 0.0 {
+                        return Err(invalid(
+                            format!("{pointer}/inverseBindMatrices"),
+                            "inverse bind singular ou com determinante <= 0".into(),
+                        ));
+                    }
+                    matrices.push(matrix);
                 }
                 matrices
             }

@@ -28,6 +28,12 @@ fn base64(data: &[u8]) -> String {
 }
 
 fn document() -> Value {
+    document_with_inverse([
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.5, 0.0, 0.0, 1.0,
+    ])
+}
+
+fn document_with_inverse(inverse_values: [f32; 16]) -> Value {
     let mut buffer = Vec::new();
     let mut views = Vec::new();
     let mut accessors = Vec::new();
@@ -74,15 +80,7 @@ fn document() -> Value {
         "VEC4",
         false,
     );
-    let inverse = add(
-        &f32s(&[
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.5, 0.0, 0.0, 1.0,
-        ]),
-        5126,
-        1,
-        "MAT4",
-        false,
-    );
+    let inverse = add(&f32s(&inverse_values), 5126, 1, "MAT4", false);
     let times = add(&f32s(&[0.0, 1.0]), 5126, 2, "SCALAR", false);
     let translations = add(
         &f32s(&[0.5, 0.0, 0.0, 1.5, 0.0, 0.0]),
@@ -206,6 +204,19 @@ fn skin_animacao_invalidos_reprovam() {
         .as_object_mut()
         .map(|a| a.remove("WEIGHTS_0"));
     assert!(import(&doc).is_err());
+    // Inverse bind singular reprova na importação, não só no render.
+    let singular = document_with_inverse([
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.5, 0.0, 0.0, 1.0,
+    ]);
+    let diagnostics = import(&singular).err().unwrap_or_default();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "ASSET_INVALID_SKIN"
+                && diagnostic.json_pointer.as_deref() == Some("/skins/0/inverseBindMatrices")
+                && diagnostic.message.contains("singular")
+        }),
+        "diagnóstico de inverse bind singular esperado; obtido: {diagnostics:?}"
+    );
 }
 
 #[test]
@@ -322,9 +333,9 @@ fn canais_duplicados_para_mesmo_no_e_path_reprovam() {
 #[test]
 fn no_sem_skin_com_atributos_de_skinning_reprova() {
     let mut doc = document();
-    doc["nodes"][0].as_object_mut().map(|node| {
+    if let Some(node) = doc["nodes"][0].as_object_mut() {
         node.remove("skin");
-    });
+    }
     let diagnostics = import(&doc).err().unwrap_or_default();
     assert!(
         diagnostics.iter().any(|diagnostic| {
@@ -340,11 +351,13 @@ fn no_sem_skin_com_atributos_de_skinning_reprova() {
 fn mesh_skinned_sem_skin_node_reprova_mesmo_compartilhado() {
     let mut doc = document();
     let mut unskinned_node = doc["nodes"][0].clone();
-    unskinned_node.as_object_mut().map(|node| {
+    if let Some(node) = unskinned_node.as_object_mut() {
         node.remove("skin");
-        node["translation"] = json!([2.0, 0.0, 0.0]);
-    });
-    doc["nodes"].as_array_mut().unwrap().push(unskinned_node);
+        node.insert("translation".into(), json!([2.0, 0.0, 0.0]));
+    }
+    if let Some(nodes) = doc["nodes"].as_array_mut() {
+        nodes.push(unskinned_node);
+    }
     let diagnostics = import(&doc).err().unwrap_or_default();
     assert!(
         diagnostics.iter().any(|diagnostic| {
