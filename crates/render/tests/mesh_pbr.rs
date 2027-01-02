@@ -5157,7 +5157,6 @@ fn dispersion_separa_canais_na_transmissao_cpu() {
     let mut opaque = material([1.0, 1.0, 1.0, 1.0]);
     opaque.volume_extension_present = true;
     opaque.dispersion_extension_present = true;
-    opaque.thickness_factor = 1.0;
     let opaque_front = render_front(opaque.clone());
     opaque.dispersion_factor = 2.04;
     assert_eq!(render_front(opaque), opaque_front);
