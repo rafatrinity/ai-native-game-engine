@@ -2818,6 +2818,9 @@ pub fn build_mesh_vertices_perspective(
 pub struct MeshPbrVertex {
     /// Posição NDC Vulkan `[x, y, depth]` (y invertido, depth [0,1]).
     pub position_ndc: [f32; 3],
+    /// Coordenada homogênea W (= profundidade positiva em espaço de câmera).
+    /// O executor usa-a para preservar interpolação perspectiva de varyings.
+    pub clip_w: f32,
     /// Posição em espaço de câmera (câmera na origem, olha `-z`).
     pub camera_position: [f32; 3],
     /// Normal em espaço de câmera (interpolada, renormalizada no shader).
@@ -3046,6 +3049,7 @@ pub fn build_mesh_pbr_scene_perspective(
                         (-point[1] / (d * tan_half_fov)) as f32,
                         depth.clamp(0.0, 1.0) as f32,
                     ],
+                    clip_w: d as f32,
                     camera_position: point.map(|v| v as f32),
                     normal: tri.normals[i].map(|v| v as f32),
                     tangent: tri
