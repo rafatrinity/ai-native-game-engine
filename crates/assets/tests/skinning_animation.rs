@@ -299,6 +299,7 @@ fn matriz_de_invalidos_cobre_ramos() {
         assert!(import(&doc).is_err(), "deveria reprovar: {doc}");
     }
 }
+
 #[test]
 fn canais_duplicados_para_mesmo_no_e_path_reprovam() {
     let mut doc = document();
