@@ -96,8 +96,14 @@ fn document() -> Value {
         "nodes":[{"mesh":0,"skin":0},{"name":"joint","translation":[0.5,0.0,0.0]}],
         "meshes":[{"primitives":[{"attributes":{"POSITION":positions,"JOINTS_0":joints,"WEIGHTS_0":weights}}]}],
         "skins":[{"name":"skin","joints":[1],"skeleton":1,"inverseBindMatrices":inverse}],
-        "animations":[{"name":"move","channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}],
-            "samplers":[{"input":times,"output":translations,"interpolation":"LINEAR"}]}],
+        "animations":[
+            {"name":"move","channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}],
+             "samplers":[{"input":times,"output":translations,"interpolation":"LINEAR"}]},
+            {"name":"cubic","channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}],
+             "samplers":[{"input":times,"output":cubic,"interpolation":"CUBICSPLINE"}]},
+            {"name":"spin","channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}],
+             "samplers":[{"input":times,"output":rotations,"interpolation":"STEP"}]}
+        ],
         "buffers":[{"byteLength":buffer.len(),"uri":format!("data:application/octet-stream;base64,{}",base64(&buffer))}],
         "bufferViews":views, "accessors":accessors
     })
@@ -142,6 +148,15 @@ fn skin_e_animacao_importados() {
         AnimationInterpolation::Linear
     );
     assert_eq!(asset.animations[0].samplers[0].times, vec![0.0, 1.0]);
+    assert_eq!(asset.animations.len(), 3);
+    assert_eq!(
+        asset.animations[1].samplers[0].interpolation,
+        AnimationInterpolation::CubicSpline
+    );
+    assert_eq!(
+        asset.animations[2].channels[0].path,
+        AnimationPath::Rotation
+    );
 }
 
 #[test]

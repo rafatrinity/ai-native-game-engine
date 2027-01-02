@@ -2081,3 +2081,81 @@ fn skin_e_sampler_invalidos_diretos_reprovam() {
         assert!(render_meshes_ortho(&[draw], view()).is_err());
     }
 }
+
+#[test]
+fn skinning_blend_duas_juntas_e_cubic_rotacao() {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.meshes[0].primitives[0].joints = Some(vec![[0, 1, 0, 0]; 4]);
+    asset.meshes[0].primitives[0].weights = Some(vec![[0.5, 0.5, 0.0, 0.0]; 4]);
+    let node = |mesh, skin, tx| Node {
+        name: None,
+        mesh,
+        children: vec![],
+        transform: [
+            [1.0, 0.0, 0.0, tx],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        skin,
+        translation: [tx, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+    };
+    asset.nodes = vec![
+        node(Some(0), Some(0), 0.0),
+        node(None, None, 0.0),
+        node(None, None, 2.0),
+    ];
+    asset.scene_roots = vec![0, 1, 2];
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    asset.skins = vec![Skin {
+        name: None,
+        joints: vec![1, 2],
+        skeleton: None,
+        inverse_bind_matrices: vec![identity, identity],
+    }];
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    asset.animations = vec![Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            sampler: 0,
+            node: 2,
+            path: AnimationPath::Rotation,
+        }],
+        samplers: vec![AnimationSampler {
+            times: vec![0.0, 1.0],
+            components: 4,
+            interpolation: AnimationInterpolation::CubicSpline,
+            values: vec![
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, 0.0, half, half],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+        }],
+    }];
+    // Blend 50/50 entre junta em 0 e junta em +2 => quad em +1, centro vazio.
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    assert!(center_pixel(&out.frame)[0] <= 100);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: Some(MeshAnimation {
+            index: 0,
+            time_seconds: 0.5,
+        }),
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_ok());
+}
