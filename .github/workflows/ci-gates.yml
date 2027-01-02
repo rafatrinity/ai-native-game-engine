@@ -343,6 +343,16 @@ jobs:
           SLANGC_SHA256="$SLANGC_SHA256" \
           VULKAN_EVIDENCE_PNG="$RUNNER_TEMP/vulkan-lavapipe.png" \
             cargo test -p engine-render --features vulkan --locked --test vulkan_lavapipe --test vulkan_debug_lavapipe --test vulkan_mesh_lavapipe -- --nocapture
+          VULKAN_LAVAPIPE_REQUIRED=1 \
+          SLANGC="$SLANGC_BIN" \
+          SLANGC_SHA256="$SLANGC_SHA256" \
+            cargo test -p engine-export --features vulkan --locked --test player_frame render_backend_extension_opt_in_vulkan_pbr -- --nocapture
+          VULKAN_LAVAPIPE_REQUIRED=1 \
+          SLANGC="$SLANGC_BIN" \
+          SLANGC_SHA256="$SLANGC_SHA256" \
+            cargo test -p engine-mcp --features vulkan --locked --lib render_backend_extension_opt_in_vulkan_pbr -- --nocapture
+          cargo test -p engine-export --features vulkan --locked --lib vulkan_shader_temp_dirs_are_unique_under_concurrency_and_cleaned -- --nocapture
+          cargo test -p engine-mcp --features vulkan --locked --lib vulkan_shader_temp_dirs_are_unique_under_concurrency_and_cleaned -- --nocapture
           {
             echo "- PNG de evidência: \`$(sha256sum "$RUNNER_TEMP/vulkan-lavapipe.png" | cut -d' ' -f1)\` (sha256)"
           } >> "$GITHUB_STEP_SUMMARY"

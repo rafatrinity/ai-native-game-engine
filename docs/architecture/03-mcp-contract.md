@@ -275,6 +275,23 @@ ele não expressa são estas:
   conter canal morph `weights` (fatia 14 da #159), deformado no
   render CPU sem mudança de schema. Blend/loop/IK e frame > 0
   ficam fora.
+- **Backend declarativo (fatia 19 da #169):** uma entidade com
+  `extensions["engine:render"] = {"backend": "cpu" | "vulkan-pbr"}`
+  seleciona o backend do pass `color` de mesh (schema v1
+  inalterado). Ausente ou `"cpu"` é o raster CPU legado byte a
+  byte. `"vulkan-pbr"` renderiza PBR por fragmento no Vulkan
+  lavapipe (fatia 18), exige servidor compilado com a feature
+  `vulkan` do `engine-mcp`, `slangc` pinado em runtime, ao menos um
+  `mesh_renderer` e vista perspectiva (câmera da cena ou câmera
+  glTF perspectiva com `far` e aspecto do frame); sucesso emite
+  diagnóstico `RENDER_VULKAN_PBR_USED`. Seleção malformada ou em
+  mais de uma entidade é `RENDER_INVALID_RENDER_BACKEND`; sem
+  feature `RENDER_VULKAN_NOT_COMPILED`, sem mesh
+  `RENDER_VULKAN_REQUIRES_MESH`, sem vista perspectiva
+  `RENDER_VULKAN_REQUIRES_PERSPECTIVE` — todos antes de publicar
+  PNG, sem fallback silencioso para CPU. Passes de debug seguem
+  CPU. O player standalone honra a mesma extensão com códigos
+  `EXPORT_PLAYER_*` equivalentes.
 - **Artefato:** um PNG por pass produzido em
   `artifacts/render/<scene_id>-<pass>-<hash16>.png`, onde `hash16` são
   os 16 primeiros hex do sha256 dos bytes do PNG — caminho

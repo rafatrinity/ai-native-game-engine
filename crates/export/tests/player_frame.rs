@@ -780,3 +780,96 @@ fn luz_gltf_invalida_e_teto_reprovam_no_player() {
         Some("EXPORT_PLAYER_INVALID_LIGHT")
     );
 }
+
+#[test]
+fn render_backend_extension_opt_in_vulkan_pbr() {
+    // Fatia 19 da #169: engine:render seleciona o backend do frame.
+    let bin = quad_bin();
+    let pak_with = |scene: &str| {
+        manual_pak(
+            scene,
+            vec![
+                ("assets/hero.gltf", quad_gltf(bin.len()).into_bytes()),
+                ("assets/hero.bin", bin.clone()),
+            ],
+        )
+    };
+    let perspective = SCENE.replace(
+        r#""projection":"orthographic","ortho_size":4.0,"#,
+        r#""projection":"perspective","fov_deg":60.0,"#,
+    );
+    let with_backend = |scene: &str, backend: &str| {
+        scene.replace(
+            r#"{"id":"hero","transform""#,
+            &format!(
+                r#"{{"id":"hero","extensions":{{"engine:render":{{"backend":"{backend}"}}}},"transform""#
+            ),
+        )
+    };
+    // cpu explícito = legado byte a byte.
+    let legacy =
+        run_pak(&pak_with(&perspective), 60, None).unwrap_or_else(|_| std::process::abort());
+    let cpu = run_pak(&pak_with(&with_backend(&perspective, "cpu")), 60, None)
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(legacy.frame_hash, cpu.frame_hash);
+    // Malformado reprova estruturado.
+    let invalid = with_backend(&perspective, "gpu");
+    assert_eq!(
+        run_pak(&pak_with(&invalid), 60, None)
+            .err()
+            .map(|e| e.code()),
+        Some("EXPORT_PLAYER_INVALID_RENDER_BACKEND")
+    );
+    // Vulkan sem vista perspectiva (cena ortográfica legada).
+    let ortho_vulkan = with_backend(SCENE, "vulkan-pbr");
+    #[cfg(not(feature = "vulkan"))]
+    assert_eq!(
+        run_pak(&pak_with(&ortho_vulkan), 60, None)
+            .err()
+            .map(|e| e.code()),
+        Some("EXPORT_PLAYER_VULKAN_NOT_COMPILED")
+    );
+    #[cfg(feature = "vulkan")]
+    assert_eq!(
+        run_pak(&pak_with(&ortho_vulkan), 60, None)
+            .err()
+            .map(|e| e.code()),
+        Some("EXPORT_PLAYER_VULKAN_REQUIRES_PERSPECTIVE")
+    );
+    // Vulkan perspectiva: sem feature reprova; com feature, prova
+    // gated no lavapipe (mesmo padrão dos testes de render).
+    let vulkan = with_backend(&perspective, "vulkan-pbr");
+    #[cfg(not(feature = "vulkan"))]
+    assert_eq!(
+        run_pak(&pak_with(&vulkan), 60, None)
+            .err()
+            .map(|e| e.code()),
+        Some("EXPORT_PLAYER_VULKAN_NOT_COMPILED")
+    );
+    #[cfg(feature = "vulkan")]
+    {
+        if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+            println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida");
+            return;
+        }
+        let first = run_pak(&pak_with(&vulkan), 60, None).unwrap_or_else(|_| std::process::abort());
+        let second =
+            run_pak(&pak_with(&vulkan), 60, None).unwrap_or_else(|_| std::process::abort());
+        assert_eq!(
+            first.frame_hash, second.frame_hash,
+            "determinismo no driver"
+        );
+        assert!(
+            first.warnings.iter().any(|w| w.contains("Vulkan PBR")),
+            "{:?}",
+            first.warnings
+        );
+        let frame =
+            engine_render::decode_png(&first.frame_png).unwrap_or_else(|_| std::process::abort());
+        let center = ((90 * 320) + 160) * 4;
+        assert!(
+            frame.pixels[center] > frame.pixels[center + 1],
+            "quad vermelho no centro via Vulkan"
+        );
+    }
+}
