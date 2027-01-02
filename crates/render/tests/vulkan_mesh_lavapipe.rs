@@ -305,6 +305,8 @@ fn textured_quad_asset(
             normal_texture: slot(2),
             occlusion_texture: slot(3),
             emissive_texture: slot(4),
+            emissive_strength: 1.0,
+            unlit: false,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -447,6 +449,56 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
     assert!(
         center_px[2] > center_px[0] && center_px[2] > 0,
         "halfway degenerado não apaga o centro: {center_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_unlit_e_emissive_strength_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-ext-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    // Unlit vermelho puro: sem iluminação, centro saturado em R.
+    let mut unlit = quad_asset([1.0, 0.0, 0.0, 1.0]);
+    unlit.materials[0].unlit = true;
+    let out = render_meshes_vulkan_pbr(
+        &[draw(&unlit, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let px = pixel(&out.frame, 32, 32)?;
+    assert_eq!(px, [255, 0, 0, 255], "unlit puro no Vulkan: {px:?}");
+    // Emissive strength: preto emissivo fraco vs strength 8.
+    let mut weak = quad_asset([0.0, 0.0, 0.0, 1.0]);
+    weak.materials[0].emissive_factor = [0.1, 0.0, 0.0];
+    let weak_out = render_meshes_vulkan_pbr(
+        &[draw(&weak, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut strong = weak.clone();
+    strong.materials[0].emissive_strength = 8.0;
+    let strong_out = render_meshes_vulkan_pbr(
+        &[draw(&strong, 0.0)],
+        view(),
+        &[],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    assert!(
+        pixel(&strong_out.frame, 32, 32)?[0] > pixel(&weak_out.frame, 32, 32)?[0] + 80,
+        "strength escala emissivo no Vulkan"
     );
     Ok(())
 }

@@ -26,12 +26,15 @@
 //! plano de transcodificação). Skinning e animação TRS são importados
 //! na fatia 12 da #155; morph targets e canal `weights` na fatia 14
 //! da #159. Câmeras na fatia 15 da #161 e luzes
-//! `KHR_lights_punctual` na fatia 16 da #163.
+//! `KHR_lights_punctual` na fatia 16 da #163. Materiais
+//! `KHR_materials_emissive_strength`/`KHR_materials_unlit` na
+//! fatia 20 da #171.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
 //! sparse e `extensionsRequired` não suportadas (exceto
-//! `KHR_lights_punctual`, suportada).
+//! `KHR_lights_punctual`, `KHR_materials_emissive_strength` e
+//! `KHR_materials_unlit`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,7 +53,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 10;
+pub const IMPORTER_VERSION: u32 = 11;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -225,6 +228,17 @@ pub struct PbrMaterial {
     pub occlusion_texture: Option<TextureRef>,
     /// Textura emissiva, se declarada.
     pub emissive_texture: Option<TextureRef>,
+    /// `KHR_materials_emissive_strength.emissiveStrength`
+    /// (default 1, finito >= 0): multiplica emissivo.
+    #[serde(default = "default_emissive_strength")]
+    pub emissive_strength: f32,
+    /// `KHR_materials_unlit`: sem iluminação (só base color).
+    #[serde(default)]
+    pub unlit: bool,
+}
+
+fn default_emissive_strength() -> f32 {
+    1.0
 }
 
 /// Morph target importado (`primitives[].targets[]`, fatia 14 da
@@ -2152,8 +2166,15 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
     if let Some(required) = as_array(document, "extensionsRequired") {
         for (index, extension) in required.iter().enumerate() {
-            // KHR_lights_punctual é suportada (fatia 16 da #163).
-            if extension.as_str() == Some("KHR_lights_punctual") {
+            // Suportadas: luzes (fatia 16) e materiais (fatia 20).
+            if matches!(
+                extension.as_str(),
+                Some(
+                    "KHR_lights_punctual"
+                        | "KHR_materials_emissive_strength"
+                        | "KHR_materials_unlit"
+                )
+            ) {
                 continue;
             }
             push_diag(
@@ -2524,6 +2545,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     }
 
     // materials: fatores em faixa e referências de textura.
+    let mut emissive_strength_used = false;
+    let mut unlit_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2575,6 +2598,94 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         "alphaMode fora de OPAQUE/MASK/BLEND".into(),
                         None,
                     );
+                }
+            }
+            // Extensões de material (fatia 20 da #171), fail-closed.
+            if let Some(extensions) = material.get("extensions") {
+                match extensions.as_object() {
+                    None => push_diag(
+                        &mut out,
+                        source_path,
+                        "ASSET_INVALID_MATERIAL",
+                        format!("{pointer}/extensions"),
+                        "extensions do material deve ser objeto".into(),
+                        None,
+                    ),
+                    Some(extensions) => {
+                        for (name, allowed) in [
+                            (
+                                "KHR_materials_emissive_strength",
+                                &["emissiveStrength", "extensions", "extras"][..],
+                            ),
+                            ("KHR_materials_unlit", &["extensions", "extras"][..]),
+                        ] {
+                            let Some(ext) = extensions.get(name) else {
+                                continue;
+                            };
+                            if name == "KHR_materials_emissive_strength" {
+                                emissive_strength_used = true;
+                            } else {
+                                unlit_used = true;
+                            }
+                            let ext_pointer = format!("{pointer}/extensions/{name}");
+                            match ext.as_object() {
+                                None => push_diag(
+                                    &mut out,
+                                    source_path,
+                                    "ASSET_INVALID_MATERIAL",
+                                    ext_pointer.clone(),
+                                    format!("{name} deve ser objeto"),
+                                    None,
+                                ),
+                                Some(object) => {
+                                    for key in object.keys() {
+                                        if !allowed.contains(&key.as_str()) {
+                                            push_diag(
+                                                &mut out,
+                                                source_path,
+                                                "ASSET_INVALID_MATERIAL",
+                                                format!("{ext_pointer}/{key}"),
+                                                format!("campo {name} desconhecido"),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    if object.get("extensions").is_some_and(|v| {
+                                        !v.as_object().is_some_and(|o| o.is_empty())
+                                    }) {
+                                        push_diag(
+                                            &mut out,
+                                            source_path,
+                                            "ASSET_INVALID_MATERIAL",
+                                            format!("{ext_pointer}/extensions"),
+                                            "extensions aninhadas não suportadas".into(),
+                                            None,
+                                        );
+                                    }
+                                    if name == "KHR_materials_emissive_strength" {
+                                        if let Some(strength) = object.get("emissiveStrength") {
+                                            let ok = strength.as_f64().is_some_and(|v| {
+                                                v.is_finite()
+                                                    && v >= 0.0
+                                                    && v <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/emissiveStrength"),
+                                                    "emissiveStrength deve ser finito e >= 0"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             for (slot, parent, prefix) in [
@@ -2630,6 +2741,34 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     }
                 }
             }
+        }
+    }
+
+    for (name, used) in [
+        ("KHR_materials_emissive_strength", emissive_strength_used),
+        ("KHR_materials_unlit", unlit_used),
+    ] {
+        let declared = as_array(document, "extensionsUsed")
+            .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
+        if used && !declared {
+            push_diag(
+                &mut out,
+                source_path,
+                "ASSET_INVALID_MATERIAL",
+                "/extensionsUsed".into(),
+                format!("{name} usada sem declaração em extensionsUsed"),
+                Some(format!("Declare \"{name}\" em extensionsUsed.")),
+            );
+        }
+        if declared && !used {
+            push_diag(
+                &mut out,
+                source_path,
+                "ASSET_INVALID_MATERIAL",
+                "/extensionsUsed".into(),
+                format!("{name} declarada sem uso no documento"),
+                Some("Remova a declaração ou use a extensão num material.".into()),
+            );
         }
     }
 
@@ -3570,6 +3709,16 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                 normal_texture: texture_ref(material.get("normalTexture"), Some("scale")),
                 occlusion_texture: texture_ref(material.get("occlusionTexture"), Some("strength")),
                 emissive_texture: texture_ref(material.get("emissiveTexture"), None),
+                emissive_strength: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_emissive_strength"))
+                    .and_then(|e| e.get("emissiveStrength"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.0, |v| v as f32),
+                unlit: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_unlit"))
+                    .is_some(),
             }
         })
         .collect()

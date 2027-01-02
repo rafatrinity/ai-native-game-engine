@@ -90,7 +90,15 @@ rede de autoria). O crate nunca toca disco ou rede.
   `Node::light`, `extensionsUsed` deve declarar o uso (e uso sem
   declaração ou declaração sem uso reprova) e
   `extensionsRequired` com `KHR_lights_punctual` passa a ser
-  suportado — outras extensões requeridas seguem reprovando.
+  suportado — outras extensões requeridas seguem reprovando. Materiais
+  na fatia 20 da #171 (`IMPORTER_VERSION` 11):
+  `KHR_materials_emissive_strength` (`emissiveStrength` finito
+  >= 0, default 1, multiplica emissivo) e `KHR_materials_unlit`
+  (sem iluminação: só base color), fail-closed com
+  `ASSET_INVALID_MATERIAL` e pointer exato, declaração em
+  `extensionsUsed` obrigatória nos dois sentidos e
+  `extensionsRequired` com as duas suportado; CPU e Vulkan PBR
+  com a mesma semântica.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo
