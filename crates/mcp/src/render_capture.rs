@@ -2585,6 +2585,16 @@ mod tests {
     }
 
     #[test]
+    fn scene_point_light_cast_shadow_warns() {
+        let fixture = Fixture::new();
+        write_quad_mesh(&fixture);
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"lamp","transform":{"position":[0.0,0.0,2.0]},"components":[{"type":"light","kind":"point","color":[1.0,1.0,1.0,1.0],"intensity":2.0,"cast_shadow":true}]},{"id":"hero","components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+        assert!(codes(&value).contains(&"RENDER_MESH_WARNING"), "{value}");
+    }
+
+    #[test]
     fn mesh_parent_light_and_containment_helpers() {
         let fixture = Fixture::new();
         write_quad_mesh(&fixture);
