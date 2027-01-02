@@ -50,6 +50,18 @@ pub const MAX_MESH_TRIANGLES: usize = 2_000_000;
 /// RGBA8 + depth `f64` acima disso reprova antes de alocar.
 pub const MAX_MESH_PIXELS: usize = 8_388_608;
 
+/// Resolução (quadrada) dos shadow maps CPU compartilhados com o
+/// caminho PBR por fragmento (fatia 18 da #167).
+pub const MESH_SHADOW_RESOLUTION: usize = 256;
+
+/// Teto de pixels de textura somados por cena PBR GPU (64 MiB em
+/// RGBA8): acima disso a preparação reprova antes de qualquer upload.
+pub const MAX_MESH_PBR_TEXTURE_PIXELS: u64 = 16_777_216;
+
+/// Maior dimensão de textura aceita no upload GPU (limite padrão de
+/// textura 2D do wgpu).
+pub const MAX_MESH_PBR_TEXTURE_DIMENSION: u32 = 8192;
+
 /// Vista de malha: ortográfica + pose da câmera. A orientação gira o
 /// mundo para o espaço da câmera (`R⁻¹·(p − posição)`); identidade =
 /// câmera em `+z` olhando `-z`, `x` direita, `y` cima. `view.center`
@@ -223,6 +235,20 @@ pub enum MeshRenderError {
         /// Contagem declarada.
         count: usize,
     },
+    /// Textura de material acima da dimensão máxima de upload GPU
+    /// (fatia 18 da #167).
+    InvalidTexture {
+        /// Largura declarada.
+        width: u32,
+        /// Altura declarada.
+        height: u32,
+    },
+    /// Pixels de textura somados acima de
+    /// [`MAX_MESH_PBR_TEXTURE_PIXELS`] (fatia 18 da #167).
+    TooManyTexturePixels {
+        /// Total de pixels declarado.
+        pixels: u64,
+    },
 }
 
 impl std::fmt::Display for MeshRenderError {
@@ -237,6 +263,12 @@ impl std::fmt::Display for MeshRenderError {
             }
             Self::TooManyTriangles { count } => {
                 write!(f, "mesh render: {count} triângulos acima do teto")
+            }
+            Self::InvalidTexture { width, height } => {
+                write!(f, "mesh render: textura {width}x{height} acima do teto GPU")
+            }
+            Self::TooManyTexturePixels { pixels } => {
+                write!(f, "mesh render: {pixels} pixels de textura acima do teto")
             }
         }
     }
@@ -1592,7 +1624,7 @@ struct ShadowMap {
     perspective: bool,
     tan_half: f64,
 }
-const SHADOW_RESOLUTION: usize = 256;
+const SHADOW_RESOLUTION: usize = MESH_SHADOW_RESOLUTION;
 impl ShadowMap {
     fn project(&self, point: V3) -> Option<([f64; 2], f64)> {
         let rel = sub(point, self.origin);
@@ -2778,6 +2810,351 @@ pub fn build_mesh_vertices_perspective(
         }
     }
     Ok((vertices, prepared.warnings, triangles))
+}
+
+/// Vértice cru da cena PBR GPU (fatia 18 da #167): o fragment shader
+/// sombreia por fragmento, então nada de cor pré-resolvida aqui.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshPbrVertex {
+    /// Posição NDC Vulkan `[x, y, depth]` (y invertido, depth [0,1]).
+    pub position_ndc: [f32; 3],
+    /// Posição em espaço de câmera (câmera na origem, olha `-z`).
+    pub camera_position: [f32; 3],
+    /// Normal em espaço de câmera (interpolada, renormalizada no shader).
+    pub normal: [f32; 3],
+    /// Tangente em espaço de câmera + handedness; xyz zero sem TANGENT.
+    pub tangent: [f32; 4],
+    /// UV0; zero sem TEXCOORD_0 (batch sem `use_textures` não amostra).
+    pub uv: [f32; 2],
+}
+
+/// Textura decodificada de um slot de material pronta para upload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshPbrTexture {
+    /// Imagem RGBA8 decodificada (linha 0 = topo).
+    pub image: DecodedImage,
+    /// Sampler glTF materializado (wrap/filtros).
+    pub sampler: Sampler,
+    /// `true` nos slots de cor (baseColor/emissive): upload sRGB,
+    /// conversão para linear na amostragem; dados amostram crus.
+    pub srgb: bool,
+}
+
+/// Material resolvido da cena PBR GPU: fatores + texturas por slot na
+/// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive]`.
+/// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
+/// emitido na resolução, sombreia só pelos fatores nesse slot).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshPbrMaterial {
+    /// Fator de cor base RGBA linear.
+    pub base_color_factor: [f32; 4],
+    /// Fator metálico.
+    pub metallic_factor: f32,
+    /// Fator de rugosidade.
+    pub roughness_factor: f32,
+    /// Fator emissivo RGB.
+    pub emissive_factor: [f32; 3],
+    /// Modo de alpha.
+    pub alpha_mode: AlphaMode,
+    /// Cutoff do modo mask (decisão por fragmento).
+    pub alpha_cutoff: f32,
+    /// Escala do normal map.
+    pub normal_scale: f32,
+    /// Força da oclusão.
+    pub occlusion_strength: f32,
+    /// Texturas por slot (ordem documentada acima).
+    pub textures: [Option<MeshPbrTexture>; 5],
+}
+
+/// Trecho contíguo de vértices com o mesmo material/flags, na ordem
+/// de emissão (opacos/mask primeiro, blend ordenado depois): desenhar
+/// os batches na ordem preserva depth/blend da resolução CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshPbrBatch {
+    /// Índice em [`MeshPbrScene::materials`].
+    pub material_index: usize,
+    /// Primeiro vértice do batch.
+    pub vertex_start: usize,
+    /// Quantidade de vértices (múltiplo de 3).
+    pub vertex_count: usize,
+    /// Material blend (sem escrever depth).
+    pub blended: bool,
+    /// Primitiva tinha UV0: slots de textura podem ser amostrados.
+    pub use_textures: bool,
+    /// Normal map aplicável (UV0 + TANGENT + slot normal presente).
+    pub use_normal_map: bool,
+}
+
+/// Luz resolvida em espaço de câmera para o fragment shader.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshPbrLight {
+    /// Tipo.
+    pub kind: MeshLightKind,
+    /// Posição em espaço de câmera (point/spot).
+    pub position: [f32; 3],
+    /// Direção de emissão em espaço de câmera (directional/spot).
+    pub direction: [f32; 3],
+    /// Radiância linear RGB (cor × intensidade).
+    pub radiance: [f32; 3],
+    /// Alcance (point/spot), se declarado.
+    pub range: Option<f32>,
+    /// Cosseno do semi-ângulo externo do cone (spot).
+    pub cos_outer: f32,
+    /// Cosseno do semi-ângulo interno do cone (spot).
+    pub cos_inner: f32,
+    /// Índice em [`MeshPbrScene::shadows`], se projeta sombra.
+    pub shadow_index: Option<usize>,
+}
+
+/// Shadow map CPU (256²) pronto para upload como textura de depth:
+/// mesma projeção/comparação do raster CPU (direcional ortográfico,
+/// depth = distância ao longo da emissão, menor vence; spot
+/// perspectivo pelo cone, depth = 1/t, maior vence).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshPbrShadow {
+    /// Eixo direito da projeção da luz (espaço de câmera).
+    pub right: [f32; 3],
+    /// Eixo cima da projeção da luz.
+    pub up: [f32; 3],
+    /// Direção de emissão normalizada.
+    pub forward: [f32; 3],
+    /// Origem da projeção (posição da luz no spot; zero no direcional).
+    pub origin: [f32; 3],
+    /// Canto mínimo do retângulo projetado.
+    pub min: [f32; 2],
+    /// Extensão do retângulo projetado.
+    pub extent: [f32; 2],
+    /// Bias da comparação de depth.
+    pub bias: f32,
+    /// `true` = spot perspectivo; `false` = direcional ortográfico.
+    pub perspective: bool,
+    /// Tangente do semi-ângulo do cone (spot).
+    pub tan_half: f32,
+    /// Depth por texel, `MESH_SHADOW_RESOLUTION²` entradas row-major.
+    pub depth: Vec<f32>,
+}
+
+/// Cena PBR GPU preparada (fatia 18 da #167): fronteira testável sem
+/// driver entre a resolução compartilhada CPU e o executor Vulkan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshPbrScene {
+    /// Vértices crus em ordem de emissão (opacos/mask, depois blend).
+    pub vertices: Vec<MeshPbrVertex>,
+    /// Materiais deduplicados referenciados pelos batches.
+    pub materials: Vec<MeshPbrMaterial>,
+    /// Batches contíguos na ordem de desenho.
+    pub batches: Vec<MeshPbrBatch>,
+    /// Luzes em espaço de câmera (fixa default sem luz declarada).
+    pub lights: Vec<MeshPbrLight>,
+    /// Shadow maps referenciados pelas luzes.
+    pub shadows: Vec<MeshPbrShadow>,
+    /// Warnings da resolução (slots não amostrados etc.).
+    pub warnings: Vec<String>,
+    /// Triângulos emitidos (mask incluso: o fragmento decide).
+    pub triangles: usize,
+}
+
+/// Prepara a cena PBR por fragmento da vista perspectiva a partir da
+/// mesma resolução do raster CPU (fatia 18 da #167): hierarquia/nós,
+/// morph, skinning/animação, culling/clipping near/far, materiais/
+/// texturas resolvidos, luzes e shadow maps CPU. Diferente de
+/// [`build_mesh_vertices_perspective`], nada é sombreado por vértice
+/// e mask não descarta triângulo — o fragment shader decide.
+///
+/// # Errors
+/// [`MeshRenderError`] em vista/draw/luz inválidos, teto de
+/// triângulos ou textura acima dos tetos GPU.
+pub fn build_mesh_pbr_scene_perspective(
+    draws: &[MeshDraw<'_>],
+    view: MeshPerspectiveView,
+    lights: &[MeshLight],
+) -> Result<MeshPbrScene, MeshRenderError> {
+    if !view.fov_deg.is_finite()
+        || view.fov_deg <= 0.0
+        || view.fov_deg >= 180.0
+        || !view.near.is_finite()
+        || view.near <= 0.0
+        || !view.far.is_finite()
+        || view.far <= view.near
+    {
+        return Err(MeshRenderError::InvalidView);
+    }
+    let tan_half_fov = (view.fov_deg.to_radians() / 2.0).tan();
+    let prepared = prepare_meshes(
+        draws,
+        view.width,
+        view.height,
+        Projection::Perspective {
+            tan_half_fov,
+            aspect_ratio: None,
+            near: view.near,
+            far: Some(view.far),
+        },
+        view.camera_position,
+        view.camera_rotation,
+        lights,
+    )?;
+    let aspect = f64::from(view.width) / f64::from(view.height);
+    let mut materials: Vec<MeshPbrMaterial> = Vec::new();
+    let mut material_ids: Vec<(usize, usize)> = Vec::new();
+    let mut texture_pixels: u64 = 0;
+    let mut vertices: Vec<MeshPbrVertex> = Vec::new();
+    let mut batches: Vec<MeshPbrBatch> = Vec::new();
+    let mut triangles = 0usize;
+    for (tris, blended) in [(&prepared.opaque, false), (&prepared.blended, true)] {
+        for tri in tris {
+            let resolved_ptr = Rc::as_ptr(&tri.material) as usize;
+            let material_index = match material_ids.iter().find(|(ptr, _)| *ptr == resolved_ptr) {
+                Some((_, index)) => *index,
+                None => {
+                    let material = pbr_material(&tri.material, &mut texture_pixels)?;
+                    materials.push(material);
+                    let index = materials.len() - 1;
+                    material_ids.push((resolved_ptr, index));
+                    index
+                }
+            };
+            let use_textures = tri.uvs.is_some();
+            let use_normal_map =
+                use_textures && tri.tangents.is_some() && tri.material.normal.is_some();
+            match batches.last_mut() {
+                Some(batch)
+                    if batch.material_index == material_index
+                        && batch.blended == blended
+                        && batch.use_textures == use_textures
+                        && batch.use_normal_map == use_normal_map
+                        && batch.vertex_start + batch.vertex_count == vertices.len() =>
+                {
+                    batch.vertex_count += 3;
+                }
+                _ => batches.push(MeshPbrBatch {
+                    material_index,
+                    vertex_start: vertices.len(),
+                    vertex_count: 3,
+                    blended,
+                    use_textures,
+                    use_normal_map,
+                }),
+            }
+            triangles += 1;
+            for (i, point) in tri.points.iter().enumerate() {
+                let d = -point[2];
+                let depth = view.far / (view.far - view.near) * (1.0 - view.near / d);
+                vertices.push(MeshPbrVertex {
+                    position_ndc: [
+                        (point[0] / (d * tan_half_fov * aspect)) as f32,
+                        (-point[1] / (d * tan_half_fov)) as f32,
+                        depth.clamp(0.0, 1.0) as f32,
+                    ],
+                    camera_position: point.map(|v| v as f32),
+                    normal: tri.normals[i].map(|v| v as f32),
+                    tangent: tri
+                        .tangents
+                        .map_or([0.0, 0.0, 0.0, 1.0], |t| t[i].map(|v| v as f32)),
+                    uv: tri.uvs.map_or([0.0, 0.0], |uvs| uvs[i].map(|v| v as f32)),
+                });
+            }
+        }
+    }
+    let mut shadows: Vec<MeshPbrShadow> = Vec::new();
+    let mut pbr_lights: Vec<MeshPbrLight> = Vec::new();
+    for light in &prepared.resolved_lights {
+        let shadow_index = light.shadow.as_ref().map(|shadow| {
+            shadows.push(MeshPbrShadow {
+                right: shadow.right.map(|v| v as f32),
+                up: shadow.up.map(|v| v as f32),
+                forward: shadow.forward.map(|v| v as f32),
+                origin: shadow.origin.map(|v| v as f32),
+                min: shadow.min.map(|v| v as f32),
+                extent: shadow.extent.map(|v| v as f32),
+                bias: shadow.bias as f32,
+                perspective: shadow.perspective,
+                tan_half: shadow.tan_half as f32,
+                depth: shadow.depth.iter().map(|v| *v as f32).collect(),
+            });
+            shadows.len() - 1
+        });
+        pbr_lights.push(MeshPbrLight {
+            kind: light.kind,
+            position: light.position.map(|v| v as f32),
+            direction: light.direction.map(|v| v as f32),
+            radiance: light.radiance.map(|v| v as f32),
+            range: light.range.map(|v| v as f32),
+            cos_outer: light.cos_outer as f32,
+            cos_inner: light.cos_inner as f32,
+            shadow_index,
+        });
+    }
+    Ok(MeshPbrScene {
+        vertices,
+        materials,
+        batches,
+        lights: pbr_lights,
+        shadows,
+        warnings: prepared.warnings,
+        triangles,
+    })
+}
+
+/// Converte o material resolvido CPU para o material GPU, somando os
+/// pixels de textura ao orçamento da cena (tetos GPU fail-closed).
+fn pbr_material(
+    resolved: &ResolvedMaterial,
+    texture_pixels: &mut u64,
+) -> Result<MeshPbrMaterial, MeshRenderError> {
+    let mut slot =
+        |sampled: &Sampled, srgb: bool| -> Result<Option<MeshPbrTexture>, MeshRenderError> {
+            match sampled {
+                None => Ok(None),
+                Some((image, sampler)) => {
+                    if image.width > MAX_MESH_PBR_TEXTURE_DIMENSION
+                        || image.height > MAX_MESH_PBR_TEXTURE_DIMENSION
+                    {
+                        return Err(MeshRenderError::InvalidTexture {
+                            width: image.width,
+                            height: image.height,
+                        });
+                    }
+                    *texture_pixels = texture_pixels
+                        .saturating_add(u64::from(image.width) * u64::from(image.height));
+                    if *texture_pixels > MAX_MESH_PBR_TEXTURE_PIXELS {
+                        return Err(MeshRenderError::TooManyTexturePixels {
+                            pixels: *texture_pixels,
+                        });
+                    }
+                    Ok(Some(MeshPbrTexture {
+                        image: (**image).clone(),
+                        sampler: *sampler,
+                        srgb,
+                    }))
+                }
+            }
+        };
+    let normal_sampled: Sampled = resolved
+        .normal
+        .as_ref()
+        .map(|(image, sampler, _)| (Rc::clone(image), *sampler));
+    let occlusion_sampled: Sampled = resolved
+        .occlusion
+        .as_ref()
+        .map(|(image, sampler, _)| (Rc::clone(image), *sampler));
+    Ok(MeshPbrMaterial {
+        base_color_factor: resolved.material.base_color_factor,
+        metallic_factor: resolved.material.metallic_factor,
+        roughness_factor: resolved.material.roughness_factor,
+        emissive_factor: resolved.material.emissive_factor,
+        alpha_mode: resolved.material.alpha_mode,
+        alpha_cutoff: resolved.material.alpha_cutoff,
+        normal_scale: resolved.normal.as_ref().map_or(1.0, |(_, _, s)| *s),
+        occlusion_strength: resolved.occlusion.as_ref().map_or(1.0, |(_, _, s)| *s),
+        textures: [
+            slot(&resolved.base_color, true)?,
+            slot(&resolved.metallic_roughness, false)?,
+            slot(&normal_sampled, false)?,
+            slot(&occlusion_sampled, false)?,
+            slot(&resolved.emissive, true)?,
+        ],
+    })
 }
 
 fn render_meshes(

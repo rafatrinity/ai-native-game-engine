@@ -1,16 +1,19 @@
-//! Fatia 17 da #165: malhas glTF importadas no Vulkan lavapipe —
+//! Fatia 17 da #165 e fatia 18 da #167 (PBR por fragmento): malhas glTF importadas no Vulkan lavapipe —
 //! resolução compartilhada com o raster CPU, depth test e
 //! determinismo no mesmo driver. Prova gated por
 //! `VULKAN_LAVAPIPE_REQUIRED=1` (padrão dos demais testes lavapipe);
 //! fronteira de vértices e erros estruturados rodam sem driver.
 #![cfg(feature = "vulkan")]
 
-use engine_artifact::ArtifactToolchain;
-use engine_assets::{GltfImporter, ImportedAsset};
-use engine_render::vulkan::{compile_graph_shaders, VulkanError};
+use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
+use engine_assets::{
+    AlphaMode, DecodedImage, FilterMode, GltfImporter, ImportedAsset, Mesh, PbrMaterial, Primitive,
+    Sampler, Texture, TextureImage, TextureRef, WrapMode,
+};
+use engine_render::vulkan::{compile_graph_shaders, compile_mesh_pbr_shaders, VulkanError};
 use engine_render::{
-    build_mesh_vertices_perspective, render_meshes_vulkan, MeshDraw, MeshPerspectiveView,
-    BACKGROUND_RGBA,
+    build_mesh_vertices_perspective, render_meshes_vulkan, render_meshes_vulkan_pbr, MeshDraw,
+    MeshLight, MeshLightKind, MeshPerspectiveView, BACKGROUND_RGBA,
 };
 use engine_scene::Transform;
 
@@ -217,5 +220,195 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
         blended_px[1] < blended_px[0],
         "canal verde deve permanecer ausente: {blended_px:?}"
     );
+    Ok(())
+}
+
+/// Quad direto (sem importer) com UV/tangentes e os cinco slots de
+/// textura: baseColor 2×1 (vermelho|azul, alpha parametrizado),
+/// metallicRoughness, normal flat, occlusion branca e emissive preta.
+fn textured_quad_asset(alpha_mode: AlphaMode, left_alpha: u8) -> ImportedAsset {
+    let texture = |width: u32, pixels: Vec<u8>| Texture {
+        sampler: Sampler {
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+        },
+        image: TextureImage::Decoded(DecodedImage {
+            width,
+            height: 1,
+            pixels,
+        }),
+    };
+    let slot = |texture: usize| {
+        Some(TextureRef {
+            texture,
+            tex_coord: 0,
+            scale: None,
+            strength: None,
+        })
+    };
+    ImportedAsset {
+        content_hash: "sha256:00".into(),
+        provenance: ArtifactProvenance::new(ArtifactIdentity {
+            source: ArtifactInputFile {
+                path: "assets/quad.gltf".into(),
+                sha256: format!("sha256:{}", "0".repeat(64)),
+            },
+            includes: vec![],
+            defines: Default::default(),
+            toolchain: ArtifactToolchain {
+                name: "test".into(),
+                version: "0".into(),
+                checksum: format!("sha256:{}", "a".repeat(64)),
+            },
+            target: "test".into(),
+            options: Default::default(),
+            dependencies: vec![],
+        })
+        .unwrap_or_else(|_| std::process::abort()),
+        dependencies: vec![],
+        meshes: vec![Mesh {
+            name: None,
+            primitives: vec![Primitive {
+                positions: vec![
+                    [-0.5, -0.5, 0.0],
+                    [0.5, -0.5, 0.0],
+                    [0.5, 0.5, 0.0],
+                    [-0.5, 0.5, 0.0],
+                ],
+                normals: Some(vec![[0.0, 0.0, 1.0]; 4]),
+                tex_coords: Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+                tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: Some(0),
+                joints: None,
+                weights: None,
+                morph_targets: vec![],
+            }],
+            morph_weights: vec![],
+        }],
+        materials: vec![PbrMaterial {
+            name: None,
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 0.9,
+            emissive_factor: [1.0, 1.0, 1.0],
+            alpha_mode,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            base_color_texture: slot(0),
+            metallic_roughness_texture: slot(1),
+            normal_texture: slot(2),
+            occlusion_texture: slot(3),
+            emissive_texture: slot(4),
+        }],
+        ktx2_textures: vec![],
+        textures: vec![
+            texture(2, vec![255, 0, 0, left_alpha, 0, 0, 255, 255]),
+            texture(1, vec![0, 255, 0, 255]),
+            texture(1, vec![128, 128, 255, 255]),
+            texture(1, vec![255, 255, 255, 255]),
+            texture(1, vec![0, 0, 0, 255]),
+        ],
+        nodes: vec![],
+        scene_roots: vec![],
+        skins: vec![],
+        animations: vec![],
+        cameras: vec![],
+        lights: vec![],
+    }
+}
+
+fn pixel(frame: &engine_render::Rgba8Frame, x: usize, y: usize) -> [u8; 4] {
+    let i = ((y * 64) + x) * 4;
+    frame.pixels[i..i + 4]
+        .try_into()
+        .unwrap_or_else(|_| std::process::abort())
+}
+
+#[test]
+fn pbr_erros_antes_do_driver() {
+    let asset = textured_quad_asset(AlphaMode::Opaque, 255);
+    let bad_spirv =
+        render_meshes_vulkan_pbr(&[draw(&asset, 0.0)], view(), &[], &[1, 2, 3], &[0; 4]);
+    assert!(matches!(bad_spirv, Err(VulkanError::InvalidSpirv { .. })));
+    let spirv = [0x03, 0x02, 0x23, 0x07];
+    let mut bad_view = view();
+    bad_view.near = 0.0;
+    let invalid = render_meshes_vulkan_pbr(&[draw(&asset, 0.0)], bad_view, &[], &spirv, &spirv);
+    assert!(matches!(invalid, Err(VulkanError::InvalidMesh(_))));
+    let mut huge = view();
+    huge.height = 8192;
+    let invalid = render_meshes_vulkan_pbr(&[draw(&asset, 0.0)], huge, &[], &spirv, &spirv);
+    assert!(matches!(
+        invalid,
+        Err(VulkanError::InvalidDimensions { .. })
+    ));
+}
+
+#[test]
+fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let work =
+        std::env::temp_dir().join(format!("engine-render-vulkan-pbr-{}", std::process::id()));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    let shadow_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: true,
+    };
+
+    // Textura amostrada por fragmento: mesmo quad, metade esquerda
+    // vermelha e direita azul (por vértice seria uma cor só).
+    let opaque = textured_quad_asset(AlphaMode::Opaque, 255);
+    let draws = [draw(&opaque, 0.0)];
+    let first = render_meshes_vulkan_pbr(
+        &draws,
+        view(),
+        &[shadow_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let second = render_meshes_vulkan_pbr(
+        &draws,
+        view(),
+        &[shadow_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    assert_eq!(first.frame, second.frame, "determinismo no mesmo driver");
+    assert_eq!(first.triangles_drawn, 2);
+    let left = pixel(&first.frame, 26, 32);
+    let right = pixel(&first.frame, 38, 32);
+    assert!(left[0] > left[2], "esquerda vermelha da textura: {left:?}");
+    assert!(right[2] > right[0], "direita azul da textura: {right:?}");
+    assert_eq!(&first.frame.pixels[0..4], &BACKGROUND_RGBA);
+
+    // Mask decide por fragmento: metade transparente vira fundo, a
+    // outra metade do mesmo quad continua visível.
+    let masked = textured_quad_asset(AlphaMode::Mask, 0);
+    let masked_draws = [draw(&masked, 0.0)];
+    let cut = render_meshes_vulkan_pbr(
+        &masked_draws,
+        view(),
+        &[shadow_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    assert_eq!(pixel(&cut.frame, 26, 32), BACKGROUND_RGBA, "mask recortou");
+    let kept = pixel(&cut.frame, 38, 32);
+    assert!(kept[2] > kept[0], "mask manteve o azul: {kept:?}");
     Ok(())
 }

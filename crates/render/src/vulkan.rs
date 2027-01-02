@@ -45,9 +45,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use engine_assets::{AlphaMode, FilterMode, WrapMode};
+
 use crate::mesh::{
-    build_mesh_vertices_perspective, MeshDraw, MeshLight, MeshPerspectiveView, MeshRender,
-    MeshVertex,
+    build_mesh_pbr_scene_perspective, build_mesh_vertices_perspective, MeshDraw, MeshLight,
+    MeshLightKind, MeshPbrMaterial, MeshPbrScene, MeshPerspectiveView, MeshRender, MeshVertex,
 };
 use crate::raster::{
     OrthoView, SnapshotBody, SnapshotBodyKind, BACKGROUND_RGBA, DYNAMIC_RGBA, STATIC_RGBA,
@@ -2413,6 +2415,870 @@ fn render_meshes_with_device(
         pass.draw(0..opaque, 0..1);
         pass.set_pipeline(&blend_pipeline);
         pass.draw(opaque..total, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let pixels = readback_buffer(device, &staging, width, height, 4)?;
+    Ok(Rgba8Frame {
+        width,
+        height,
+        pixels,
+    })
+}
+
+// ---- Fatia 18 da #167: PBR por fragmento no Vulkan lavapipe ----
+
+/// Fonte Slang vertex do PBR por fragmento: posição NDC (location 0),
+/// posição em espaço de câmera (1), normal (2), tangente+handedness
+/// (3) e UV0 (4); varyings nas mesmas locations semânticas.
+pub const MESH_PBR_VERTEX_SLANG: &str = r##"struct VSIn { float3 pos : POSITION; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
+struct VSOut { float4 pos : SV_Position; float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
+[shader("vertex")]
+VSOut main(VSIn input)
+{
+    VSOut output;
+    output.pos = float4(input.pos, 1.0);
+    output.cameraPos = input.cameraPos;
+    output.normal = input.normal;
+    output.tangent = input.tangent;
+    output.uv = input.uv;
+    return output;
+}
+"##;
+
+/// Fonte Slang fragment do PBR por fragmento (fatia 18 da #167):
+/// replica o contrato do `shade` CPU por fragmento — fatores ×
+/// texturas por slot (sRGB só baseColor/emissive via formato da
+/// textura), normal map, ambiente+emissivo, luzes
+/// directional/point/spot com atenuação/cone, GGX simplificado,
+/// sombras amostrando o shadow map CPU (storage buffer 256² por
+/// camada, leitura por texel), mask com `discard` por fragmento e
+/// codificação gama do
+/// frame CPU. Bindings num único descriptor set (regra do pipeline
+/// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
+/// 4 material, 5–14 texturas/samplers dos cinco slots.
+pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
+struct Light {
+    float4 positionKind;
+    float4 directionRange;
+    float4 radianceCosOuter;
+    float4 cosInnerShadow;
+};
+struct Shadow {
+    float4 rightBias;
+    float4 upPerspective;
+    float4 forwardTanHalf;
+    float4 originPad;
+    float4 minExtent;
+};
+struct Material {
+    float4 baseColor;
+    float4 emissiveMetallic;
+    float4 roughnessCutoffNormalScaleOcclusion;
+    float4 slotFlags;
+    float4 modeFlags;
+};
+[[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
+[[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
+[[vk::binding(2, 0)]] StructuredBuffer<Shadow> shadows;
+[[vk::binding(3, 0)]] StructuredBuffer<float> shadowMaps;
+[[vk::binding(4, 0)]] ConstantBuffer<Material> material;
+[[vk::binding(5, 0)]] Texture2D<float4> baseColorTex;
+[[vk::binding(6, 0)]] SamplerState baseColorSampler;
+[[vk::binding(7, 0)]] Texture2D<float4> metallicRoughnessTex;
+[[vk::binding(8, 0)]] SamplerState metallicRoughnessSampler;
+[[vk::binding(9, 0)]] Texture2D<float4> normalTex;
+[[vk::binding(10, 0)]] SamplerState normalSampler;
+[[vk::binding(11, 0)]] Texture2D<float4> occlusionTex;
+[[vk::binding(12, 0)]] SamplerState occlusionSampler;
+[[vk::binding(13, 0)]] Texture2D<float4> emissiveTex;
+[[vk::binding(14, 0)]] SamplerState emissiveSampler;
+
+struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
+
+bool shadowOccluded(int shadowIndex, float3 fragment)
+{
+    Shadow shadow = shadows[shadowIndex];
+    float3 rel = fragment - shadow.originPad.xyz;
+    float t = dot(rel, shadow.forwardTanHalf.xyz);
+    float2 uv;
+    float depth;
+    if (shadow.upPerspective.w > 0.5) {
+        if (t <= 1e-9) { return false; }
+        uv = float2(dot(rel, shadow.rightBias.xyz), dot(rel, shadow.upPerspective.xyz))
+            / (t * shadow.forwardTanHalf.w);
+        depth = 1.0 / t;
+    } else {
+        uv = float2(dot(rel, shadow.rightBias.xyz), dot(rel, shadow.upPerspective.xyz));
+        depth = t;
+    }
+    float2 texel = floor((uv - shadow.minExtent.xy) / shadow.minExtent.zw * 256.0);
+    if (texel.x < 0.0 || texel.x >= 256.0 || texel.y < 0.0 || texel.y >= 256.0) {
+        return false;
+    }
+    float stored = shadowMaps[shadowIndex * 65536 + int(texel.y) * 256 + int(texel.x)];
+    if (shadow.upPerspective.w > 0.5) {
+        return stored == stored && abs(stored) <= 3.4028234e38
+            && depth < stored - shadow.rightBias.w * stored;
+    }
+    return stored == stored && abs(stored) <= 3.4028234e38
+        && depth > stored + shadow.rightBias.w;
+}
+
+[shader("fragment")]
+float4 main(FSIn input) : SV_Target
+{
+    bool useTextures = material.modeFlags.y > 0.5;
+    float3 albedo = clamp(material.baseColor.rgb, 0.0, 1.0);
+    float alpha = clamp(material.baseColor.a, 0.0, 1.0);
+    float metallic = clamp(material.emissiveMetallic.w, 0.0, 1.0);
+    float roughness = clamp(material.roughnessCutoffNormalScaleOcclusion.x, 0.0, 1.0);
+    float3 emissive = max(material.emissiveMetallic.rgb, 0.0);
+    float occlusion = 1.0;
+    if (useTextures && material.slotFlags.x > 0.5) {
+        float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
+        albedo *= texel.rgb;
+        alpha *= texel.a;
+    }
+    if (material.modeFlags.x > 0.5 && material.modeFlags.x < 1.5
+        && alpha < material.roughnessCutoffNormalScaleOcclusion.y) {
+        discard;
+    }
+    if (useTextures && material.slotFlags.y > 0.5) {
+        float4 texel = metallicRoughnessTex.Sample(metallicRoughnessSampler, input.uv);
+        roughness *= texel.g;
+        metallic *= texel.b;
+    }
+    if (useTextures && material.slotFlags.w > 0.5) {
+        float4 texel = emissiveTex.Sample(emissiveSampler, input.uv);
+        emissive *= texel.rgb;
+    }
+    if (useTextures && material.slotFlags.z > 0.5) {
+        // slotFlags.z is occlusion presence; normal presence is modeFlags.z
+        float4 texel = occlusionTex.Sample(occlusionSampler, input.uv);
+        float strength = clamp(material.roughnessCutoffNormalScaleOcclusion.w, 0.0, 1.0);
+        occlusion = 1.0 - strength + strength * texel.r;
+    }
+    roughness = clamp(roughness, 0.05, 1.0);
+    float3 n = normalize(input.normal);
+    if (material.modeFlags.z > 0.5) {
+        float4 texel = normalTex.Sample(normalSampler, input.uv);
+        float scaleFactor = material.roughnessCutoffNormalScaleOcclusion.z;
+        float3 tangentSpace = float3(
+            (texel.r * 2.0 - 1.0) * scaleFactor,
+            (texel.g * 2.0 - 1.0) * scaleFactor,
+            texel.b * 2.0 - 1.0);
+        float3 tRaw = input.tangent.xyz;
+        float3 t = tRaw - n * dot(n, tRaw);
+        if (dot(t, t) > 0.0) {
+            t = normalize(t);
+            float handedness = input.tangent.w < 0.0 ? -1.0 : 1.0;
+            float3 b = cross(n, t) * handedness;
+            float3 perturbed = t * tangentSpace.x + b * tangentSpace.y + n * tangentSpace.z;
+            if (dot(perturbed, perturbed) > 0.0) {
+                n = normalize(perturbed);
+            }
+        }
+    }
+    float3 view = normalize(-input.cameraPos);
+    float nDotV = max(dot(n, view), 0.0);
+    float r2 = roughness * roughness;
+    float a2 = r2 * r2;
+    float3 rgb = albedo * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive;
+    // Sem `continue` aninhado no loop: a forma com desvios travava o
+    // llvmpipe (observado localmente); flags/fatores clampados dão a
+    // mesma matemática do `shade` CPU.
+    int lightCount = min(int(sceneParams.counts.x), 64);
+    for (int i = 0; i < lightCount; i++) {
+        Light light = lights[i];
+        int shadowIndex = int(light.cosInnerShadow.y);
+        bool active = !(shadowIndex >= 0
+            && shadowIndex < int(sceneParams.counts.y)
+            && shadowOccluded(shadowIndex, input.cameraPos));
+        float kind = light.positionKind.w;
+        float3 toLight = -light.directionRange.xyz;
+        float attenuation = 1.0;
+        if (kind > 0.5) {
+            float3 delta = light.positionKind.xyz - input.cameraPos;
+            float d2 = dot(delta, delta);
+            float d = sqrt(max(d2, 1e-12));
+            float3 dir = delta / d;
+            attenuation = 1.0 / (1.0 + d2);
+            if (d2 <= 0.0) {
+                active = false;
+            }
+            float range = light.directionRange.w;
+            if (range > 0.0) {
+                float dr = d / range;
+                float x = clamp(1.0 - dr * dr, 0.0, 1.0);
+                attenuation *= x * x;
+            }
+            if (kind > 1.5) {
+                float cosang = dot(-dir, light.directionRange.xyz);
+                float f = clamp(
+                    (cosang - light.radianceCosOuter.w)
+                        / (light.cosInnerShadow.x - light.radianceCosOuter.w),
+                    0.0, 1.0);
+                attenuation *= f * f;
+            }
+            toLight = dir;
+        }
+        float nDotL = max(dot(n, toLight), 0.0);
+        if (active && nDotL > 0.0) {
+            float3 halfVec = normalize(toLight + view);
+            float nDotH = max(dot(n, halfVec), 0.0);
+            float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+            float distribution = a2 / (3.141592653589793 * denom * denom);
+            float3 f0 = 0.04 + (albedo - 0.04) * metallic;
+            float omv = 1.0 - nDotV;
+            float omv2 = omv * omv;
+            float3 fresnel = f0 + (1.0 - f0) * (omv2 * omv2 * omv);
+            float3 specular = distribution * fresnel * nDotL
+                / (4.0 * max(nDotV, 0.001) + 0.001);
+            float3 diffuse = albedo * (1.0 - metallic) * nDotL;
+            rgb += (diffuse + specular) * light.radianceCosOuter.rgb * attenuation;
+        }
+    }
+    float3 encoded = pow(clamp(rgb, 0.0, 1.0), 1.0 / 2.2);
+    float outAlpha = material.modeFlags.x > 1.5 ? clamp(alpha, 0.0, 1.0) : 1.0;
+    return float4(encoded, outAlpha);
+}
+"##;
+
+/// Compila os shaders PBR por fragmento pelo Slang pinado.
+///
+/// # Errors
+/// [`VulkanError::ShaderCompile`].
+pub fn compile_mesh_pbr_shaders(work_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), VulkanError> {
+    let vertex = engine_shaders::compile(MESH_PBR_VERTEX_SLANG, "main", "vertex", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    let fragment = engine_shaders::compile(MESH_PBR_FRAGMENT_SLANG, "main", "fragment", work_dir)
+        .map_err(|e| VulkanError::ShaderCompile(e.to_string()))?;
+    Ok((vertex.spirv, fragment.spirv))
+}
+
+/// Renderiza malhas glTF com PBR **por fragmento** offscreen via
+/// Vulkan lavapipe (fatia 18 da #167), devolvendo o mesmo
+/// [`MeshRender`] do raster CPU. A geometria/materiais/luzes/sombras
+/// vêm da cena preparada compartilhada
+/// ([`build_mesh_pbr_scene_perspective`]); texturas são amostradas no
+/// shader com UV interpolado, mask recorta por fragmento e o
+/// sombreamento replica o contrato do `shade` CPU. Não promete
+/// igualdade byte a byte com o frame CPU — mesma entrada no mesmo
+/// driver, sim. O caminho por vértice ([`render_meshes_vulkan`]) e o
+/// raster CPU seguem intactos.
+///
+/// # Errors
+/// [`VulkanError`] estruturado: dimensões acima dos tetos Vulkan,
+/// malha/vista/luz/textura inválida ([`VulkanError::InvalidMesh`],
+/// antes do driver), SPIR-V inválido, adapter fallback
+/// ausente/divergente, device recusado, validação wgpu ou readback
+/// falho. Nenhum frame parcial e nenhum fallback silencioso.
+pub fn render_meshes_vulkan_pbr(
+    draws: &[MeshDraw<'_>],
+    view: MeshPerspectiveView,
+    lights: &[MeshLight],
+    vertex_spirv: &[u8],
+    fragment_spirv: &[u8],
+) -> Result<MeshRender, VulkanError> {
+    if view.width == 0
+        || view.height == 0
+        || view.width > MAX_VULKAN_DIMENSION
+        || view.height > MAX_VULKAN_DIMENSION
+        || u64::from(view.width) * u64::from(view.height) > MAX_VULKAN_PIXELS
+    {
+        return Err(VulkanError::InvalidDimensions {
+            width: view.width,
+            height: view.height,
+        });
+    }
+    let vertex_words = spirv_words(vertex_spirv, "vertex")?;
+    let fragment_words = spirv_words(fragment_spirv, "fragment")?;
+    let scene = build_mesh_pbr_scene_perspective(draws, view, lights)
+        .map_err(|e| VulkanError::InvalidMesh(e.to_string()))?;
+    let triangles = scene.triangles;
+    let warnings = scene.warnings.clone();
+    let frame = run_with_device(|device, queue| {
+        render_meshes_pbr_with_device(
+            device,
+            queue,
+            view.width,
+            view.height,
+            &scene,
+            vertex_words,
+            fragment_words,
+        )
+    })?;
+    Ok(MeshRender {
+        frame,
+        triangles_drawn: triangles,
+        warnings,
+    })
+}
+
+const MESH_PBR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 12,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 24,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 36,
+        shader_location: 3,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 52,
+        shader_location: 4,
+    },
+];
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn gpu_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    bytes: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: u64::try_from(bytes.len().max(16)).unwrap_or(u64::MAX),
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !bytes.is_empty() {
+        queue.write_buffer(&buffer, 0, bytes);
+    }
+    buffer
+}
+
+fn pbr_sampler(device: &wgpu::Device, sampler: engine_assets::Sampler) -> wgpu::Sampler {
+    let filter = |mode: FilterMode| match mode {
+        FilterMode::Nearest => wgpu::FilterMode::Nearest,
+        FilterMode::Linear => wgpu::FilterMode::Linear,
+    };
+    let wrap = |mode: WrapMode| match mode {
+        WrapMode::Repeat => wgpu::AddressMode::Repeat,
+        WrapMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+        WrapMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("pbr sampler"),
+        address_mode_u: wrap(sampler.wrap_s),
+        address_mode_v: wrap(sampler.wrap_t),
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: filter(sampler.mag_filter),
+        min_filter: filter(sampler.min_filter),
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
+/// Upload de uma textura de slot (ou dummy 1×1 branco no slot ausente,
+/// nunca amostrado por causa das flags do material).
+fn pbr_texture_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    material: &MeshPbrMaterial,
+    slot: usize,
+) -> (wgpu::TextureView, wgpu::Sampler) {
+    let srgb = matches!(slot, 0 | 4);
+    let format = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let dummy = [255u8, 255, 255, 255];
+    let (width, height, pixels, sampler) = match &material.textures[slot] {
+        Some(texture) => (
+            texture.image.width,
+            texture.image.height,
+            texture.image.pixels.as_slice(),
+            texture.sampler,
+        ),
+        None => (1, 1, dummy.as_slice(), Default::default()),
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pbr slot texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    (
+        texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        pbr_sampler(device, sampler),
+    )
+}
+
+/// Executor Vulkan do PBR por fragmento: um descriptor set (cena +
+/// material), bind group por batch, pipelines opaco/blend com o
+/// mesmo depth/blend da fatia 17, readback da cor.
+#[allow(clippy::too_many_lines)]
+fn render_meshes_pbr_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    scene: &MeshPbrScene,
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+) -> Result<Rgba8Frame, VulkanError> {
+    let vertex_module = shader_module(device, vertex_words, "vertex")?;
+    let fragment_module = shader_module(device, fragment_words, "fragment")?;
+
+    // Cena: contagens, luzes, parâmetros e depth dos shadow maps.
+    let scene_params = gpu_buffer(
+        device,
+        queue,
+        "pbr scene params",
+        &f32_bytes(&[
+            scene.lights.len() as f32,
+            scene.shadows.len() as f32,
+            0.0,
+            0.0,
+        ]),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let mut light_values: Vec<f32> = Vec::new();
+    for light in &scene.lights {
+        let kind = match light.kind {
+            MeshLightKind::Directional => 0.0,
+            MeshLightKind::Point => 1.0,
+            MeshLightKind::Spot => 2.0,
+        };
+        light_values.extend_from_slice(&light.position);
+        light_values.push(kind);
+        light_values.extend_from_slice(&light.direction);
+        light_values.push(light.range.unwrap_or(-1.0));
+        light_values.extend_from_slice(&light.radiance);
+        light_values.push(light.cos_outer);
+        light_values.push(light.cos_inner);
+        light_values.push(light.shadow_index.map_or(-1.0, |i| i as f32));
+        light_values.extend_from_slice(&[0.0, 0.0]);
+    }
+    if light_values.is_empty() {
+        light_values = vec![0.0; 16];
+    }
+    let lights_buffer = gpu_buffer(
+        device,
+        queue,
+        "pbr lights",
+        &f32_bytes(&light_values),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let mut shadow_values: Vec<f32> = Vec::new();
+    for shadow in &scene.shadows {
+        shadow_values.extend_from_slice(&shadow.right);
+        shadow_values.push(shadow.bias);
+        shadow_values.extend_from_slice(&shadow.up);
+        shadow_values.push(if shadow.perspective { 1.0 } else { 0.0 });
+        shadow_values.extend_from_slice(&shadow.forward);
+        shadow_values.push(shadow.tan_half);
+        shadow_values.extend_from_slice(&shadow.origin);
+        shadow_values.push(0.0);
+        shadow_values.extend_from_slice(&shadow.min);
+        shadow_values.extend_from_slice(&shadow.extent);
+    }
+    if shadow_values.is_empty() {
+        shadow_values = vec![0.0; 20];
+    }
+    let shadows_buffer = gpu_buffer(
+        device,
+        queue,
+        "pbr shadow params",
+        &f32_bytes(&shadow_values),
+        wgpu::BufferUsages::STORAGE,
+    );
+    // Depth dos shadow maps concatenado por camada (256² f32 cada);
+    // storage buffer em vez de texture array porque o frontend SPIR-V
+    // do Naga não aceita `Load` em `Texture2DArray<float>` do Slang.
+    let mut shadow_depths: Vec<f32> = Vec::new();
+    for shadow in &scene.shadows {
+        shadow_depths.extend_from_slice(&shadow.depth);
+    }
+    if shadow_depths.is_empty() {
+        shadow_depths = vec![0.0];
+    }
+    let shadow_depths_buffer = gpu_buffer(
+        device,
+        queue,
+        "pbr shadow depths",
+        &f32_bytes(&shadow_depths),
+        wgpu::BufferUsages::STORAGE,
+    );
+
+    // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
+    // 4 material, 5–14 textura+sampler dos cinco slots.
+    let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let texture_entry = |binding: u32,
+                         sample_type: wgpu::TextureSampleType,
+                         view_dimension: wgpu::TextureViewDimension| {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        }
+    };
+    let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    };
+    let mut layout_entries = vec![
+        uniform_entry(0),
+        storage_entry(1),
+        storage_entry(2),
+        storage_entry(3),
+        uniform_entry(4),
+    ];
+    for slot in 0..5u32 {
+        layout_entries.push(texture_entry(
+            5 + slot * 2,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D2,
+        ));
+        layout_entries.push(sampler_entry(6 + slot * 2));
+    }
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("pbr bind layout"),
+        entries: &layout_entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("pbr pipeline layout"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        immediate_size: 0,
+    });
+
+    // Texturas por material (upload uma vez); bind group por batch
+    // porque as flags use_textures/use_normal_map são do batch.
+    let material_textures: Vec<Vec<(wgpu::TextureView, wgpu::Sampler)>> = scene
+        .materials
+        .iter()
+        .map(|material| {
+            (0..5)
+                .map(|slot| pbr_texture_view(device, queue, material, slot))
+                .collect()
+        })
+        .collect();
+    let mut material_buffers: Vec<wgpu::Buffer> = Vec::new();
+    let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+    for batch in &scene.batches {
+        let material = &scene.materials[batch.material_index];
+        let alpha_mode = match material.alpha_mode {
+            AlphaMode::Opaque => 0.0,
+            AlphaMode::Mask => 1.0,
+            AlphaMode::Blend => 2.0,
+        };
+        let slot_flag = |slot: usize| {
+            if batch.use_textures && material.textures[slot].is_some() {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        // slotFlags: x baseColor, y metallicRoughness, z occlusion,
+        // w emissive (normal entra via modeFlags.z = use_normal_map).
+        let material_values = [
+            material.base_color_factor[0],
+            material.base_color_factor[1],
+            material.base_color_factor[2],
+            material.base_color_factor[3],
+            material.emissive_factor[0],
+            material.emissive_factor[1],
+            material.emissive_factor[2],
+            material.metallic_factor,
+            material.roughness_factor,
+            material.alpha_cutoff,
+            material.normal_scale,
+            material.occlusion_strength,
+            slot_flag(0),
+            slot_flag(1),
+            slot_flag(3),
+            slot_flag(4),
+            alpha_mode,
+            if batch.use_textures { 1.0 } else { 0.0 },
+            if batch.use_normal_map { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        let material_buffer = gpu_buffer(
+            device,
+            queue,
+            "pbr material",
+            &f32_bytes(&material_values),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let textures = &material_textures[batch.material_index];
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: scene_params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: lights_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: shadows_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: shadow_depths_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: material_buffer.as_entire_binding(),
+            },
+        ];
+        for (slot, (view, sampler)) in textures.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5 + slot as u32 * 2,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 6 + slot as u32 * 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+        bind_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pbr bind group"),
+            layout: &bind_layout,
+            entries: &entries,
+        }));
+        material_buffers.push(material_buffer);
+    }
+
+    let vertex_layouts = [Some(wgpu::VertexBufferLayout {
+        array_stride: 60,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &MESH_PBR_VERTEX_ATTRIBUTES,
+    })];
+    let pipeline = |label: &'static str, blend: Option<wgpu::BlendState>, depth_write: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vertex_module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &vertex_layouts,
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment_module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let opaque_pipeline = pipeline("engine-render vulkan pbr opacas", None, true);
+    let blend_pipeline = pipeline(
+        "engine-render vulkan pbr blend",
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        false,
+    );
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = |label: &'static str, format: wgpu::TextureFormat| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let color_texture = texture("pbr color", wgpu::TextureFormat::Rgba8Unorm);
+    let depth_texture = texture("pbr depth", wgpu::TextureFormat::Depth32Float);
+    let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut vertex_values: Vec<f32> = Vec::with_capacity(scene.vertices.len() * 15);
+    for vertex in &scene.vertices {
+        vertex_values.extend_from_slice(&vertex.position_ndc);
+        vertex_values.extend_from_slice(&vertex.camera_position);
+        vertex_values.extend_from_slice(&vertex.normal);
+        vertex_values.extend_from_slice(&vertex.tangent);
+        vertex_values.extend_from_slice(&vertex.uv);
+    }
+    let vertex_buffer = gpu_buffer(
+        device,
+        queue,
+        "pbr vertices",
+        &f32_bytes(&vertex_values),
+        wgpu::BufferUsages::VERTEX,
+    );
+    let padded_row = padded_bytes_per_row(width);
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pbr staging"),
+        size: u64::from(padded_row) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let background = rgba_f32(BACKGROUND_RGBA);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("pbr encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pbr pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(background[0]),
+                        g: f64::from(background[1]),
+                        b: f64::from(background[2]),
+                        a: f64::from(background[3]),
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        for (batch, bind_group) in scene.batches.iter().zip(&bind_groups) {
+            pass.set_pipeline(if batch.blended {
+                &blend_pipeline
+            } else {
+                &opaque_pipeline
+            });
+            pass.set_bind_group(0, bind_group, &[]);
+            let start = u32::try_from(batch.vertex_start).unwrap_or(u32::MAX);
+            let end = u32::try_from(batch.vertex_start + batch.vertex_count).unwrap_or(u32::MAX);
+            pass.draw(start..end, 0..1);
+        }
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
