@@ -141,7 +141,34 @@ rede de autoria). O crate nunca toca disco ou rede.
   BTDF de forma declarada por luz de trás (wrap) tingida por
   baseColor e atenuada pelo volume Beer-Lambert
   `exp(-thickness·(-ln(attenuationColor)/attenuationDistance))`
-  por canal; transmission 0 é o legado.
+  por canal; transmission 0 é o legado. Anisotropy/iridescence
+  na fatia 25 da #181 (`IMPORTER_VERSION` 16):
+  `KHR_materials_anisotropy` (`anisotropyStrength` [0,1] default
+  0, `anisotropyRotation` finito em radianos default 0,
+  `anisotropyTexture` linear RG direção tangente `*2-1` e B força
+  multiplicando strength) e `KHR_materials_iridescence`
+  (`iridescenceFactor` [0,1] default 0, `iridescenceTexture`
+  canal R linear, `iridescenceIor` finito >= 1 default 1.3,
+  `iridescenceThicknessMinimum`/`Maximum` finitos >= 0 defaults
+  100/400 nm com `maximum >= minimum` fail-closed declarado,
+  `iridescenceThicknessTexture` canal G linear interpolando
+  mínimo..máximo; sem textura vale o máximo), exclusão com
+  unlit/specular-glossiness, declaração nos dois sentidos e
+  `extensionsRequired` suportado; CPU/Vulkan calculam GGX
+  anisotrópico declarado (`alphaT = alpha·(1+strength)`,
+  `alphaB = alpha·(1-0.9·strength)`, `alpha = roughness²`;
+  tangente geométrica ortogonalizada ou frame derivado declarado
+  do eixo menos alinhado à normal; direção da textura rotacionada
+  por `anisotropyRotation`) e thin-film Fresnel aproximado
+  declarado (interferência por espessura/IOR/ângulo, lambda RGB
+  650/550/450 nm, tingindo o F0 especular dielétrico misturado
+  por factor; IOR efetivo clampado a [1,10] e espessura efetiva
+  a 10000 nm por estabilidade numérica f32, declarado);
+  strength/factor 0 é o legado byte a byte. Slots
+  GPU do PBR por fragmento sobem de 14 para 17 (bindings 5–38),
+  acima do default wgpu/WebGPU de 16 sampled textures/samplers
+  por stage: o limite é pedido explicitamente ao adapter e
+  adapter insuficiente reprova estruturado, sem fallback.
 - Tetos defensivos: fonte ≤ 64 MiB, dependências resolvidas (buffers +
   imagens) ≤ 256 MiB cobrados incrementalmente durante a resolução, sem
   nenhuma alocação acima do orçamento restante — buffer cujo

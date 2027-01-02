@@ -1194,7 +1194,7 @@ pub fn render_graph_vulkan_with_passes(
     let vertex_words = spirv_words(vertex_spirv, "vertex")?;
     let fragment_words = spirv_words(fragment_spirv, "fragment")?;
     let vertices = build_graph_vertices(bodies, view, basis);
-    run_with_device(|device, queue| {
+    run_with_device(16, |device, queue| {
         render_graph_with_device(
             device,
             queue,
@@ -1207,15 +1207,39 @@ pub fn render_graph_vulkan_with_passes(
     })
 }
 
-/// Device lavapipe + error scopes, compartilhado pelos dois caminhos.
+/// Device lavapipe + error scopes, compartilhado pelos caminhos.
+/// `sampled_textures` é o número de slots textura+sampler do fragment
+/// shader do caminho: o default wgpu/WebGPU é 16 por stage e o PBR
+/// por fragmento usa 17 slots (fatia 25 da #181), então o limite é
+/// pedido explicitamente ao adapter — adapter abaixo do pedido
+/// reprova estruturado ([`VulkanError::DeviceRequest`]), nunca
+/// fallback silencioso para menos slots.
 fn run_with_device<T>(
+    sampled_textures: u32,
     f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> Result<T, VulkanError>,
 ) -> Result<T, VulkanError> {
     let (_instance, adapter) = request_fallback_adapter()?;
+    let adapter_limits = adapter.limits();
+    if adapter_limits.max_sampled_textures_per_shader_stage < sampled_textures
+        || adapter_limits.max_samplers_per_shader_stage < sampled_textures
+    {
+        return Err(VulkanError::DeviceRequest(format!(
+            "adapter suporta {}/{} sampled textures/samplers por stage, caminho exige {sampled_textures}",
+            adapter_limits.max_sampled_textures_per_shader_stage,
+            adapter_limits.max_samplers_per_shader_stage
+        )));
+    }
+    let mut required_limits = wgpu::Limits::default();
+    required_limits.max_sampled_textures_per_shader_stage = required_limits
+        .max_sampled_textures_per_shader_stage
+        .max(sampled_textures);
+    required_limits.max_samplers_per_shader_stage = required_limits
+        .max_samplers_per_shader_stage
+        .max(sampled_textures);
     let device_descriptor = wgpu::DeviceDescriptor {
         label: Some("engine-render vulkan lavapipe"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_limits,
         ..Default::default()
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
@@ -1829,7 +1853,7 @@ pub fn render_debug_graph_vulkan_with_passes(
     let ordered_passes = plan_debug_graph_execution(passes)?;
     let vertex_words = spirv_words(vertex_spirv, "vertex")?;
     let fragment_words = spirv_words(fragment_spirv, "fragment")?;
-    run_with_device(|device, queue| {
+    run_with_device(16, |device, queue| {
         render_debug_graph_with_device(
             device,
             queue,
@@ -2233,7 +2257,7 @@ pub fn render_meshes_vulkan(
     let fragment_words = spirv_words(fragment_spirv, "fragment")?;
     let (vertices, warnings, triangles) = build_mesh_vertices_perspective(draws, view, lights)
         .map_err(|e| VulkanError::InvalidMesh(e.to_string()))?;
-    let frame = run_with_device(|device, queue| {
+    let frame = run_with_device(16, |device, queue| {
         render_meshes_with_device(
             device,
             queue,
@@ -2475,7 +2499,7 @@ VSOut main(VSIn input)
 /// codificação gama do
 /// frame CPU. Bindings num único descriptor set (regra do pipeline
 /// Slang): 0 cena, 1 luzes, 2 parâmetros de sombra, 3 shadow maps,
-/// 4 material, 5–32 texturas/samplers dos catorze slots.
+/// 4 material, 5–38 texturas/samplers dos dezessete slots.
 pub const MESH_PBR_FRAGMENT_SLANG: &str = r##"struct SceneParams { float4 counts; };
 struct Light {
     float4 positionKind;
@@ -2504,6 +2528,9 @@ struct Material {
     float4 slotFlags3;
     float4 transmissionParams;
     float4 attenuationSigma;
+    float4 slotFlags4;
+    float4 anisotropyParams;
+    float4 iridescenceParams;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<SceneParams> sceneParams;
 [[vk::binding(1, 0)]] StructuredBuffer<Light> lights;
@@ -2538,6 +2565,12 @@ struct Material {
 [[vk::binding(30, 0)]] SamplerState transmissionSampler;
 [[vk::binding(31, 0)]] Texture2D<float4> thicknessTex;
 [[vk::binding(32, 0)]] SamplerState thicknessSampler;
+[[vk::binding(33, 0)]] Texture2D<float4> anisotropyTex;
+[[vk::binding(34, 0)]] SamplerState anisotropySampler;
+[[vk::binding(35, 0)]] Texture2D<float4> iridescenceTex;
+[[vk::binding(36, 0)]] SamplerState iridescenceSampler;
+[[vk::binding(37, 0)]] Texture2D<float4> iridescenceThicknessTex;
+[[vk::binding(38, 0)]] SamplerState iridescenceThicknessSampler;
 
 struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD1; };
 
@@ -2592,6 +2625,14 @@ float4 main(FSIn input) : SV_Target
     float sheenRoughness = clamp(material.sheenColor.w, 0.0, 1.0);
     float transmission = clamp(material.transmissionParams.x, 0.0, 1.0);
     float thickness = max(material.transmissionParams.y, 0.0);
+    // anisotropyParams: strength, sin(rotation), cos(rotation),
+    // iridescenceFactor (sin/cos precomputados no CPU: rotacao
+    // finita arbitraria nao vira NaN no f32). iridescenceParams:
+    // iridescenceIor, thicknessMinimum, thicknessMaximum, pad.
+    float anisotropyStrength = clamp(material.anisotropyParams.x, 0.0, 1.0);
+    float2 anisotropyDirection = float2(1.0, 0.0);
+    float iridescenceFactor = clamp(material.anisotropyParams.w, 0.0, 1.0);
+    float iridescenceThickness = max(material.iridescenceParams.z, 0.0);
     if (useTextures && material.slotFlags.x > 0.5) {
         float4 texel = baseColorTex.Sample(baseColorSampler, input.uv);
         albedo *= texel.rgb;
@@ -2647,6 +2688,22 @@ float4 main(FSIn input) : SV_Target
     if (useTextures && material.slotFlags3.w > 0.5) {
         float4 texel = thicknessTex.Sample(thicknessSampler, input.uv);
         thickness *= texel.g;
+    }
+    if (useTextures && material.slotFlags4.x > 0.5) {
+        float4 texel = anisotropyTex.Sample(anisotropySampler, input.uv);
+        anisotropyStrength *= texel.b;
+        anisotropyDirection = texel.rg * 2.0 - 1.0;
+    }
+    if (useTextures && material.slotFlags4.y > 0.5) {
+        float4 texel = iridescenceTex.Sample(iridescenceSampler, input.uv);
+        iridescenceFactor *= texel.r;
+    }
+    if (useTextures && material.slotFlags4.z > 0.5) {
+        float4 texel = iridescenceThicknessTex.Sample(
+            iridescenceThicknessSampler, input.uv);
+        float minimum = max(material.iridescenceParams.y, 0.0);
+        iridescenceThickness = minimum
+            + (iridescenceThickness - minimum) * clamp(texel.g, 0.0, 1.0);
     }
     if (useTextures && material.slotFlags.z > 0.5) {
         // slotFlags.z is occlusion presence; normal presence is modeFlags.z
@@ -2707,6 +2764,25 @@ float4 main(FSIn input) : SV_Target
     float ratio = (ior - 1.0) / (ior + 1.0);
     float3 dielectricF0 = min(ratio * ratio * specularColor, 1.0)
         * specularFactor;
+    // KHR_materials_iridescence: thin-film Fresnel aproximado
+    // declarado, mesma semantica do CPU (lambda RGB 650/550/450 nm,
+    // fase 4*pi*ior*espessura*cos_t/lambda, cos_t por Snell).
+    // Factor 0 = F0 legado exato.
+    if (iridescenceFactor > 0.0) {
+        // Clamps declarados identicos ao CPU: IOR [1,10], espessura
+        // efetiva ate 10000 nm.
+        float filmIor = clamp(material.iridescenceParams.x, 1.0, 10.0);
+        float filmThickness = min(iridescenceThickness, 10000.0);
+        float sin2T = (1.0 - nDotV * nDotV) / (filmIor * filmIor);
+        float cosT = sqrt(max(1.0 - sin2T, 0.0));
+        float filmRatio = (filmIor - 1.0) / (filmIor + 1.0);
+        float filmScale = min(4.0 * filmRatio * filmRatio, 1.0) * specularFactor;
+        float3 delta = 4.0 * 3.141592653589793 * filmIor
+            * filmThickness * cosT / float3(650.0, 550.0, 450.0);
+        float3 filmF0 = 0.5 * (1.0 - cos(delta)) * filmScale;
+        dielectricF0 = dielectricF0
+            + (filmF0 - dielectricF0) * iridescenceFactor;
+    }
     float omv = 1.0 - nDotV;
     float omv2 = omv * omv;
     float omv5 = omv2 * omv2 * omv;
@@ -2737,6 +2813,40 @@ float4 main(FSIn input) : SV_Target
     // do CPU: difuso substituido, BTDF de tras aproximado e
     // atenuacao Beer-Lambert exp(-thickness * sigma) por canal
     // (sigma precomputado no uniform; espessura zero => 1).
+    // KHR_materials_anisotropy: GGX anisotropico, mesma semantica
+    // declarada do CPU (alphaT = alpha*(1+strength),
+    // alphaB = alpha*(1-0.9*strength); frame tangente geometrico
+    // ortogonalizado ou derivado do eixo menos alinhado; direcao
+    // da textura rotacionada por anisotropyRotation).
+    float anisotropyAlpha = roughness * roughness;
+    float alphaT = anisotropyAlpha * (1.0 + anisotropyStrength);
+    float alphaB = anisotropyAlpha * (1.0 - 0.9 * anisotropyStrength);
+    float3 anisoT0;
+    float3 anisoB0;
+    float3 tangentRaw = input.tangent.xyz
+        - n * dot(n, input.tangent.xyz);
+    if (dot(tangentRaw, tangentRaw) > 0.0) {
+        anisoT0 = normalize(tangentRaw);
+        float handedness = input.tangent.w < 0.0 ? -1.0 : 1.0;
+        anisoB0 = cross(n, anisoT0) * handedness;
+    } else {
+        float3 axis = abs(n.y) < 0.9
+            ? float3(0.0, 1.0, 0.0)
+            : float3(1.0, 0.0, 0.0);
+        anisoT0 = normalize(cross(axis, n));
+        anisoB0 = cross(n, anisoT0);
+    }
+    float dirLen = length(anisotropyDirection);
+    float2 anisoDir = dirLen > 1e-6
+        ? anisotropyDirection / dirLen
+        : float2(1.0, 0.0);
+    float sinR = material.anisotropyParams.y;
+    float cosR = material.anisotropyParams.z;
+    float2 rotated = float2(
+        anisoDir.x * cosR - anisoDir.y * sinR,
+        anisoDir.x * sinR + anisoDir.y * cosR);
+    float3 anisoT = anisoT0 * rotated.x + anisoB0 * rotated.y;
+    float3 anisoB = anisoT0 * -rotated.y + anisoB0 * rotated.x;
     float transmittedWeight = transmission * (1.0 - metallic);
     float3 volumeAttenuation = thickness <= 0.0
         ? float3(1.0, 1.0, 1.0)
@@ -2786,8 +2896,19 @@ float4 main(FSIn input) : SV_Target
                 ? normalize(halfSum)
                 : view;
             float nDotH = max(dot(n, halfVec), 0.0);
-            float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
-            float distribution = a2 / (3.141592653589793 * denom * denom);
+            float distribution;
+            if (anisotropyStrength > 0.0) {
+                float tDotH = dot(anisoT, halfVec) / alphaT;
+                float bDotH = dot(anisoB, halfVec) / alphaB;
+                float denom = tDotH * tDotH + bDotH * bDotH
+                    + nDotH * nDotH;
+                distribution = 1.0 / (3.141592653589793 * alphaT
+                    * alphaB * denom * denom);
+            } else {
+                float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+                distribution = a2
+                    / (3.141592653589793 * denom * denom);
+            }
             float3 f0 = dielectricF0 + (albedo - dielectricF0) * metallic;
             float f90 = specularFactor + (1.0 - specularFactor) * metallic;
             float3 fresnel = f0 + (f90 - f0) * omv5;
@@ -2894,7 +3015,8 @@ pub fn render_meshes_vulkan_pbr(
     validate_pbr_shadow_inputs(&scene)?;
     let triangles = scene.triangles;
     let warnings = scene.warnings.clone();
-    let frame = run_with_device(|device, queue| {
+    // 17 slots textura+sampler (bindings 5-38) > default wgpu 16.
+    let frame = run_with_device(17, |device, queue| {
         render_meshes_pbr_with_device(
             device,
             queue,
@@ -3160,7 +3282,7 @@ fn pbr_scene_buffers(
 
 fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
-    // 4 material, 5–32 textura+sampler dos catorze slots.
+    // 4 material, 5–38 textura+sampler dos dezessete slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3208,7 +3330,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
         storage_entry(3),
         uniform_entry(4),
     ];
-    for slot in 0..14u32 {
+    for slot in 0..17u32 {
         layout_entries.push(texture_entry(
             5 + slot * 2,
             wgpu::TextureSampleType::Float { filterable: true },
@@ -3230,7 +3352,7 @@ fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Pipel
 }
 
 /// Uniform do material+batch (fatores, flags de slot e de modo).
-fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 52] {
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 64] {
     // Sigma Beer-Lambert por canal: -ln(attenuationColor) /
     // attenuationDistance; distância infinita ou cor branca => 0,
     // cor zero com distância finita => infinito (shader limita o
@@ -3316,6 +3438,20 @@ fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrB
         sigma[0],
         sigma[1],
         sigma[2],
+        0.0,
+        slot_flag(14),
+        slot_flag(15),
+        slot_flag(16),
+        0.0,
+        material.anisotropy_strength,
+        // sin/cos da rotação pré-computados em f64: rotação finita
+        // arbitrária não vira NaN no sin/cos f32 do shader.
+        f64::from(material.anisotropy_rotation).sin() as f32,
+        f64::from(material.anisotropy_rotation).cos() as f32,
+        material.iridescence_factor,
+        material.iridescence_ior,
+        material.iridescence_thickness_minimum,
+        material.iridescence_thickness_maximum,
         0.0,
     ]
 }
@@ -3534,7 +3670,7 @@ fn render_meshes_pbr_with_device(
         .materials
         .iter()
         .map(|material| {
-            (0..14)
+            (0..17)
                 .map(|slot| pbr_texture_view(device, queue, material, slot))
                 .collect()
         })

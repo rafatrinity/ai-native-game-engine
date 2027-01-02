@@ -17,6 +17,15 @@ use engine_render::{
 };
 use engine_scene::Transform;
 
+/// Serializa os testes gated deste arquivo: criação paralela de
+/// devices lavapipe segfaulta no llvmpipe do CI (flake SIGSEGV
+/// conhecido, agravado a cada fatia com mais renders PBR). As
+/// asserções não mudam; só um teste usa o driver por vez.
+fn lavapipe_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -180,6 +189,7 @@ fn malha_gltf_no_lavapipe_oclusao_e_determinismo() -> Result<(), Box<dyn std::er
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work =
         std::env::temp_dir().join(format!("engine-render-vulkan-mesh-{}", std::process::id()));
     std::fs::create_dir_all(&work)?;
@@ -327,6 +337,15 @@ fn textured_quad_asset(
             thickness_texture: None,
             attenuation_distance: None,
             attenuation_color: [1.0, 1.0, 1.0],
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
+            anisotropy_texture: None,
+            iridescence_factor: 0.0,
+            iridescence_texture: None,
+            iridescence_ior: 1.3,
+            iridescence_thickness_minimum: 100.0,
+            iridescence_thickness_maximum: 400.0,
+            iridescence_thickness_texture: None,
         }],
         ktx2_textures: vec![],
         textures: vec![
@@ -382,6 +401,7 @@ fn pbr_por_fragmento_no_lavapipe_textura_mask_e_determinismo(
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work =
         std::env::temp_dir().join(format!("engine-render-vulkan-pbr-{}", std::process::id()));
     std::fs::create_dir_all(&work)?;
@@ -479,6 +499,7 @@ fn pbr_unlit_e_emissive_strength_no_lavapipe() -> Result<(), Box<dyn std::error:
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-pbr-ext-{}",
         std::process::id()
@@ -529,6 +550,7 @@ fn pbr_ior_specular_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-pbr-ior-specular-{}",
         std::process::id()
@@ -571,6 +593,7 @@ fn pbr_clearcoat_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-pbr-clearcoat-{}",
         std::process::id()
@@ -626,6 +649,7 @@ fn pbr_sheen_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-pbr-sheen-{}",
         std::process::id()
@@ -666,6 +690,7 @@ fn pbr_transmission_volume_no_lavapipe() -> Result<(), Box<dyn std::error::Error
         println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
         return Ok(());
     }
+    let _guard = lavapipe_guard();
     let work = std::env::temp_dir().join(format!(
         "engine-render-vulkan-pbr-transmission-{}",
         std::process::id()
@@ -725,6 +750,94 @@ fn pbr_transmission_volume_no_lavapipe() -> Result<(), Box<dyn std::error::Error
     assert!(
         volume_px[0] > volume_px[1] + 20,
         "volume atenua verde/azul no Vulkan: {volume_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pbr_anisotropy_iridescence_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("VULKAN_LAVAPIPE_REQUIRED").as_deref() != Ok("1") {
+        println!("VULKAN_LAVAPIPE_REQUIRED != 1: prova lavapipe não exigida neste ambiente");
+        return Ok(());
+    }
+    let _guard = lavapipe_guard();
+    let work = std::env::temp_dir().join(format!(
+        "engine-render-vulkan-pbr-anisotropy-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&work)?;
+    let (vertex_spirv, fragment_spirv) = compile_mesh_pbr_shaders(&work)?;
+    // Albedo preto: só especular. Luz lateral desloca o half em +X;
+    // anisotropia (frame derivado, quad sem tangente) alonga o GGX.
+    // Também prova os 17 slots textura+sampler (bindings 5-38)
+    // acima do default wgpu de 16 por stage.
+    let side_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        direction: [-0.6, 0.0, -0.8],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let mut legacy_asset = quad_asset([0.0, 0.0, 0.0, 1.0]);
+    legacy_asset.materials[0].roughness_factor = 0.35;
+    let legacy = render_meshes_vulkan_pbr(
+        &[draw(&legacy_asset, 0.0)],
+        view(),
+        &[side_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let mut aniso_asset = legacy_asset.clone();
+    aniso_asset.materials[0].anisotropy_strength = 1.0;
+    let stretched = render_meshes_vulkan_pbr(
+        &[draw(&aniso_asset, 0.0)],
+        view(),
+        &[side_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let legacy_px = pixel(&legacy.frame, 32, 32)?;
+    let stretched_px = pixel(&stretched.frame, 32, 32)?;
+    assert!(
+        stretched_px[0] > legacy_px[0] + 20,
+        "anisotropia alonga o highlight no Vulkan: {stretched_px:?} vs {legacy_px:?}"
+    );
+    aniso_asset.materials[0].anisotropy_rotation = std::f32::consts::FRAC_PI_2;
+    let rotated = render_meshes_vulkan_pbr(
+        &[draw(&aniso_asset, 0.0)],
+        view(),
+        &[side_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let rotated_px = pixel(&rotated.frame, 32, 32)?;
+    assert!(
+        stretched_px[0] > rotated_px[0] + 20,
+        "rotação gira o eixo anisotrópico no Vulkan: {rotated_px:?} vs {stretched_px:?}"
+    );
+    // Iridescência: filme de 400 nm tinge o F0 (R alto, G baixo).
+    let front_light = MeshLight {
+        direction: [0.0, 0.0, -1.0],
+        ..side_light
+    };
+    let mut film_asset = legacy_asset.clone();
+    film_asset.materials[0].roughness_factor = 0.5;
+    film_asset.materials[0].iridescence_factor = 1.0;
+    let tinted = render_meshes_vulkan_pbr(
+        &[draw(&film_asset, 0.0)],
+        view(),
+        &[front_light],
+        &vertex_spirv,
+        &fragment_spirv,
+    )?;
+    let tinted_px = pixel(&tinted.frame, 32, 32)?;
+    assert!(
+        tinted_px[0] > tinted_px[1] + 20,
+        "thin-film tinge o F0 no Vulkan: {tinted_px:?}"
     );
     Ok(())
 }

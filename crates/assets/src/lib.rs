@@ -30,9 +30,10 @@
 //! `KHR_materials_emissive_strength`/`KHR_materials_unlit` na
 //! fatia 20 da #171, `KHR_materials_ior`/`KHR_materials_specular`
 //! na fatia 21 da #173, `KHR_materials_clearcoat` na fatia 22
-//! da #175, `KHR_materials_sheen` na fatia 23 da #177 e
+//! da #175, `KHR_materials_sheen` na fatia 23 da #177,
 //! `KHR_materials_transmission`/`KHR_materials_volume` na
-//! fatia 24 da #179.
+//! fatia 24 da #179 e `KHR_materials_anisotropy`/
+//! `KHR_materials_iridescence` na fatia 25 da #181.
 //!
 //! Fora do escopo (explícito, nunca silencioso): decodificação Basis
 //! em si, morph de UV/cor, primitivas não triangulares, accessors
@@ -40,8 +41,9 @@
 //! `KHR_lights_punctual`, `KHR_materials_emissive_strength`,
 //! `KHR_materials_unlit`, `KHR_materials_ior`,
 //! `KHR_materials_specular`, `KHR_materials_clearcoat`,
-//! `KHR_materials_sheen`, `KHR_materials_transmission` e
-//! `KHR_materials_volume`, suportadas).
+//! `KHR_materials_sheen`, `KHR_materials_transmission`,
+//! `KHR_materials_volume`, `KHR_materials_anisotropy` e
+//! `KHR_materials_iridescence`, suportadas).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,7 +62,7 @@ pub use ktx2::Ktx2Texture;
 /// Versão do importador materializada nas opções da identidade (#49):
 /// mudar a semântica da importação exige incrementar, para o cache nunca
 /// entregar resultado de uma semântica antiga sob a mesma chave.
-pub const IMPORTER_VERSION: u32 = 15;
+pub const IMPORTER_VERSION: u32 = 16;
 /// Teto de morph targets por primitiva (fatia 14 da #159): acima dele
 /// a importação reprova com `ASSET_LIMIT_EXCEEDED`, nunca trunca.
 pub const MAX_MORPH_TARGETS: usize = 64;
@@ -310,6 +312,42 @@ pub struct PbrMaterial {
     /// default branco, [0,1] por canal).
     #[serde(default = "default_attenuation_color")]
     pub attenuation_color: [f32; 3],
+    /// `KHR_materials_anisotropy.anisotropyStrength`
+    /// (default 0, [0,1]): força do GGX anisotrópico.
+    #[serde(default)]
+    pub anisotropy_strength: f32,
+    /// `KHR_materials_anisotropy.anisotropyRotation`
+    /// (default 0, finito, radianos no plano tangente).
+    #[serde(default)]
+    pub anisotropy_rotation: f32,
+    /// Textura de anisotropia (linear: RG direção tangente
+    /// `*2-1`, B força multiplicando strength), se declarada.
+    #[serde(default)]
+    pub anisotropy_texture: Option<TextureRef>,
+    /// `KHR_materials_iridescence.iridescenceFactor`
+    /// (default 0, [0,1]): mistura do thin-film no F0 dielétrico.
+    #[serde(default)]
+    pub iridescence_factor: f32,
+    /// Textura de iridescência (canal R linear), se declarada.
+    #[serde(default)]
+    pub iridescence_texture: Option<TextureRef>,
+    /// `KHR_materials_iridescence.iridescenceIor`
+    /// (default 1.3, finito >= 1).
+    #[serde(default = "default_iridescence_ior")]
+    pub iridescence_ior: f32,
+    /// `KHR_materials_iridescence.iridescenceThicknessMinimum`
+    /// (default 100, finito >= 0, nanômetros).
+    #[serde(default = "default_iridescence_thickness_minimum")]
+    pub iridescence_thickness_minimum: f32,
+    /// `KHR_materials_iridescence.iridescenceThicknessMaximum`
+    /// (default 400, finito >= 0 e >= mínimo, nanômetros; sem
+    /// textura de espessura é o valor usado).
+    #[serde(default = "default_iridescence_thickness_maximum")]
+    pub iridescence_thickness_maximum: f32,
+    /// Textura de espessura do filme (canal G linear interpola
+    /// mínimo..máximo), se declarada.
+    #[serde(default)]
+    pub iridescence_thickness_texture: Option<TextureRef>,
 }
 
 fn default_emissive_strength() -> f32 {
@@ -330,6 +368,18 @@ fn default_specular_color_factor() -> [f32; 3] {
 
 fn default_attenuation_color() -> [f32; 3] {
     [1.0, 1.0, 1.0]
+}
+
+fn default_iridescence_ior() -> f32 {
+    1.3
+}
+
+fn default_iridescence_thickness_minimum() -> f32 {
+    100.0
+}
+
+fn default_iridescence_thickness_maximum() -> f32 {
+    400.0
 }
 
 /// Morph target importado (`primitives[].targets[]`, fatia 14 da
@@ -2270,6 +2320,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                         | "KHR_materials_sheen"
                         | "KHR_materials_transmission"
                         | "KHR_materials_volume"
+                        | "KHR_materials_anisotropy"
+                        | "KHR_materials_iridescence"
                 )
             ) {
                 continue;
@@ -2650,6 +2702,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
     let mut sheen_used = false;
     let mut transmission_used = false;
     let mut volume_used = false;
+    let mut anisotropy_used = false;
+    let mut iridescence_used = false;
     if let Some(materials) = as_array(document, "materials") {
         for (index, material) in materials.iter().enumerate() {
             let pointer = format!("/materials/{index}");
@@ -2776,6 +2830,29 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                     "extras",
                                 ][..],
                             ),
+                            (
+                                "KHR_materials_anisotropy",
+                                &[
+                                    "anisotropyStrength",
+                                    "anisotropyRotation",
+                                    "anisotropyTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
+                            (
+                                "KHR_materials_iridescence",
+                                &[
+                                    "iridescenceFactor",
+                                    "iridescenceTexture",
+                                    "iridescenceIor",
+                                    "iridescenceThicknessMinimum",
+                                    "iridescenceThicknessMaximum",
+                                    "iridescenceThicknessTexture",
+                                    "extensions",
+                                    "extras",
+                                ][..],
+                            ),
                         ] {
                             let Some(ext) = extensions.get(name) else {
                                 continue;
@@ -2792,7 +2869,11 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                 "KHR_materials_transmission" => {
                                     transmission_used = true;
                                 }
-                                _ => volume_used = true,
+                                "KHR_materials_volume" => volume_used = true,
+                                "KHR_materials_anisotropy" => {
+                                    anisotropy_used = true;
+                                }
+                                _ => iridescence_used = true,
                             }
                             let ext_pointer = format!("{pointer}/extensions/{name}");
                             match ext.as_object() {
@@ -2923,6 +3004,111 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                                             );
                                         }
                                     }
+                                    if name == "KHR_materials_anisotropy" {
+                                        if let Some(strength) = object.get("anisotropyStrength") {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                strength,
+                                                &format!("{ext_pointer}/anisotropyStrength"),
+                                            );
+                                        }
+                                        if let Some(rotation) = object.get("anisotropyRotation") {
+                                            let ok = rotation.as_f64().is_some_and(|v| {
+                                                v.is_finite() && v.abs() <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/anisotropyRotation"),
+                                                    "anisotropyRotation deve ser finito (radianos)"
+                                                        .into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if name == "KHR_materials_iridescence" {
+                                        if let Some(factor) = object.get("iridescenceFactor") {
+                                            validate_unit_factor(
+                                                &mut out,
+                                                source_path,
+                                                factor,
+                                                &format!("{ext_pointer}/iridescenceFactor"),
+                                            );
+                                        }
+                                        if let Some(ior) = object.get("iridescenceIor") {
+                                            let ok = ior.as_f64().is_some_and(|v| {
+                                                v.is_finite()
+                                                    && v >= 1.0
+                                                    && v <= f64::from(f32::MAX)
+                                            });
+                                            if !ok {
+                                                push_diag(
+                                                    &mut out,
+                                                    source_path,
+                                                    "ASSET_INVALID_MATERIAL",
+                                                    format!("{ext_pointer}/iridescenceIor"),
+                                                    "iridescenceIor deve ser finito e >= 1".into(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                        // Espessuras: finito >= 0 cada uma e
+                                        // maximum >= minimum (fail-closed
+                                        // declarado na fatia 25 da #181;
+                                        // defaults 100/400 quando ausentes).
+                                        let thickness = |field: &str, default: f64| {
+                                            object.get(field).map(|v| (v.as_f64(), default))
+                                        };
+                                        let mut thickness_min = 100.0_f64;
+                                        let mut thickness_max = 400.0_f64;
+                                        let mut thickness_ok = true;
+                                        for (field, slot) in [
+                                            ("iridescenceThicknessMinimum", &mut thickness_min),
+                                            ("iridescenceThicknessMaximum", &mut thickness_max),
+                                        ] {
+                                            if let Some((value, _)) = thickness(field, *slot) {
+                                                match value {
+                                                    Some(v)
+                                                        if v.is_finite()
+                                                            && v >= 0.0
+                                                            && v <= f64::from(f32::MAX) =>
+                                                    {
+                                                        *slot = v;
+                                                    }
+                                                    _ => {
+                                                        thickness_ok = false;
+                                                        push_diag(
+                                                            &mut out,
+                                                            source_path,
+                                                            "ASSET_INVALID_MATERIAL",
+                                                            format!("{ext_pointer}/{field}"),
+                                                            format!(
+                                                                "{field} deve ser finito e >= 0"
+                                                            ),
+                                                            None,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if thickness_ok && thickness_max < thickness_min {
+                                            push_diag(
+                                                &mut out,
+                                                source_path,
+                                                "ASSET_INVALID_MATERIAL",
+                                                format!(
+                                                    "{ext_pointer}/iridescenceThicknessMaximum"
+                                                ),
+                                                "iridescenceThicknessMaximum deve ser >= iridescenceThicknessMinimum"
+                                                    .into(),
+                                                None,
+                                            );
+                                        }
+                                    }
                                     if name == "KHR_materials_volume" {
                                         if let Some(thickness) = object.get("thicknessFactor") {
                                             let ok = thickness.as_f64().is_some_and(|v| {
@@ -3026,6 +3212,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                 "KHR_materials_sheen",
                 "KHR_materials_transmission",
                 "KHR_materials_volume",
+                "KHR_materials_anisotropy",
+                "KHR_materials_iridescence",
             ] {
                 if material
                     .get("extensions")
@@ -3060,6 +3248,12 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
             let volume_ext = material
                 .get("extensions")
                 .and_then(|e| e.get("KHR_materials_volume"));
+            let anisotropy_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_anisotropy"));
+            let iridescence_ext = material
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_iridescence"));
             for (slot, parent, prefix) in [
                 ("baseColorTexture", pbr, "/pbrMetallicRoughness"),
                 ("metallicRoughnessTexture", pbr, "/pbrMetallicRoughness"),
@@ -3110,6 +3304,21 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
                     "thicknessTexture",
                     volume_ext,
                     "/extensions/KHR_materials_volume",
+                ),
+                (
+                    "anisotropyTexture",
+                    anisotropy_ext,
+                    "/extensions/KHR_materials_anisotropy",
+                ),
+                (
+                    "iridescenceTexture",
+                    iridescence_ext,
+                    "/extensions/KHR_materials_iridescence",
+                ),
+                (
+                    "iridescenceThicknessTexture",
+                    iridescence_ext,
+                    "/extensions/KHR_materials_iridescence",
                 ),
             ] {
                 if let Some(texture_info) = parent.and_then(|p| p.get(slot)) {
@@ -3170,6 +3379,8 @@ fn validate_document(source_path: &str, document: &Value, buffers: &[Vec<u8>]) -
         ("KHR_materials_sheen", sheen_used),
         ("KHR_materials_transmission", transmission_used),
         ("KHR_materials_volume", volume_used),
+        ("KHR_materials_anisotropy", anisotropy_used),
+        ("KHR_materials_iridescence", iridescence_used),
     ] {
         let declared = as_array(document, "extensionsUsed")
             .is_some_and(|used_list| used_list.iter().any(|e| e.as_str() == Some(name)));
@@ -4273,6 +4484,63 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("KHR_materials_volume"))
                         .and_then(|e| e.get("attenuationColor")),
                     [1.0, 1.0, 1.0],
+                ),
+                anisotropy_strength: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_anisotropy"))
+                    .and_then(|e| e.get("anisotropyStrength"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                anisotropy_rotation: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_anisotropy"))
+                    .and_then(|e| e.get("anisotropyRotation"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                anisotropy_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_anisotropy"))
+                        .and_then(|e| e.get("anisotropyTexture")),
+                    None,
+                ),
+                iridescence_factor: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_iridescence"))
+                    .and_then(|e| e.get("iridescenceFactor"))
+                    .and_then(Value::as_f64)
+                    .map_or(0.0, |v| v as f32),
+                iridescence_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_iridescence"))
+                        .and_then(|e| e.get("iridescenceTexture")),
+                    None,
+                ),
+                iridescence_ior: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_iridescence"))
+                    .and_then(|e| e.get("iridescenceIor"))
+                    .and_then(Value::as_f64)
+                    .map_or(1.3, |v| v as f32),
+                iridescence_thickness_minimum: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_iridescence"))
+                    .and_then(|e| e.get("iridescenceThicknessMinimum"))
+                    .and_then(Value::as_f64)
+                    .map_or(100.0, |v| v as f32),
+                iridescence_thickness_maximum: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_iridescence"))
+                    .and_then(|e| e.get("iridescenceThicknessMaximum"))
+                    .and_then(Value::as_f64)
+                    .map_or(400.0, |v| v as f32),
+                iridescence_thickness_texture: texture_ref(
+                    material
+                        .get("extensions")
+                        .and_then(|e| e.get("KHR_materials_iridescence"))
+                        .and_then(|e| e.get("iridescenceThicknessTexture")),
+                    None,
                 ),
             }
         })
