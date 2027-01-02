@@ -112,7 +112,7 @@ pub struct MeshLight {
     pub range: Option<f64>,
     /// Ângulo total do cone em graus (spot; default 45).
     pub angle_deg: Option<f64>,
-    /// Sombras fora desta fatia: gera warning.
+    /// Shadow map CPU (direcional/spot); point gera warning.
     pub cast_shadow: bool,
 }
 /// Teto de luzes por frame CPU.
@@ -656,6 +656,280 @@ struct ResolvedLight {
     range: Option<f64>,
     cos_outer: f64,
     cos_inner: f64,
+    cast_shadow: bool,
+    shadow: Option<ShadowMap>,
+}
+
+/// Shadow map CPU determinístico (resolução fixa). Direcional:
+/// projeção ortográfica nos bounds da geometria, depth = distância
+/// ao longo da emissão (menor vence). Spot: perspectiva pelo cone,
+/// depth = 1/t (maior vence, linear na tela).
+struct ShadowMap {
+    right: V3,
+    up: V3,
+    forward: V3,
+    origin: V3,
+    min: [f64; 2],
+    extent: [f64; 2],
+    depth: Vec<f64>,
+    bias: f64,
+    perspective: bool,
+    tan_half: f64,
+}
+const SHADOW_RESOLUTION: usize = 256;
+impl ShadowMap {
+    fn project(&self, point: V3) -> Option<([f64; 2], f64)> {
+        let rel = sub(point, self.origin);
+        let t = dot(rel, self.forward);
+        if self.perspective {
+            if t <= 1e-9 {
+                return None;
+            }
+            Some((
+                [
+                    dot(rel, self.right) / (t * self.tan_half),
+                    dot(rel, self.up) / (t * self.tan_half),
+                ],
+                1.0 / t,
+            ))
+        } else {
+            Some(([dot(rel, self.right), dot(rel, self.up)], t))
+        }
+    }
+    fn occluded(&self, fragment: V3) -> bool {
+        let Some((uv, depth)) = self.project(fragment) else {
+            return false;
+        };
+        let x = ((uv[0] - self.min[0]) / self.extent[0] * SHADOW_RESOLUTION as f64).floor();
+        let y = ((uv[1] - self.min[1]) / self.extent[1] * SHADOW_RESOLUTION as f64).floor();
+        if !(0.0..SHADOW_RESOLUTION as f64).contains(&x)
+            || !(0.0..SHADOW_RESOLUTION as f64).contains(&y)
+        {
+            return false;
+        }
+        let stored = self.depth[y as usize * SHADOW_RESOLUTION + x as usize];
+        if self.perspective {
+            stored.is_finite() && depth < stored - self.bias * stored
+        } else {
+            stored.is_finite() && depth > stored + self.bias
+        }
+    }
+}
+/// Clip a polygon against a linear half-space, preserving intersections.
+fn clip_shadow_polygon(polygon: Vec<V3>, signed_distance: impl Fn(V3) -> f64) -> Vec<V3> {
+    if polygon.is_empty() {
+        return polygon;
+    }
+    let mut clipped = Vec::with_capacity(polygon.len() + 1);
+    for i in 0..polygon.len() {
+        let current = polygon[i];
+        let previous = polygon[(i + polygon.len() - 1) % polygon.len()];
+        let current_distance = signed_distance(current);
+        let previous_distance = signed_distance(previous);
+        let current_inside = current_distance >= 0.0;
+        let previous_inside = previous_distance >= 0.0;
+        if current_inside != previous_inside {
+            let denominator = previous_distance - current_distance;
+            if denominator.is_finite() && denominator.abs() > f64::EPSILON {
+                let amount = (previous_distance / denominator).clamp(0.0, 1.0);
+                clipped.push(add(previous, scale(sub(current, previous), amount)));
+            }
+        }
+        if current_inside {
+            clipped.push(current);
+        }
+    }
+    clipped
+}
+
+/// Clip a caster to the spot light near/far and four cone planes.
+/// A triangle crossing a plane is clipped, not discarded wholesale.
+fn clip_spot_triangle_frustum(
+    points: [V3; 3],
+    origin: V3,
+    forward: V3,
+    right: V3,
+    up: V3,
+    tan_half: f64,
+    range: Option<f64>,
+) -> Vec<[V3; 3]> {
+    const NEAR: f64 = 1e-6;
+    let depth = |point: V3| dot(sub(point, origin), forward);
+    let mut polygon = points.to_vec();
+    polygon = clip_shadow_polygon(polygon, |point| depth(point) - NEAR);
+    if let Some(far) = range {
+        polygon = clip_shadow_polygon(polygon, |point| far - depth(point));
+    }
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half + dot(sub(point, origin), right)
+    });
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half - dot(sub(point, origin), right)
+    });
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half + dot(sub(point, origin), up)
+    });
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half - dot(sub(point, origin), up)
+    });
+    if polygon.len() < 3 {
+        return Vec::new();
+    }
+    (1..polygon.len() - 1)
+        .map(|i| [polygon[0], polygon[i], polygon[i + 1]])
+        .collect()
+}
+
+fn faces_light(points: [V3; 3], forward: V3) -> bool {
+    let face = cross(sub(points[1], points[0]), sub(points[2], points[0]));
+    dot(face, scale(forward, -1.0)) > 0.0
+}
+
+fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<ShadowMap> {
+    let forward = normalize(light.direction)?;
+    let hint = if dot(forward, [0.0, 1.0, 0.0]).abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let right = normalize(cross(hint, forward))?;
+    let up = cross(forward, right);
+    let perspective = light.kind == MeshLightKind::Spot;
+    let tan_half = if perspective {
+        // cos_outer = cos(angle/2); tan = sin/cos.
+        let cos = light.cos_outer.clamp(0.01, 1.0);
+        (1.0 - cos * cos).sqrt() / cos
+    } else {
+        1.0
+    };
+    let mut map = ShadowMap {
+        right,
+        up,
+        forward,
+        origin: if perspective {
+            light.position
+        } else {
+            [0.0; 3]
+        },
+        min: [-1.0; 2],
+        extent: [2.0; 2],
+        depth: vec![
+            if perspective {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            SHADOW_RESOLUTION * SHADOW_RESOLUTION
+        ],
+        bias: 0.02,
+        perspective,
+        tan_half,
+    };
+    if !perspective {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for tri in casters {
+            if !faces_light(tri.points, forward) {
+                continue;
+            }
+            for point in tri.points {
+                let (uv, _) = map.project(point)?;
+                for axis in 0..2 {
+                    min[axis] = min[axis].min(uv[axis]);
+                    max[axis] = max[axis].max(uv[axis]);
+                }
+            }
+        }
+        if !min[0].is_finite() {
+            return None;
+        }
+        for axis in 0..2 {
+            let pad = ((max[axis] - min[axis]) * 0.01).max(1e-6);
+            map.min[axis] = min[axis] - pad;
+            map.extent[axis] = (max[axis] - min[axis] + 2.0 * pad).max(1e-9);
+        }
+        map.bias = map.extent[0].max(map.extent[1]) / SHADOW_RESOLUTION as f64 * 2.0;
+    }
+    for tri in casters {
+        if !faces_light(tri.points, map.forward) {
+            continue;
+        }
+        let clipped = if perspective {
+            clip_spot_triangle_frustum(
+                tri.points,
+                map.origin,
+                map.forward,
+                map.right,
+                map.up,
+                map.tan_half,
+                light.range,
+            )
+        } else {
+            vec![tri.points]
+        };
+        for points in clipped {
+            let mut proj = [[0.0; 2]; 3];
+            let mut depths = [0.0; 3];
+            let mut valid = true;
+            for (i, point) in points.iter().enumerate() {
+                match map.project(*point) {
+                    Some((uv, depth)) => {
+                        proj[i] = [
+                            (uv[0] - map.min[0]) / map.extent[0] * SHADOW_RESOLUTION as f64,
+                            (uv[1] - map.min[1]) / map.extent[1] * SHADOW_RESOLUTION as f64,
+                        ];
+                        depths[i] = depth;
+                    }
+                    None => valid = false,
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let area = (proj[1][0] - proj[0][0]) * (proj[2][1] - proj[0][1])
+                - (proj[1][1] - proj[0][1]) * (proj[2][0] - proj[0][0]);
+            if area == 0.0 || !area.is_finite() {
+                continue;
+            }
+            let lo = |axis: usize| {
+                proj.iter()
+                    .map(|p| p[axis])
+                    .fold(f64::INFINITY, f64::min)
+                    .floor()
+                    .clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize
+            };
+            let hi = |axis: usize| {
+                proj.iter()
+                    .map(|p| p[axis])
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .ceil()
+                    .clamp(0.0, SHADOW_RESOLUTION as f64 - 1.0) as usize
+            };
+            for row in lo(1)..=hi(1) {
+                for col in lo(0)..=hi(0) {
+                    let (px, py) = (col as f64 + 0.5, row as f64 + 0.5);
+                    let w0 = ((proj[1][0] - px) * (proj[2][1] - py)
+                        - (proj[1][1] - py) * (proj[2][0] - px))
+                        / area;
+                    let w1 = ((proj[2][0] - px) * (proj[0][1] - py)
+                        - (proj[2][1] - py) * (proj[0][0] - px))
+                        / area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
+                    let depth = w0 * depths[0] + w1 * depths[1] + w2 * depths[2];
+                    let texel = &mut map.depth[row * SHADOW_RESOLUTION + col];
+                    if perspective {
+                        *texel = texel.max(depth);
+                    } else {
+                        *texel = texel.min(depth);
+                    }
+                }
+            }
+        }
+    }
+    Some(map)
 }
 fn shade(
     resolved: &ResolvedMaterial,
@@ -736,6 +1010,13 @@ fn shade(
         *out = albedo[i] * 0.15 * (1.0 - metallic * 0.5) * occlusion + emissive[i];
     }
     for light in lights {
+        if light
+            .shadow
+            .as_ref()
+            .is_some_and(|shadow| shadow.occluded(fragment))
+        {
+            continue;
+        }
         let (to_light, attenuation) = match light.kind {
             MeshLightKind::Directional => (scale(light.direction, -1.0), 1.0),
             _ => {
@@ -992,7 +1273,7 @@ fn render_meshes(
         return Err(MeshRenderError::InvalidView);
     }
     let mut light_warnings = Vec::new();
-    let resolved_lights: Vec<ResolvedLight> = if lights.is_empty() {
+    let mut resolved_lights: Vec<ResolvedLight> = if lights.is_empty() {
         vec![ResolvedLight {
             kind: MeshLightKind::Directional,
             position: [0.0; 3],
@@ -1008,6 +1289,8 @@ fn render_meshes(
             range: None,
             cos_outer: -1.0,
             cos_inner: 1.0,
+            cast_shadow: false,
+            shadow: None,
         }]
     } else {
         let mut out = Vec::new();
@@ -1028,9 +1311,9 @@ fn render_meshes(
             {
                 return Err(MeshRenderError::InvalidView);
             }
-            if light.cast_shadow {
+            if light.cast_shadow && light.kind == MeshLightKind::Point {
                 light_warnings.push(
-                    "luz com cast_shadow: sombras fora desta fatia; luz aplicada sem sombra"
+                    "luz point com cast_shadow: cube map fora desta fatia; luz aplicada sem sombra"
                         .to_owned(),
                 );
             }
@@ -1044,6 +1327,8 @@ fn render_meshes(
                 range: light.range,
                 cos_outer: (angle.to_radians() / 2.0).cos(),
                 cos_inner: (angle.to_radians() / 4.0).cos(),
+                cast_shadow: light.cast_shadow,
+                shadow: None,
             });
         }
         out
@@ -1058,6 +1343,9 @@ fn render_meshes(
 
     let mut warnings = light_warnings;
     let mut opaque: Vec<Triangle> = Vec::new();
+    // Shadow casters are collected before camera backface/near/far clipping:
+    // an off-screen object may still occlude a visible receiver.
+    let mut shadow_casters: Vec<Triangle> = Vec::new();
     let mut blended: Vec<Triangle> = Vec::new();
     for (draw_index, draw) in draws.iter().enumerate() {
         let instances = resolve_instances(draw_index, draw)?;
@@ -1097,9 +1385,6 @@ fn render_meshes(
                         Projection::Ortho { .. } => face_normal[2],
                         Projection::Perspective { .. } => dot(face_normal, scale(centroid, -1.0)),
                     };
-                    if facing <= 0.0 && !material.double_sided {
-                        continue;
-                    }
                     let flip = facing < 0.0;
                     let normals = idx.map(|i| {
                         let n = prim.normals.as_ref().map_or(face_normal, |ns| {
@@ -1144,6 +1429,20 @@ fn render_meshes(
                         .tex_coords
                         .as_ref()
                         .map(|uvs| idx.map(|i| [f64::from(uvs[i][0]), f64::from(uvs[i][1])]));
+                    if material.alpha_mode != AlphaMode::Blend {
+                        shadow_casters.push(Triangle {
+                            points,
+                            normals,
+                            tangents,
+                            uvs,
+                            material: Rc::clone(&resolved),
+                            centroid_z: centroid[2],
+                        });
+                    }
+                    // Camera visibility must not decide whether geometry casts a shadow.
+                    if facing <= 0.0 && !material.double_sided {
+                        continue;
+                    }
                     // Perspectiva: clipa contra near/far antes de
                     // projetar (atributos interpolados no corte);
                     // polígono resultante vira fan de triângulos.
@@ -1183,6 +1482,11 @@ fn render_meshes(
     }
     // Blend de trás para frente (menor z primeiro); ordem estável.
     blended.sort_by(|a, b| a.centroid_z.total_cmp(&b.centroid_z));
+    for light in &mut resolved_lights {
+        if light.cast_shadow && light.kind != MeshLightKind::Point {
+            light.shadow = build_shadow_map(light, &shadow_casters);
+        }
+    }
 
     let (width, height) = (width_px as usize, height_px as usize);
     let mut pixels = vec![0u8; pixel_count * 4];
@@ -1387,4 +1691,77 @@ fn render_meshes(
         triangles_drawn: drawn,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod shadow_clip_tests {
+    use super::{clip_spot_triangle_frustum, dot, faces_light, sub, V3};
+
+    #[test]
+    fn spot_shadow_clips_to_all_cone_planes_and_range() {
+        let origin: V3 = [0.0; 3];
+        let forward: V3 = [0.0, 0.0, 1.0];
+        let right: V3 = [1.0, 0.0, 0.0];
+        let up: V3 = [0.0, 1.0, 0.0];
+        let crossing = [[-2.0, 0.0, 1.0], [0.5, 0.0, 2.0], [0.0, 0.5, 2.0]];
+        let clipped =
+            clip_spot_triangle_frustum(crossing, origin, forward, right, up, 0.5, Some(3.0));
+        assert!(!clipped.is_empty(), "triângulo cruza o cone");
+        for triangle in &clipped {
+            for point in triangle {
+                let depth = dot(sub(*point, origin), forward);
+                assert!((1e-6 - 1e-10..=3.0 + 1e-10).contains(&depth));
+                assert!(dot(sub(*point, origin), right).abs() <= depth * 0.5 + 1e-10);
+                assert!(dot(sub(*point, origin), up).abs() <= depth * 0.5 + 1e-10);
+            }
+        }
+        assert!(
+            clip_spot_triangle_frustum(
+                [[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [3.0, 1.0, 2.0]],
+                origin,
+                forward,
+                right,
+                up,
+                0.5,
+                Some(3.0),
+            )
+            .is_empty(),
+            "caster totalmente fora do cone lateral"
+        );
+        assert!(
+            clip_spot_triangle_frustum(
+                [[0.0, 0.0, 4.0], [0.2, 0.0, 4.0], [0.0, 0.2, 4.0]],
+                origin,
+                forward,
+                right,
+                up,
+                0.5,
+                Some(3.0),
+            )
+            .is_empty(),
+            "caster além do far/range"
+        );
+        assert!(
+            clip_spot_triangle_frustum(
+                [[0.0, 0.0, -3.0], [0.2, 0.0, -2.0], [0.0, 0.2, -1.0]],
+                origin,
+                forward,
+                right,
+                up,
+                0.5,
+                Some(3.0),
+            )
+            .is_empty(),
+            "caster atrás do near"
+        );
+    }
+
+    #[test]
+    fn shadow_map_culls_backfaces_independently_of_double_sided_material() {
+        let front: [V3; 3] = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let back = [front[0], front[2], front[1]];
+        let forward: V3 = [0.0, 0.0, -1.0];
+        assert!(faces_light(front, forward));
+        assert!(!faces_light(back, forward));
+    }
 }
