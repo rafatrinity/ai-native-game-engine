@@ -2312,9 +2312,12 @@ fn render_meshes_with_device(
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             },
+            // Straight-alpha "over": Aout = Asrc + Adst * (1 - Asrc).
+            // Overwrite (One/Zero) loses destination coverage after a
+            // translucent layer, even when the RGB channels are composed.
             alpha: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             },
         }),
