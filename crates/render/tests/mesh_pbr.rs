@@ -116,7 +116,7 @@ fn quad_pbr_sombreado_e_deterministico() {
         transform: Transform::default().into(),
         animation: None,
     };
-    let a = render_meshes_ortho(&[draw], view()).expect("artefato PBR de teste deve ser válido");
+    let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(a, b);
     assert_eq!(a.triangles_drawn, 2);
@@ -1025,7 +1025,7 @@ fn normal_map_perturba_com_tbn_e_handedness() {
             view(),
         )
         .err()
-        .expect("textura PBR de teste deve existir");
+        .unwrap_or_else(|| std::process::abort());
         assert!(
             matches!(err, MeshRenderError::InvalidDraw { .. }),
             "w={w}: {err:?}"
@@ -3604,7 +3604,7 @@ fn vertices_vulkan_resolvidos_sem_driver() {
 }
 
 #[test]
-fn cena_pbr_gpu_preparada_sem_driver() {
+fn cena_pbr_gpu_preparada_sem_driver() -> Result<(), Box<dyn std::error::Error>> {
     // Fatia 18 da #167: vértices crus + material/textura + batches +
     // luz/sombra para o fragment shader, testável sem driver.
     let mut asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
@@ -3658,7 +3658,7 @@ fn cena_pbr_gpu_preparada_sem_driver() {
         cast_shadow: true,
     };
     let scene = build_mesh_pbr_scene_perspective(&[draw], view, &[light])
-        .expect("fixture PBR deve ser válido");
+        ?;
     // Mask não descarta triângulo na preparação: quem decide é o fragmento.
     assert_eq!(scene.triangles, 2);
     assert_eq!(scene.vertices.len(), 6);
@@ -3668,7 +3668,7 @@ fn cena_pbr_gpu_preparada_sem_driver() {
     assert_eq!(scene.materials.len(), 1);
     let texture = scene.materials[0].textures[0]
         .as_ref()
-        .expect("fixture PBR deve estar presente");
+         .ok_or("textura baseColor ausente na cena preparada")?;
     assert!(texture.srgb);
     assert_eq!((texture.image.width, texture.image.height), (2, 1));
     assert!(scene.vertices.iter().all(|v| v.normal == [0.0, 0.0, 1.0]));
@@ -3735,4 +3735,5 @@ fn cena_pbr_gpu_preparada_sem_driver() {
         build_mesh_pbr_scene_perspective(&[huge_draw], view, &[]),
         Err(MeshRenderError::TooManyTexturePixels { .. })
     ));
+    Ok(())
 }
