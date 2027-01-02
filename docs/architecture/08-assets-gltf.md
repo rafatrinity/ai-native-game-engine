@@ -191,6 +191,9 @@ rede de autoria). O crate nunca toca disco ou rede.
   uniform do material de 64 para 72 floats, com o limite de
   sampled textures/samplers pedido ao adapter (19).
   Dispersion na fatia 27 da #185 (`IMPORTER_VERSION` 18):
+  dependência normativa de `KHR_materials_volume` validada no
+  mesmo material (inclusive quando `dispersion=0`); asset direto
+  exige espessura volumétrica positiva quando dispersion > 0.
   `KHR_materials_dispersion` (`dispersion` finito >= 0, default
   0, sem textura; 20/número de Abbe), exclusão com
   unlit/specular-glossiness, declaração nos dois sentidos e
