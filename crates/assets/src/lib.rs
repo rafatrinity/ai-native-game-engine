@@ -3366,6 +3366,24 @@ fn decode_skin_attributes(
             None,
         )]
     };
+    // Esta fatia suporta apenas o primeiro conjunto de influências. Não
+    // ignorar conjuntos adicionais: isso descartaria pesos/juntas válidos
+    // e produziria uma pose visualmente incorreta sem erro.
+    if let Some(attributes) = primitive.get("attributes").and_then(Value::as_object) {
+        if let Some(name) = attributes
+            .keys()
+            .find(|name| {
+                (name.starts_with("JOINTS_") || name.starts_with("WEIGHTS_"))
+                    && name.as_str() != "JOINTS_0"
+                    && name.as_str() != "WEIGHTS_0"
+            })
+        {
+            return Err(invalid(
+                format!("{pointer}/attributes/{name}"),
+                format!("{name} não é suportado; apenas JOINTS_0/WEIGHTS_0 são aceitos"),
+            ));
+        }
+    }
     let joints_accessor = attribute_accessor(primitive, "JOINTS_0");
     let weights_accessor = attribute_accessor(primitive, "WEIGHTS_0");
     if joints_accessor.is_none() && weights_accessor.is_none() {
