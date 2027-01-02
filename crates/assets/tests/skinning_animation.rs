@@ -367,3 +367,22 @@ fn mesh_skinned_sem_skin_node_reprova_mesmo_compartilhado() {
         "instância sem skin do mesh compartilhado deve reprovar: {diagnostics:?}"
     );
 }
+
+
+#[test]
+fn conjuntos_de_influencia_adicionais_reprovam_explicitamente() {
+    for attribute in ["JOINTS_1", "WEIGHTS_1"] {
+        let mut doc = document();
+        doc["meshes"][0]["primitives"][0]["attributes"][attribute] = json!(1);
+        let diagnostics = import(&doc).err().unwrap_or_default();
+        let pointer = format!("/meshes/0/primitives/0/attributes/{attribute}");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "ASSET_INVALID_GEOMETRY"
+                    && diagnostic.json_pointer.as_deref() == Some(pointer.as_str())
+                    && diagnostic.message.contains("não é suportado")
+            }),
+            "conjunto {attribute} deve reprovar explicitamente: {diagnostics:?}"
+        );
+    }
+}
