@@ -1595,7 +1595,7 @@ mod shadow_clip_tests {
         // O polígono recortado permanece no plano original (z = função linear de x).
         for triangle in &clipped {
             for point in triangle {
-                assert!((point[2] - (1.5 * point[0] + 0.5)).abs() < 1e-9);
+                assert!((point[2] - (1.5 * point[0] + 2.0 * point[1] + 0.5)).abs() < 1e-9);
             }
         }
         assert!(clip_spot_triangle_near(
