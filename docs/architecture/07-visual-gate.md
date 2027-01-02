@@ -230,6 +230,45 @@ importer real, centro não-fundo, oclusão independente de ordem,
 determinismo byte a byte). Player/MCP seguem no raster CPU nesta
 fatia.
 
+## PBR por fragmento no Vulkan (fatia 18 da #167)
+
+`render_meshes_vulkan_pbr(draws, MeshPerspectiveView, lights, vs, fs)`
+(feature `vulkan`, shaders próprios via `compile_mesh_pbr_shaders`)
+sombreia malhas glTF **por fragmento** no lavapipe, sem alterar o
+caminho por vértice acima nem o raster CPU/player/MCP. A fronteira
+compartilhada é `build_mesh_pbr_scene_perspective` (testável sem
+driver): mesma resolução — hierarquia/nós, morph, skinning/animação,
+culling/clipping near/far, materiais resolvidos, luzes e shadow maps
+CPU 256² — emitindo vértices crus (NDC + W homogêneo = profundidade positiva,
+posição/normal/tangente em espaço de câmera, UV0); o W é restaurado
+no clip-space para interpolação perspectiva correta de todos os varyings.
+Materiais/texturas por slot, batches em ordem
+de emissão e luzes/sombras para upload. O fragment shader replica o
+contrato do `shade` CPU: fatores × texturas
+baseColor/metallicRoughness/normal/occlusion/emissive com UV
+interpolado (sRGB só baseColor/emissive, via formato da textura),
+normal map com tangente/handedness, ambiente+emissivo, luzes
+directional/point/spot com atenuação/cone, GGX simplificado, sombras
+directional/spot amostrando o shadow map CPU (storage buffer por
+texel, com validação de índice de camada e limite linear antes da leitura), codificação gama do frame CPU, mask decidindo por fragmento
+com `discard` (a limitação da fatia 17 não vale neste caminho) e
+blend com alpha composto source-over sem escrever depth. Um único
+descriptor set (regra do pipeline Slang): cena, luzes, sombras,
+material e os cinco slots textura+sampler; bind group por batch.
+Limites declarados: shadow map continua gerado na CPU (não na GPU),
+sem mipmaps/anisotropia (sampler do glTF, mipmap nearest), frame sem
+igualdade byte a byte com o CPU — determinismo cobrado no mesmo
+driver, comparação entre drivers por SSIM. Entrada/SPIR-V/textura
+inválidos ou acima dos tetos (`MAX_MESH_PBR_TEXTURE_PIXELS`,
+`MAX_MESH_PBR_TEXTURE_DIMENSION`) reprovam estruturado antes do
+driver; adapter fallback validado; sem fallback silencioso para
+CPU/por-vértice/GPU física. Prova: cena preparada em
+`crates/render/tests/mesh_pbr.rs` (tier padrão) e
+`crates/render/tests/vulkan_mesh_lavapipe.rs` (erros antes do driver
+sempre com a feature; lavapipe gated no mesmo job: textura amostrada
+por fragmento em regiões distintas do mesmo quad, mask recortando
+parte do quad, determinismo byte a byte).
+
 ## Passes de debug no tier CPU (fatia da #48)
 
 `rasterize_debug_ortho(bodies, CpuDebugView)` produz

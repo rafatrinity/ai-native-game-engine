@@ -9,8 +9,9 @@ use engine_assets::{
     Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
-    asset_camera_view, asset_lights, build_mesh_vertices_perspective, render_meshes_camera_view,
-    render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
+    asset_camera_view, asset_lights, build_mesh_pbr_scene_perspective,
+    build_mesh_vertices_perspective, render_meshes_camera_view, render_meshes_ortho,
+    render_meshes_ortho_with_lights, render_meshes_perspective,
     render_meshes_perspective_with_lights, MeshAnimation, MeshCameraView, MeshDraw, MeshLight,
     MeshLightKind, MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
 };
@@ -3600,4 +3601,137 @@ fn vertices_vulkan_resolvidos_sem_driver() {
         build_mesh_vertices_perspective(&[draw], bad, &[]),
         Err(MeshRenderError::InvalidView)
     );
+}
+
+#[test]
+fn cena_pbr_gpu_preparada_sem_driver() -> Result<(), Box<dyn std::error::Error>> {
+    // Fatia 18 da #167: vértices crus + material/textura + batches +
+    // luz/sombra para o fragment shader, testável sem driver.
+    let mut asset = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    asset.materials[0].alpha_mode = AlphaMode::Mask;
+    asset.materials[0].alpha_cutoff = 0.5;
+    asset.materials[0].base_color_texture = Some(TextureRef {
+        texture: 0,
+        tex_coord: 0,
+        scale: None,
+        strength: None,
+    });
+    asset.textures = vec![Texture {
+        sampler: Sampler {
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+        },
+        image: TextureImage::Decoded(DecodedImage {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 0, 0, 0, 255, 255],
+        }),
+    }];
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let view = MeshPerspectiveView {
+        width: 64,
+        height: 64,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, -1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: true,
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], view, &[light])?;
+    // Mask não descarta triângulo na preparação: quem decide é o fragmento.
+    assert_eq!(scene.triangles, 2);
+    assert_eq!(scene.vertices.len(), 6);
+    assert_eq!(scene.batches.len(), 1);
+    assert!(!scene.batches[0].blended);
+    assert!(scene.batches[0].use_textures);
+    assert_eq!(scene.materials.len(), 1);
+    let texture = scene.materials[0].textures[0]
+        .as_ref()
+        .ok_or("textura baseColor ausente na cena preparada")?;
+    assert!(texture.srgb);
+    assert_eq!((texture.image.width, texture.image.height), (2, 1));
+    assert!(scene.vertices.iter().all(|v| v.normal == [0.0, 0.0, 1.0]));
+    // Câmera em z=3, quad em z=0: clip W precisa preservar a
+    // perspectiva (W=1 produziria interpolação affine no fragmento).
+    assert!(scene.vertices.iter().all(|v| (v.clip_w - 3.0).abs() < 1e-6));
+    assert!(scene.vertices.iter().any(|v| v.uv == [1.0, 0.0]));
+    assert_eq!(scene.lights.len(), 1);
+    assert_eq!(scene.lights[0].shadow_index, Some(0));
+    assert_eq!(scene.shadows.len(), 1);
+    assert_eq!(scene.shadows[0].depth.len(), 256 * 256);
+    // Vista inválida reprova estruturado.
+    let mut bad = view;
+    bad.far = bad.near;
+    assert_eq!(
+        build_mesh_pbr_scene_perspective(&[draw], bad, &[]),
+        Err(MeshRenderError::InvalidView)
+    );
+    // Blend entra depois dos opacos/mask, em batch próprio.
+    let mut blend_asset = quad_asset(material([0.0, 0.0, 1.0, 0.5]));
+    blend_asset.materials[0].alpha_mode = AlphaMode::Blend;
+    let blend_draw = MeshDraw {
+        asset: &blend_asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[blend_draw, draw], view, &[])?;
+    assert_eq!(scene.triangles, 4);
+    assert!(!scene.batches[0].blended);
+    assert!(scene.batches.last().is_some_and(|batch| batch.blended));
+    // Textura acima da dimensão GPU reprova antes do upload.
+    let mut huge_dim = asset.clone();
+    huge_dim.textures[0].image = TextureImage::Decoded(DecodedImage {
+        width: 8193,
+        height: 1,
+        pixels: vec![0; 8193 * 4],
+    });
+    let huge_draw = MeshDraw {
+        asset: &huge_dim,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert_eq!(
+        build_mesh_pbr_scene_perspective(&[huge_draw], view, &[]),
+        Err(MeshRenderError::InvalidTexture {
+            width: 8193,
+            height: 1
+        })
+    );
+    // Pixels de textura somados acima do teto reprovam estruturado.
+    let mut huge_pixels = asset.clone();
+    huge_pixels.textures[0].image = TextureImage::Decoded(DecodedImage {
+        width: 8192,
+        height: 2049,
+        pixels: vec![0; 8192 * 2049 * 4],
+    });
+    let huge_draw = MeshDraw {
+        asset: &huge_pixels,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(matches!(
+        build_mesh_pbr_scene_perspective(&[huge_draw], view, &[]),
+        Err(MeshRenderError::TooManyTexturePixels { .. })
+    ));
+    Ok(())
 }
