@@ -871,11 +871,14 @@ fn dispersion_document() -> Value {
     doc["extensionsUsed"] = json!([
         "KHR_materials_emissive_strength",
         "KHR_materials_unlit",
+        "KHR_materials_volume",
         "KHR_materials_dispersion"
     ]);
     doc["extensionsRequired"] = json!(["KHR_materials_dispersion"]);
+    doc["materials"][0]["extensions"]["KHR_materials_volume"] = json!({"thicknessFactor": 1.0});
     doc["materials"][0]["extensions"]["KHR_materials_dispersion"] = json!({"dispersion": 2.04});
     doc["materials"][2]["extensions"] = json!({
+        "KHR_materials_volume": {},
         "KHR_materials_dispersion": {}
     });
     doc
@@ -927,6 +930,15 @@ fn dispersion_invalido_reprova_fail_closed() {
         (
             Box::new(|d| {
                 d["materials"][0]["extensions"]["KHR_materials_pbrSpecularGlossiness"] = json!({});
+            }),
+            "/materials/0/extensions/KHR_materials_dispersion",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]
+                    .as_object_mut()
+                    .unwrap_or_else(|| std::process::abort())
+                    .remove("KHR_materials_volume");
             }),
             "/materials/0/extensions/KHR_materials_dispersion",
         ),
