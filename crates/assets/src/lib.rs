@@ -3693,6 +3693,8 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
             return Err(invalid(pointer.clone(), "channels/samplers vazios".into()));
         }
         let mut channels = Vec::new();
+        // glTF exige no máximo um canal por par (node, path) em cada animação.
+        let mut channel_targets: Vec<(usize, AnimationPath)> = Vec::new();
         let mut sampler_components: Vec<Option<usize>> = vec![None; declared_samplers.len()];
         for (ci, channel) in declared_channels.iter().enumerate() {
             let cp = format!("{pointer}/channels/{ci}");
@@ -3736,6 +3738,13 @@ fn decode_animations(prepared: &Prepared) -> Result<Vec<Animation>, Vec<Diagnost
                         "nó alvo ausente/fora de nodes[]".into(),
                     )
                 })?;
+            if channel_targets.contains(&(node, path)) {
+                return Err(invalid(
+                    format!("{cp}/target"),
+                    "canal duplicado para o mesmo nó e path na animação".into(),
+                ));
+            }
+            channel_targets.push((node, path));
             if nodes[node].get("matrix").is_some() {
                 return Err(invalid(
                     format!("{cp}/target/node"),
