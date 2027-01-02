@@ -965,6 +965,7 @@ fn pbr_dispersion_no_lavapipe() -> Result<(), Box<dyn std::error::Error>> {
     let mut plain_asset = quad_asset([1.0, 1.0, 1.0, 1.0]);
     plain_asset.materials[0].specular_factor = 0.0;
     plain_asset.materials[0].transmission_factor = 1.0;
+    plain_asset.materials[0].thickness_factor = 1.0;
     let plain = render_meshes_vulkan_pbr(
         &[draw(&plain_asset, 0.0)],
         view(),
