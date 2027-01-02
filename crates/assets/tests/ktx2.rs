@@ -6,6 +6,7 @@ use engine_assets::ktx2::{
     VK_FORMAT_BC7_SRGB, VK_FORMAT_BGRA8_SRGB, VK_FORMAT_BGRA8_UNORM, VK_FORMAT_RGBA8_SRGB,
     VK_FORMAT_RGBA8_UNORM,
 };
+use engine_assets::TextureImage;
 
 /// `expect`/`unwrap` são negados pelos lints do workspace, inclusive
 /// em testes: estes helpers falham a asserção com o erro no relatório.
@@ -46,6 +47,49 @@ fn build_ktx2_full(
     level: &[u8],
     with_sgd: bool,
 ) -> Vec<u8> {
+    let uncompressed = match scheme {
+        0 => level.len() as u64,
+        1 => 0,
+        _ => 64,
+    };
+    build_ktx2_dims(Ktx2Dims {
+        vk_format,
+        scheme,
+        dfd_model,
+        srgb,
+        dims: (8, 8, 0, 0, 1),
+        level,
+        uncompressed,
+        with_sgd,
+    })
+}
+
+/// Parâmetros de `build_ktx2_dims` (fatia 29 da #189).
+struct Ktx2Dims<'a> {
+    vk_format: u32,
+    scheme: u32,
+    dfd_model: u8,
+    srgb: bool,
+    /// (largura, altura, profundidade, layers, faces).
+    dims: (u32, u32, u32, u32, u32),
+    level: &'a [u8],
+    uncompressed: u64,
+    with_sgd: bool,
+}
+
+/// Como `build_ktx2_full`, com dimensões e `uncompressedByteLength`
+/// explícitos (cubemap/array/3D/1D/supercomprimido/teto).
+fn build_ktx2_dims(spec: Ktx2Dims<'_>) -> Vec<u8> {
+    let Ktx2Dims {
+        vk_format,
+        scheme,
+        dfd_model,
+        srgb,
+        dims,
+        level,
+        uncompressed,
+        with_sgd,
+    } = spec;
     let header = 80usize;
     let index = 24usize;
     let dfd_len = 60usize;
@@ -67,9 +111,11 @@ fn build_ktx2_full(
         |out: &mut [u8], at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put32(&mut out, 12, vk_format);
     put32(&mut out, 16, 1); // typeSize
-    put32(&mut out, 20, 8); // width
-    put32(&mut out, 24, 8); // height
-    put32(&mut out, 36, 1); // faces
+    put32(&mut out, 20, dims.0); // width
+    put32(&mut out, 24, dims.1); // height
+    put32(&mut out, 28, dims.2); // depth
+    put32(&mut out, 32, dims.3); // layers
+    put32(&mut out, 36, dims.4); // faces
     put32(&mut out, 40, 1); // levels
     put32(&mut out, 44, scheme);
     put32(&mut out, 48, dfd_offset as u32);
@@ -81,11 +127,6 @@ fn build_ktx2_full(
     }
     put64(&mut out, 80, level_offset as u64);
     put64(&mut out, 88, level.len() as u64);
-    let uncompressed = match scheme {
-        0 => level.len() as u64,
-        1 => 0,
-        _ => 64,
-    };
     put64(&mut out, 96, uncompressed);
     // DFD: total, vendor/descriptor, version/blockSize, modelo/primaries/transfer.
     put32(&mut out, dfd_offset, dfd_len as u32);
@@ -1051,4 +1092,394 @@ fn offsets_desalinhados_reprovam_dfd_kvd_nivel_4_sgd_8() {
     // Fixtures alinhados seguem válidos (SGD do builder em 168).
     Ktx2Texture::parse("t.ktx2", &build_ktx2(146, 0, 0, true, &[5u8; 64])).must();
     Ktx2Texture::parse("t.ktx2", &build_ktx2(0, 1, 163, true, &[3u8; 64])).must();
+}
+
+/// Importa um glTF mínimo com as imagens/texturas dadas (fatia 29).
+fn import_images(
+    images: serde_json::Value,
+    extra_buffers: serde_json::Value,
+    resolver: &dyn Fn(&str, usize) -> Option<Vec<u8>>,
+) -> Result<engine_assets::ImportedAsset, Vec<engine_ir::Diagnostic>> {
+    use engine_artifact::ArtifactToolchain;
+    use engine_assets::GltfImporter;
+    let count = images.as_array().map_or(0, Vec::len);
+    let textures: Vec<serde_json::Value> = (0..count)
+        .map(|source| serde_json::json!({"source": source}))
+        .collect();
+    let mut buffers = vec![serde_json::json!({"byteLength": 36, "uri": "geo.bin"})];
+    if let Some(extra) = extra_buffers.as_array() {
+        buffers.extend(extra.iter().cloned());
+    }
+    let document = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "images": images,
+        "textures": textures,
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "accessors": [{
+            "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+        }],
+        "bufferViews": [{"buffer": 0, "byteLength": 36}],
+        "buffers": buffers
+    });
+    let importer = GltfImporter::new(
+        ArtifactToolchain {
+            name: "engine-assets".into(),
+            version: "test".into(),
+            checksum: format!("sha256:{}", "0".repeat(64)),
+        },
+        "test",
+    );
+    importer.import("scene.gltf", document.to_string().as_bytes(), resolver)
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let mut acc = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            acc |= u32::from(*b) << (16 - 8 * i);
+        }
+        out.push(A[(acc >> 18) as usize & 63] as char);
+        out.push(A[(acc >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            A[(acc >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            A[acc as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn decode_rgba8_unitario_rgba_bgra_e_nao_decodificaveis() {
+    // Fatia 29 da #189: RGBA8 sRGB preserva os bytes; BGRA8 troca R/B.
+    let level: Vec<u8> = (0..256u32).map(|i| i as u8).collect();
+    let bytes = build_ktx2(VK_FORMAT_RGBA8_SRGB, 0, 0, true, &level);
+    let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
+    assert!(texture.is_rgba8_decodable());
+    let decoded = texture.decode_rgba8(&bytes).must_option();
+    assert_eq!((decoded.width, decoded.height), (8, 8));
+    assert_eq!(decoded.pixels, level, "sRGB preservado byte a byte");
+
+    let bytes = build_ktx2(VK_FORMAT_BGRA8_UNORM, 0, 0, false, &level);
+    let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
+    let decoded = texture.decode_rgba8(&bytes).must_option();
+    let mut expected = level.clone();
+    for pixel in expected.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    assert_eq!(decoded.pixels, expected, "BGRA vira RGBA");
+
+    // Bytes adulterados/truncados: hash diverge, None sem panic.
+    let mut tampered = bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    assert!(texture.decode_rgba8(&tampered).is_none());
+    assert!(texture.decode_rgba8(&bytes[..100]).is_none());
+    assert!(texture.decode_rgba8(&[]).is_none());
+
+    // Não-decodificáveis: Basis, BC7, desconhecido, supercomprimido,
+    // cubemap, array, 3D e 1D retornam None (plano/Unsupported).
+    let cases: Vec<Vec<u8>> = vec![
+        build_ktx2(0, 1, 163, true, &[3u8; 64]),
+        build_ktx2(0, 2, 166, false, &[9u8; 40]),
+        build_ktx2(VK_FORMAT_BC7_SRGB, 0, 0, true, &[5u8; 64]),
+        build_ktx2(9999, 0, 0, true, &[5u8; 64]),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 2,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 1),
+            level: &[5u8; 16],
+            uncompressed: 256,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 6),
+            level: &vec![5u8; 1536],
+            uncompressed: 1536,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 1, 1),
+            level: &vec![5u8; 256],
+            uncompressed: 256,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 2, 0, 1),
+            level: &vec![5u8; 512],
+            uncompressed: 512,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 0, 0, 0, 1),
+            level: &[5u8; 32],
+            uncompressed: 32,
+            with_sgd: false,
+        }),
+    ];
+    for bytes in cases {
+        let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
+        assert!(!texture.is_rgba8_decodable(), "{texture:?}");
+        assert!(texture.decode_rgba8(&bytes).is_none());
+    }
+    // layerCount = 0 é a forma KTX2 não-array; layerCount = 1 é array.
+    let bytes = build_ktx2_dims(Ktx2Dims {
+        vk_format: VK_FORMAT_RGBA8_UNORM,
+        scheme: 0,
+        dfd_model: 0,
+        srgb: false,
+        dims: (8, 8, 0, 0, 1),
+        level: &level,
+        uncompressed: 256,
+        with_sgd: false,
+    });
+    let texture = Ktx2Texture::parse("tex.ktx2", &bytes).must();
+    assert!(texture.is_rgba8_decodable());
+    assert_eq!(texture.decode_rgba8(&bytes).must_option().pixels, level);
+}
+
+trait MustOption<T> {
+    fn must_option(self) -> T;
+}
+
+impl<T> MustOption<T> for Option<T> {
+    fn must_option(self) -> T {
+        match self {
+            Some(value) => value,
+            None => unreachable!("esperado Some, veio None"),
+        }
+    }
+}
+
+#[test]
+fn gltf_ktx2_rgba8_bgra8_decodifica_uri_data_e_bufferview() {
+    // Fatia 29 da #189: os três caminhos de imagem decodificam, e o
+    // contêiner continua exposto em ktx2_textures (plano intacto).
+    let level: Vec<u8> = (0..256u32).map(|i| (i * 7 % 256) as u8).collect();
+    let rgba_srgb = build_ktx2(VK_FORMAT_RGBA8_SRGB, 0, 0, true, &level);
+    let bgra = build_ktx2(VK_FORMAT_BGRA8_SRGB, 0, 0, true, &level);
+    let rgba_linear = build_ktx2(VK_FORMAT_RGBA8_UNORM, 0, 0, false, &level);
+    let mut embedded = rgba_linear.clone();
+    embedded.extend_from_slice(&[0u8; 36]);
+    // URI externa + data URI; bufferView abaixo, com documento próprio.
+    let images = serde_json::json!([
+        {"uri": "rgba.ktx2", "mimeType": "image/ktx2"},
+        {"uri": format!("data:image/ktx2;base64,{}", base64_encode(&bgra)), "mimeType": "image/ktx2"}
+    ]);
+    let geo = vec![0u8; 36];
+    let resolver = |uri: &str, _limit: usize| match uri {
+        "rgba.ktx2" => Some(rgba_srgb.clone()),
+        "geo.bin" => Some(geo.clone()),
+        _ => None,
+    };
+    let asset = import_images(images, serde_json::json!([]), &resolver).must();
+    assert_eq!(asset.ktx2_textures.len(), 2);
+    match &asset.textures[0].image {
+        TextureImage::Decoded(image) => {
+            assert_eq!((image.width, image.height), (8, 8));
+            assert_eq!(image.pixels, level, "RGBA8 sRGB preservado");
+        }
+        other => unreachable!("esperado Decoded, veio {other:?}"),
+    }
+    let mut expected_bgra = level.clone();
+    for pixel in expected_bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    match &asset.textures[1].image {
+        TextureImage::Decoded(image) => assert_eq!(image.pixels, expected_bgra),
+        other => unreachable!("esperado Decoded, veio {other:?}"),
+    }
+
+    // bufferView (embutida): documento com a imagem no buffer 1.
+    let document = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "images": [{"bufferView": 1, "mimeType": "image/ktx2"}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "accessors": [{
+            "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+        }],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 36},
+            {"buffer": 1, "byteLength": rgba_linear.len()}
+        ],
+        "buffers": [
+            {"byteLength": 36, "uri": "geo.bin"},
+            {"byteLength": embedded.len(), "uri": "all.bin"}
+        ]
+    });
+    use engine_artifact::ArtifactToolchain;
+    use engine_assets::GltfImporter;
+    let importer = GltfImporter::new(
+        ArtifactToolchain {
+            name: "engine-assets".into(),
+            version: "test".into(),
+            checksum: format!("sha256:{}", "0".repeat(64)),
+        },
+        "test",
+    );
+    let resolver = |uri: &str, _limit: usize| match uri {
+        "geo.bin" => Some(vec![0u8; 36]),
+        "all.bin" => Some(embedded.clone()),
+        _ => None,
+    };
+    let asset = importer
+        .import("scene.gltf", document.to_string().as_bytes(), &resolver)
+        .must();
+    assert_eq!(asset.ktx2_textures.len(), 1);
+    match &asset.textures[0].image {
+        TextureImage::Decoded(image) => assert_eq!(image.pixels, level),
+        other => unreachable!("esperado Decoded, veio {other:?}"),
+    }
+}
+
+#[test]
+fn gltf_ktx2_nao_decodificavel_segue_unsupported_explicito() {
+    // Fatia 29 da #189: Basis/comprimido/desconhecido/supercomprimido/
+    // cubemap/array/3D/1D não decodificam nem reprovam — Unsupported
+    // image/ktx2 explícito, contêiner exposto para o plano.
+    let cases: Vec<Vec<u8>> = vec![
+        build_ktx2(0, 1, 163, true, &[3u8; 64]),
+        build_ktx2(0, 2, 166, false, &[9u8; 40]),
+        build_ktx2(VK_FORMAT_BC7_SRGB, 0, 0, true, &[5u8; 64]),
+        build_ktx2(9999, 0, 0, true, &[5u8; 64]),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 3,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 1),
+            level: &[5u8; 16],
+            uncompressed: 256,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 0, 6),
+            level: &vec![5u8; 1536],
+            uncompressed: 1536,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 0, 1, 1),
+            level: &vec![5u8; 256],
+            uncompressed: 256,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 8, 2, 0, 1),
+            level: &vec![5u8; 512],
+            uncompressed: 512,
+            with_sgd: false,
+        }),
+        build_ktx2_dims(Ktx2Dims {
+            vk_format: VK_FORMAT_RGBA8_SRGB,
+            scheme: 0,
+            dfd_model: 0,
+            srgb: true,
+            dims: (8, 0, 0, 0, 1),
+            level: &[5u8; 32],
+            uncompressed: 32,
+            with_sgd: false,
+        }),
+    ];
+    for bytes in cases {
+        let geo = vec![0u8; 36];
+        let resolver = |uri: &str, _limit: usize| match uri {
+            "tex.ktx2" => Some(bytes.clone()),
+            "geo.bin" => Some(geo.clone()),
+            _ => None,
+        };
+        let asset = import_images(
+            serde_json::json!([{"uri": "tex.ktx2", "mimeType": "image/ktx2"}]),
+            serde_json::json!([]),
+            &resolver,
+        )
+        .must();
+        assert_eq!(asset.ktx2_textures.len(), 1);
+        assert_eq!(
+            asset.textures[0].image,
+            TextureImage::Unsupported {
+                format: "image/ktx2".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn gltf_ktx2_rgba8_acima_do_teto_reprova_fail_closed() {
+    // Fatia 29 da #189: decodificável acima de MAX_IMAGE_PIXELS
+    // reprova ASSET_INVALID_IMAGE no pointer, nunca Unsupported.
+    // 16_777_217 x 1 = teto + 1 pixel (nível de ~64 MiB presente).
+    let width = engine_assets::MAX_IMAGE_PIXELS as u32 + 1;
+    let level = vec![7u8; width as usize * 4];
+    let bytes = build_ktx2_dims(Ktx2Dims {
+        vk_format: VK_FORMAT_RGBA8_SRGB,
+        scheme: 0,
+        dfd_model: 0,
+        srgb: true,
+        dims: (width, 1, 0, 0, 1),
+        level: &level,
+        uncompressed: level.len() as u64,
+        with_sgd: false,
+    });
+    drop(level);
+    let cell = std::cell::RefCell::new(Some(bytes));
+    let resolver = |uri: &str, _limit: usize| match uri {
+        "big.ktx2" => cell.borrow_mut().take(),
+        "geo.bin" => Some(vec![0u8; 36]),
+        _ => None,
+    };
+    let errors = import_images(
+        serde_json::json!([{"uri": "big.ktx2", "mimeType": "image/ktx2"}]),
+        serde_json::json!([]),
+        &resolver,
+    )
+    .must_err();
+    assert!(
+        errors.iter().any(|e| e.code == "ASSET_INVALID_IMAGE"
+            && e.message.contains("teto de pixels")
+            && e.json_pointer.as_deref() == Some("/images/0")),
+        "{errors:?}"
+    );
 }
