@@ -101,7 +101,7 @@ fn quad_asset(color: [f32; 4]) -> ImportedAsset {
     );
     importer
         .import("assets/quad.gltf", document.as_bytes(), &|_, _| None)
-        .unwrap_or_else(|_| std::process::abort())
+        .expect("pixel de teste deve conter RGBA")
 }
 
 fn view() -> MeshPerspectiveView {
@@ -266,7 +266,7 @@ fn textured_quad_asset(alpha_mode: AlphaMode, left_alpha: u8) -> ImportedAsset {
             options: Default::default(),
             dependencies: vec![],
         })
-        .unwrap_or_else(|_| std::process::abort()),
+        .expect("proveniência do quad de teste deve ser válida"),
         dependencies: vec![],
         meshes: vec![Mesh {
             name: None,
