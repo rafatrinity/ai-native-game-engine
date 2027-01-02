@@ -369,9 +369,9 @@ pub struct PbrMaterial {
     /// colorFactor), se declarada.
     #[serde(default)]
     pub diffuse_transmission_color_texture: Option<TextureRef>,
-    /// `KHR_materials_dispersion.dispersion` (default 0, finito
-    /// >= 0; 20/número de Abbe, sem textura): separação cromática
-    /// do volume transmissivo. 0 = sem dispersão.
+    /// `KHR_materials_dispersion.dispersion` (default 0, finito e
+    /// não-negativo; 20/número de Abbe, sem textura): separação
+    /// cromática do volume transmissivo. 0 = sem dispersão.
     #[serde(default)]
     pub dispersion_factor: f32,
 }
