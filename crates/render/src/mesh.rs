@@ -1425,6 +1425,18 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                 .attenuation_color
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && material.anisotropy_strength.is_finite()
+            && (0.0..=1.0).contains(&material.anisotropy_strength)
+            && material.anisotropy_rotation.is_finite()
+            && material.iridescence_factor.is_finite()
+            && (0.0..=1.0).contains(&material.iridescence_factor)
+            && material.iridescence_ior.is_finite()
+            && material.iridescence_ior >= 1.0
+            && material.iridescence_thickness_minimum.is_finite()
+            && material.iridescence_thickness_minimum >= 0.0
+            && material.iridescence_thickness_maximum.is_finite()
+            && material.iridescence_thickness_maximum
+                >= material.iridescence_thickness_minimum
             // KHR_materials_specular is incompatible with unlit. An
             // ImportedAsset can be constructed directly, bypassing the
             // glTF validator, so enforce the same exclusion here too.
@@ -1448,7 +1460,16 @@ fn validate_draw(index: usize, draw: &MeshDraw<'_>) -> Result<usize, MeshRenderE
                     || material.thickness_factor != 0.0
                     || material.thickness_texture.is_some()
                     || material.attenuation_distance.is_some()
-                    || material.attenuation_color != [1.0, 1.0, 1.0]))
+                    || material.attenuation_color != [1.0, 1.0, 1.0]
+                    || material.anisotropy_strength != 0.0
+                    || material.anisotropy_rotation != 0.0
+                    || material.anisotropy_texture.is_some()
+                    || material.iridescence_factor != 0.0
+                    || material.iridescence_texture.is_some()
+                    || material.iridescence_ior != 1.3
+                    || material.iridescence_thickness_minimum != 100.0
+                    || material.iridescence_thickness_maximum != 400.0
+                    || material.iridescence_thickness_texture.is_some()))
             && material
                 .normal_texture
                 .is_none_or(|t| t.scale.is_none_or(|v| v.is_finite()));
@@ -1496,6 +1517,15 @@ fn default_material() -> PbrMaterial {
         thickness_texture: None,
         attenuation_distance: None,
         attenuation_color: [1.0, 1.0, 1.0],
+        anisotropy_strength: 0.0,
+        anisotropy_rotation: 0.0,
+        anisotropy_texture: None,
+        iridescence_factor: 0.0,
+        iridescence_texture: None,
+        iridescence_ior: 1.3,
+        iridescence_thickness_minimum: 100.0,
+        iridescence_thickness_maximum: 400.0,
+        iridescence_thickness_texture: None,
     }
 }
 
@@ -1516,6 +1546,9 @@ struct ResolvedMaterial {
     sheen_roughness: Sampled,
     transmission: Sampled,
     thickness: Sampled,
+    anisotropy: Sampled,
+    iridescence: Sampled,
+    iridescence_thickness: Sampled,
     occlusion: Option<(Rc<DecodedImage>, Sampler, f32)>,
     normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
     clearcoat_normal: Option<(Rc<DecodedImage>, Sampler, f32)>,
@@ -1687,6 +1720,27 @@ fn resolve_material(
             material.thickness_texture,
             material_index,
             "thickness",
+            warnings,
+        ),
+        anisotropy: resolve_slot(
+            asset,
+            material.anisotropy_texture,
+            material_index,
+            "anisotropy",
+            warnings,
+        ),
+        iridescence: resolve_slot(
+            asset,
+            material.iridescence_texture,
+            material_index,
+            "iridescence",
+            warnings,
+        ),
+        iridescence_thickness: resolve_slot(
+            asset,
+            material.iridescence_thickness_texture,
+            material_index,
+            "iridescenceThickness",
             warnings,
         ),
         occlusion,
@@ -2114,6 +2168,15 @@ fn shade(
     let mut sheen_roughness = f64::from(material.sheen_roughness_factor).clamp(0.0, 1.0);
     let mut transmission = f64::from(material.transmission_factor).clamp(0.0, 1.0);
     let mut thickness = f64::from(material.thickness_factor).max(0.0);
+    // KHR_materials_anisotropy: strength × B da textura; direção
+    // RG decodificada (*2-1) no plano tangente, rotacionada depois
+    // por anisotropyRotation. Sem textura, direção = rotação.
+    let mut anisotropy_strength = f64::from(material.anisotropy_strength).clamp(0.0, 1.0);
+    let mut anisotropy_direction = [1.0, 0.0];
+    // KHR_materials_iridescence: factor × R; espessura do filme =
+    // maximum sem textura, senão mix(minimum, maximum, G).
+    let mut iridescence_factor = f64::from(material.iridescence_factor).clamp(0.0, 1.0);
+    let mut iridescence_thickness = f64::from(material.iridescence_thickness_maximum).max(0.0);
     if material.unlit && uv.is_none() {
         return [albedo[0], albedo[1], albedo[2], alpha];
     }
@@ -2176,6 +2239,21 @@ fn shade(
         if let Some((image, sampler)) = &resolved.thickness {
             let texel = sample(image, *sampler, uv, derivs, false);
             thickness *= texel[1];
+        }
+        if let Some((image, sampler)) = &resolved.anisotropy {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            anisotropy_strength *= texel[2];
+            anisotropy_direction = [texel[0] * 2.0 - 1.0, texel[1] * 2.0 - 1.0];
+        }
+        if let Some((image, sampler)) = &resolved.iridescence {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            iridescence_factor *= texel[0];
+        }
+        if let Some((image, sampler)) = &resolved.iridescence_thickness {
+            let texel = sample(image, *sampler, uv, derivs, false);
+            let minimum = f64::from(material.iridescence_thickness_minimum).max(0.0);
+            iridescence_thickness =
+                minimum + (iridescence_thickness - minimum) * texel[1].clamp(0.0, 1.0);
         }
         if let Some((image, sampler, strength)) = &resolved.occlusion {
             let texel = sample(image, *sampler, uv, derivs, false);
@@ -2244,6 +2322,36 @@ fn shade(
     let dielectric_reflectance = ((ior - 1.0) / (ior + 1.0)).powi(2);
     let dielectric_f0 =
         specular_color.map(|c| (dielectric_reflectance * c).min(1.0) * specular_factor);
+    // KHR_materials_iridescence: thin-film Fresnel aproximado
+    // (declarado). Interferência de filme fino por canal
+    // (lambda RGB 650/550/450 nm): fase
+    // delta = 4*pi*ior_filme*espessura*cos_t/lambda, com cos_t por
+    // Snell (meio incidente 1); reflectância do filme
+    // 0.5*(1-cos(delta)) escalada por 4*F0_filme (clamp 1) e por
+    // specularFactor, misturada ao F0 dielétrico por
+    // iridescenceFactor. Factor 0 = F0 legado exato. IOR efetivo
+    // clampado a [1, 10] e espessura efetiva a 10000 nm (declarado,
+    // estabilidade numérica f32 do shader; mesma regra no Vulkan).
+    let dielectric_f0 = if iridescence_factor > 0.0 {
+        let film_ior = f64::from(material.iridescence_ior).clamp(1.0, 10.0);
+        let iridescence_thickness = iridescence_thickness.min(10_000.0);
+        let sin2_t = (1.0 - n_dot_v * n_dot_v) / (film_ior * film_ior);
+        let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+        let film_reflectance = ((film_ior - 1.0) / (film_ior + 1.0)).powi(2);
+        let film_scale = (4.0 * film_reflectance).min(1.0) * specular_factor;
+        let film_f0 = [650.0, 550.0, 450.0].map(|lambda| {
+            let delta =
+                4.0 * std::f64::consts::PI * film_ior * iridescence_thickness * cos_t / lambda;
+            0.5 * (1.0 - delta.cos()) * film_scale
+        });
+        [
+            dielectric_f0[0] + (film_f0[0] - dielectric_f0[0]) * iridescence_factor,
+            dielectric_f0[1] + (film_f0[1] - dielectric_f0[1]) * iridescence_factor,
+            dielectric_f0[2] + (film_f0[2] - dielectric_f0[2]) * iridescence_factor,
+        ]
+    } else {
+        dielectric_f0
+    };
     let dielectric_fresnel_max = dielectric_f0
         .iter()
         .map(|f0| f0 + (specular_factor - f0) * (1.0 - n_dot_v).powi(5))
@@ -2293,6 +2401,57 @@ fn shade(
             }
         }
     });
+    // KHR_materials_anisotropy: GGX anisotrópico com
+    // alpha = roughness^2, alphaT = alpha*(1+strength),
+    // alphaB = alpha*(1-0.9*strength) (declarado). Frame: tangente
+    // geométrica ortogonalizada à normal de sombreamento (com
+    // handedness); sem tangente geométrica, frame derivado
+    // declarado do eixo menos alinhado à normal. Direção da
+    // textura (RG *2-1; vetor ~zero cai para (1,0)) rotacionada por
+    // anisotropyRotation gira tangente/bitangente no plano.
+    // Strength 0 usa a distribuição legada exata no loop.
+    let anisotropy_alpha = roughness * roughness;
+    let alpha_t = anisotropy_alpha * (1.0 + anisotropy_strength);
+    let alpha_b = anisotropy_alpha * (1.0 - 0.9 * anisotropy_strength);
+    let (aniso_t, aniso_b) = {
+        let (t0, b0) = match tangent.and_then(|t| {
+            let t_raw = [t[0], t[1], t[2]];
+            normalize(sub(t_raw, scale(n, dot(n, t_raw)))).map(|t_norm| {
+                let handedness = if t[3] < 0.0 { -1.0 } else { 1.0 };
+                (t_norm, scale(cross(n, t_norm), handedness))
+            })
+        }) {
+            Some(frame) => frame,
+            None => {
+                let axis = if n[1].abs() < 0.9 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let t_norm = normalize(cross(axis, n)).unwrap_or([1.0, 0.0, 0.0]);
+                (t_norm, cross(n, t_norm))
+            }
+        };
+        let dir_len = (anisotropy_direction[0].powi(2) + anisotropy_direction[1].powi(2)).sqrt();
+        let dir = if dir_len > 1e-6 {
+            [
+                anisotropy_direction[0] / dir_len,
+                anisotropy_direction[1] / dir_len,
+            ]
+        } else {
+            [1.0, 0.0]
+        };
+        let rotation = f64::from(material.anisotropy_rotation);
+        let (sin_r, cos_r) = rotation.sin_cos();
+        let rotated = [
+            dir[0] * cos_r - dir[1] * sin_r,
+            dir[0] * sin_r + dir[1] * cos_r,
+        ];
+        (
+            add(scale(t0, rotated[0]), scale(b0, rotated[1])),
+            add(scale(t0, -rotated[1]), scale(b0, rotated[0])),
+        )
+    };
     let transmitted_weight = transmission * (1.0 - metallic);
     let mut sheen_rgb = [0.0; 3];
     let mut coat_rgb = [0.0; 3];
@@ -2339,8 +2498,17 @@ fn shade(
         if n_dot_l > 0.0 {
             let half = normalize(add(to_light, view)).unwrap_or(view);
             let n_dot_h = dot(n, half).max(0.0);
-            let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-            let distribution = a2 / (std::f64::consts::PI * denom * denom);
+            let distribution = if anisotropy_strength > 0.0 {
+                // D_GGX anisotrópico: 1/(pi*alphaT*alphaB*[(T.H/alphaT)^2
+                // + (B.H/alphaB)^2 + (N.H)^2]^2).
+                let t_dot_h = dot(aniso_t, half) / alpha_t;
+                let b_dot_h = dot(aniso_b, half) / alpha_b;
+                let denom = t_dot_h * t_dot_h + b_dot_h * b_dot_h + n_dot_h * n_dot_h;
+                1.0 / (std::f64::consts::PI * alpha_t * alpha_b * denom * denom)
+            } else {
+                let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+                a2 / (std::f64::consts::PI * denom * denom)
+            };
             for i in 0..3 {
                 let f0 = dielectric_f0[i] + (albedo[i] - dielectric_f0[i]) * metallic;
                 let f90 = specular_factor + (1.0 - specular_factor) * metallic;
@@ -3240,7 +3408,7 @@ pub struct MeshPbrTexture {
 /// ordem `[baseColor, metallicRoughness, normal, occlusion, emissive,
 /// specular, specularColor, clearcoat, clearcoatRoughness,
 /// clearcoatNormal, sheenColor, sheenRoughness, transmission,
-/// thickness]`.
+/// thickness, anisotropy, iridescence, iridescenceThickness]`.
 /// Slot `None` = ausente/não decodificado/`texCoord != 0` (warning já
 /// emitido na resolução, sombreia só pelos fatores nesse slot).
 #[derive(Debug, Clone, PartialEq)]
@@ -3289,8 +3457,20 @@ pub struct MeshPbrMaterial {
     pub attenuation_distance: Option<f32>,
     /// Cor de atenuação volumétrica (RGB linear).
     pub attenuation_color: [f32; 3],
+    /// Força anisotrópica (`KHR_materials_anisotropy`).
+    pub anisotropy_strength: f32,
+    /// Rotação anisotrópica em radianos.
+    pub anisotropy_rotation: f32,
+    /// Fator de iridescência (`KHR_materials_iridescence`).
+    pub iridescence_factor: f32,
+    /// IOR do filme de iridescência.
+    pub iridescence_ior: f32,
+    /// Espessura mínima do filme (nm).
+    pub iridescence_thickness_minimum: f32,
+    /// Espessura máxima do filme (nm).
+    pub iridescence_thickness_maximum: f32,
     /// Texturas por slot (ordem documentada acima).
-    pub textures: [Option<MeshPbrTexture>; 14],
+    pub textures: [Option<MeshPbrTexture>; 17],
 }
 
 /// Trecho contíguo de vértices com o mesmo material/flags, na ordem
@@ -3596,6 +3776,12 @@ fn pbr_material(
         thickness_factor: resolved.material.thickness_factor,
         attenuation_distance: resolved.material.attenuation_distance,
         attenuation_color: resolved.material.attenuation_color,
+        anisotropy_strength: resolved.material.anisotropy_strength,
+        anisotropy_rotation: resolved.material.anisotropy_rotation,
+        iridescence_factor: resolved.material.iridescence_factor,
+        iridescence_ior: resolved.material.iridescence_ior,
+        iridescence_thickness_minimum: resolved.material.iridescence_thickness_minimum,
+        iridescence_thickness_maximum: resolved.material.iridescence_thickness_maximum,
         textures: [
             slot(&resolved.base_color, true)?,
             slot(&resolved.metallic_roughness, false)?,
@@ -3611,6 +3797,9 @@ fn pbr_material(
             slot(&resolved.sheen_roughness, false)?,
             slot(&resolved.transmission, false)?,
             slot(&resolved.thickness, false)?,
+            slot(&resolved.anisotropy, false)?,
+            slot(&resolved.iridescence, false)?,
+            slot(&resolved.iridescence_thickness, false)?,
         ],
     })
 }

@@ -41,7 +41,7 @@ fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_i
 
 #[test]
 fn extensoes_importadas_com_defaults() {
-    assert_eq!(IMPORTER_VERSION, 15);
+    assert_eq!(IMPORTER_VERSION, 16);
     let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(asset.materials[0].emissive_strength, 4.0);
     assert!(!asset.materials[0].unlit);
@@ -536,6 +536,162 @@ fn transmission_volume_invalidos_reprovam_fail_closed() {
     ];
     for (mutate, pointer) in cases {
         let mut doc = transmission_volume_document();
+        mutate(&mut doc);
+        let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
+        assert!(
+            errors.iter().any(|e| {
+                matches!(
+                    e.code.as_str(),
+                    "ASSET_INVALID_MATERIAL" | "ASSET_INVALID_REFERENCE"
+                ) && e.json_pointer.as_deref() == Some(pointer)
+            }),
+            "esperado ASSET_INVALID_MATERIAL em {pointer}, veio {errors:?}"
+        );
+    }
+}
+
+fn anisotropy_iridescence_document() -> Value {
+    let mut doc = document();
+    doc["extensionsUsed"] = json!([
+        "KHR_materials_emissive_strength",
+        "KHR_materials_unlit",
+        "KHR_materials_anisotropy",
+        "KHR_materials_iridescence"
+    ]);
+    doc["extensionsRequired"] = json!(["KHR_materials_anisotropy", "KHR_materials_iridescence"]);
+    doc["materials"][0]["extensions"]["KHR_materials_anisotropy"] = json!({
+        "anisotropyStrength": 0.8,
+        "anisotropyRotation": 1.5,
+        "anisotropyTexture": {"index": 0}
+    });
+    doc["materials"][0]["extensions"]["KHR_materials_iridescence"] = json!({
+        "iridescenceFactor": 0.6,
+        "iridescenceTexture": {"index": 0},
+        "iridescenceIor": 1.8,
+        "iridescenceThicknessMinimum": 120.0,
+        "iridescenceThicknessMaximum": 480.0,
+        "iridescenceThicknessTexture": {"index": 0}
+    });
+    doc["materials"][2]["extensions"] = json!({
+        "KHR_materials_anisotropy": {},
+        "KHR_materials_iridescence": {}
+    });
+    doc["textures"] = json!([{"source": 0}]);
+    doc["images"] = json!([{
+        "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DQAAAEgQGALFXOsAAAAABJRU5ErkJggg=="
+    }]);
+    doc
+}
+
+#[test]
+fn anisotropy_iridescence_importados_com_defaults_e_texturas() {
+    let asset =
+        import(&anisotropy_iridescence_document()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.materials[0].anisotropy_strength, 0.8);
+    assert_eq!(asset.materials[0].anisotropy_rotation, 1.5);
+    assert!(asset.materials[0].anisotropy_texture.is_some());
+    assert_eq!(asset.materials[0].iridescence_factor, 0.6);
+    assert!(asset.materials[0].iridescence_texture.is_some());
+    assert_eq!(asset.materials[0].iridescence_ior, 1.8);
+    assert_eq!(asset.materials[0].iridescence_thickness_minimum, 120.0);
+    assert_eq!(asset.materials[0].iridescence_thickness_maximum, 480.0);
+    assert!(asset.materials[0].iridescence_thickness_texture.is_some());
+    assert_eq!(asset.materials[2].anisotropy_strength, 0.0);
+    assert_eq!(asset.materials[2].anisotropy_rotation, 0.0);
+    assert_eq!(asset.materials[2].iridescence_factor, 0.0);
+    assert_eq!(asset.materials[2].iridescence_ior, 1.3);
+    assert_eq!(asset.materials[2].iridescence_thickness_minimum, 100.0);
+    assert_eq!(asset.materials[2].iridescence_thickness_maximum, 400.0);
+}
+
+#[test]
+fn anisotropy_iridescence_invalidos_reprovam_fail_closed() {
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Mutate, &str)> = vec![
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_anisotropy"]["anisotropyStrength"] =
+                    json!(1.5)
+            }),
+            "/materials/0/extensions/KHR_materials_anisotropy/anisotropyStrength",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_anisotropy"]["anisotropyRotation"] =
+                    json!("lado")
+            }),
+            "/materials/0/extensions/KHR_materials_anisotropy/anisotropyRotation",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_anisotropy"]["extra"] = json!(1)
+            }),
+            "/materials/0/extensions/KHR_materials_anisotropy/extra",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_anisotropy"]["anisotropyTexture"] =
+                    json!({"index": 9})
+            }),
+            "/materials/0/extensions/KHR_materials_anisotropy/anisotropyTexture/index",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_iridescence"]["iridescenceFactor"] =
+                    json!(-0.1)
+            }),
+            "/materials/0/extensions/KHR_materials_iridescence/iridescenceFactor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_iridescence"]["iridescenceIor"] =
+                    json!(0.5)
+            }),
+            "/materials/0/extensions/KHR_materials_iridescence/iridescenceIor",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_iridescence"]
+                    ["iridescenceThicknessMinimum"] = json!(-10.0)
+            }),
+            "/materials/0/extensions/KHR_materials_iridescence/iridescenceThicknessMinimum",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_iridescence"]
+                    ["iridescenceThicknessMaximum"] = json!(50.0)
+            }),
+            "/materials/0/extensions/KHR_materials_iridescence/iridescenceThicknessMaximum",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][0]["extensions"]["KHR_materials_iridescence"]
+                    ["iridescenceThicknessTexture"] = json!({"index": 9})
+            }),
+            "/materials/0/extensions/KHR_materials_iridescence/iridescenceThicknessTexture/index",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_anisotropy"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_anisotropy",
+        ),
+        (
+            Box::new(|d| {
+                d["materials"][1]["extensions"]["KHR_materials_iridescence"] = json!({});
+            }),
+            "/materials/1/extensions/KHR_materials_iridescence",
+        ),
+        (
+            Box::new(|d| {
+                d["extensionsUsed"] =
+                    json!(["KHR_materials_emissive_strength", "KHR_materials_unlit"]);
+            }),
+            "/extensionsUsed",
+        ),
+    ];
+    for (mutate, pointer) in cases {
+        let mut doc = anisotropy_iridescence_document();
         mutate(&mut doc);
         let errors = import(&doc).err().unwrap_or_else(|| std::process::abort());
         assert!(

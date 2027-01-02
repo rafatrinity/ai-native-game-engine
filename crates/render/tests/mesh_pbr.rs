@@ -54,6 +54,15 @@ fn material(color: [f32; 4]) -> PbrMaterial {
         thickness_texture: None,
         attenuation_distance: None,
         attenuation_color: [1.0, 1.0, 1.0],
+        anisotropy_strength: 0.0,
+        anisotropy_rotation: 0.0,
+        anisotropy_texture: None,
+        iridescence_factor: 0.0,
+        iridescence_texture: None,
+        iridescence_ior: 1.3,
+        iridescence_thickness_minimum: 100.0,
+        iridescence_thickness_maximum: 400.0,
+        iridescence_thickness_texture: None,
     }
 }
 
@@ -3895,7 +3904,7 @@ fn ior_specular_controlam_f0_dieletrico_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].ior, 0.0);
     assert_eq!(scene.materials[0].specular_color_factor, [1.0, 0.0, 0.0]);
-    assert_eq!(scene.materials[0].textures.len(), 14);
+    assert_eq!(scene.materials[0].textures.len(), 17);
     let mut bad = material([1.0, 0.0, 0.0, 1.0]);
     bad.specular_factor = 2.0;
     let bad_asset = quad_asset(bad);
@@ -4129,7 +4138,7 @@ fn clearcoat_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].clearcoat_factor, 0.75);
     assert_eq!(scene.materials[0].clearcoat_roughness_factor, 0.3);
-    assert_eq!(scene.materials[0].textures.len(), 14);
+    assert_eq!(scene.materials[0].textures.len(), 17);
 }
 
 #[test]
@@ -4330,7 +4339,7 @@ fn sheen_reflete_sobre_base_escura_cpu() {
         .unwrap_or_else(|_| std::process::abort());
     assert_eq!(scene.materials[0].sheen_color_factor, [0.9, 0.5, 0.25]);
     assert_eq!(scene.materials[0].sheen_roughness_factor, 0.6);
-    assert_eq!(scene.materials[0].textures.len(), 14);
+    assert_eq!(scene.materials[0].textures.len(), 17);
 }
 
 #[test]
@@ -4499,7 +4508,7 @@ fn transmission_substitui_difuso_e_volume_atenua_cpu() {
     assert_eq!(scene.materials[0].thickness_factor, 2.5);
     assert_eq!(scene.materials[0].attenuation_distance, Some(4.0));
     assert_eq!(scene.materials[0].attenuation_color, [0.9, 0.5, 0.25]);
-    assert_eq!(scene.materials[0].textures.len(), 14);
+    assert_eq!(scene.materials[0].textures.len(), 17);
 }
 
 #[test]
@@ -4575,5 +4584,246 @@ fn texturas_transmission_thickness_multiplicam_fatores_cpu() {
     assert!(
         bright[0] > opaque[0] + 20,
         "transmissionTexture controla a transmissão: {opaque:?} vs {bright:?}"
+    );
+}
+
+#[test]
+fn anisotropy_alonga_highlight_e_iridescence_tinge_f0_cpu() {
+    let side_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        // toLight = normalize([0.6, 0, 0.8]): half deslocado em +X.
+        direction: [-0.6, 0.0, -0.8],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let front_light = MeshLight {
+        direction: [0.0, 0.0, -1.0],
+        ..side_light
+    };
+    let render = |mat: PbrMaterial, light: MeshLight| {
+        let asset = quad_asset(mat);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    // Albedo preto: só o especular dielétrico aparece.
+    let mut base = material([0.0, 0.0, 0.0, 1.0]);
+    base.roughness_factor = 0.35;
+    let legacy = render(base.clone(), side_light);
+    let mut aniso = base.clone();
+    aniso.anisotropy_strength = 1.0;
+    // Sem tangente geométrica: frame derivado (t=+X) alonga o GGX
+    // na direção do half deslocado.
+    let stretched = render(aniso.clone(), side_light);
+    assert!(
+        stretched[0] > legacy[0] + 20,
+        "anisotropia alonga o highlight: {stretched:?} vs {legacy:?}"
+    );
+    // Rotação de 90 graus gira o eixo: highlight some.
+    aniso.anisotropy_rotation = std::f32::consts::FRAC_PI_2;
+    let rotated = render(aniso, side_light);
+    assert!(
+        stretched[0] > rotated[0] + 20,
+        "rotação gira o eixo anisotrópico: {rotated:?} vs {stretched:?}"
+    );
+    // Strength 0 com rotação declarada = legado byte a byte.
+    let mut zero = base.clone();
+    zero.anisotropy_rotation = 1.0;
+    assert_eq!(render(zero, side_light), legacy);
+
+    // Iridescência: filme de 400 nm tinge o F0 (R alto, G baixo);
+    // factor 0 = legado exato.
+    base.roughness_factor = 0.5;
+    let legacy_front = render(base.clone(), front_light);
+    let mut film = base.clone();
+    film.iridescence_factor = 1.0;
+    let tinted = render(film.clone(), front_light);
+    assert!(
+        tinted[0] > tinted[1] + 20 && tinted[1] < legacy_front[1],
+        "thin-film tinge o F0 por canal: {tinted:?} vs {legacy_front:?}"
+    );
+    // Espessura menor muda a interferência: G sobe.
+    film.iridescence_thickness_minimum = 100.0;
+    film.iridescence_thickness_maximum = 100.0;
+    let thin = render(film, front_light);
+    assert!(
+        thin[1] > tinted[1] + 20,
+        "espessura muda a interferência: {thin:?} vs {tinted:?}"
+    );
+    let mut no_film = base.clone();
+    no_film.iridescence_thickness_maximum = 100.0;
+    assert_eq!(render(no_film, front_light), legacy_front);
+
+    // Asset direto inválido / unlit+anisotropy/iridescence reprova.
+    for mutate in [
+        (|m: &mut PbrMaterial| m.anisotropy_strength = 2.0) as fn(&mut PbrMaterial),
+        |m: &mut PbrMaterial| m.anisotropy_rotation = f32::NAN,
+        |m: &mut PbrMaterial| m.iridescence_factor = -1.0,
+        |m: &mut PbrMaterial| m.iridescence_ior = 0.5,
+        |m: &mut PbrMaterial| m.iridescence_thickness_minimum = -1.0,
+        |m: &mut PbrMaterial| m.iridescence_thickness_maximum = 50.0,
+        |m: &mut PbrMaterial| {
+            m.unlit = true;
+            m.anisotropy_strength = 0.5;
+        },
+        |m: &mut PbrMaterial| {
+            m.unlit = true;
+            m.iridescence_factor = 0.5;
+        },
+    ] {
+        let mut bad = material([1.0, 1.0, 1.0, 1.0]);
+        mutate(&mut bad);
+        let asset = quad_asset(bad);
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        assert!(matches!(
+            render_meshes_ortho(&[draw], view()),
+            Err(MeshRenderError::InvalidDraw { .. })
+        ));
+    }
+    // Cena GPU preparada carrega fatores e os dezessete slots.
+    let mut mat = material([1.0, 1.0, 1.0, 1.0]);
+    mat.anisotropy_strength = 0.8;
+    mat.anisotropy_rotation = 1.5;
+    mat.iridescence_factor = 0.6;
+    mat.iridescence_ior = 1.8;
+    mat.iridescence_thickness_minimum = 120.0;
+    mat.iridescence_thickness_maximum = 480.0;
+    let asset = quad_asset(mat);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    let pview = MeshPerspectiveView {
+        width: 32,
+        height: 32,
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 100.0,
+        camera_position: [0.0, 0.0, 3.0],
+        camera_rotation: [0.0, 0.0, 0.0, 1.0],
+    };
+    let scene = build_mesh_pbr_scene_perspective(&[draw], pview, &[])
+        .unwrap_or_else(|_| std::process::abort());
+    assert_eq!(scene.materials[0].anisotropy_strength, 0.8);
+    assert_eq!(scene.materials[0].anisotropy_rotation, 1.5);
+    assert_eq!(scene.materials[0].iridescence_factor, 0.6);
+    assert_eq!(scene.materials[0].iridescence_ior, 1.8);
+    assert_eq!(scene.materials[0].iridescence_thickness_minimum, 120.0);
+    assert_eq!(scene.materials[0].iridescence_thickness_maximum, 480.0);
+    assert_eq!(scene.materials[0].textures.len(), 17);
+}
+
+#[test]
+fn texturas_anisotropy_iridescence_controlam_cpu() {
+    let tex = |pixels: Vec<u8>| Texture {
+        sampler: Sampler::default(),
+        image: TextureImage::Decoded(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels,
+        }),
+    };
+    let slot = |texture: usize| {
+        Some(TextureRef {
+            texture,
+            tex_coord: 0,
+            scale: None,
+            strength: None,
+        })
+    };
+    let side_light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        direction: [-0.6, 0.0, -0.8],
+        color: [1.0; 3],
+        intensity: 1.0,
+        range: None,
+        angle_deg: None,
+        inner_angle_deg: None,
+        cast_shadow: false,
+    };
+    let front_light = MeshLight {
+        direction: [0.0, 0.0, -1.0],
+        ..side_light
+    };
+    let render = |asset: &ImportedAsset, light: MeshLight| {
+        let draw = MeshDraw {
+            asset,
+            transform: Transform::default().into(),
+            animation: None,
+        };
+        let out = render_meshes_ortho_with_lights(&[draw], view(), &[light])
+            .unwrap_or_else(|_| std::process::abort());
+        center_pixel(&out.frame)
+    };
+    let mut mat = material([0.0, 0.0, 0.0, 1.0]);
+    mat.roughness_factor = 0.35;
+    mat.anisotropy_strength = 1.0;
+    mat.anisotropy_texture = slot(0);
+    mat.iridescence_factor = 1.0;
+    mat.iridescence_texture = slot(1);
+    mat.iridescence_thickness_texture = slot(2);
+    let mut asset = quad_asset(mat);
+    asset.meshes[0].primitives[0].tex_coords =
+        Some(vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    // Direção RG=(1,0), B=1: highlight alongado em X.
+    asset.textures = vec![
+        tex(vec![255, 128, 255, 255]),
+        tex(vec![0, 0, 0, 255]),
+        tex(vec![0, 255, 0, 255]),
+    ];
+    let stretched = render(&asset, side_light);
+    // Direção RG=(0,1): eixo gira para Y, highlight some.
+    asset.textures[0] = tex(vec![128, 255, 255, 255]);
+    let turned = render(&asset, side_light);
+    assert!(
+        stretched[0] > turned[0] + 20,
+        "anisotropyTexture RG gira a direção: {turned:?} vs {stretched:?}"
+    );
+    // B=0 zera a força: volta ao legado (bem abaixo do alongado).
+    asset.textures[0] = tex(vec![255, 128, 0, 255]);
+    let zeroed = render(&asset, side_light);
+    assert!(
+        stretched[0] > zeroed[0] + 20,
+        "anisotropyTexture B controla a força: {zeroed:?} vs {stretched:?}"
+    );
+    // Iridescência texturizada: R=255 liga o filme (G da espessura
+    // em 255 = maximum 400 tinge R>G); R=0 desliga.
+    asset.materials[0].roughness_factor = 0.5;
+    asset.materials[0].anisotropy_strength = 0.0;
+    asset.textures[1] = tex(vec![255, 0, 0, 255]);
+    let tinted = render(&asset, front_light);
+    assert!(
+        tinted[0] > tinted[1] + 20,
+        "iridescenceTexture R liga o filme: {tinted:?}"
+    );
+    // G=0 na espessura = minimum 100: interferência muda, G sobe.
+    asset.textures[2] = tex(vec![0, 0, 0, 255]);
+    let thin = render(&asset, front_light);
+    assert!(
+        thin[1] > tinted[1] + 20,
+        "iridescenceThicknessTexture G interpola a espessura: {thin:?} vs {tinted:?}"
+    );
+    asset.textures[1] = tex(vec![0, 0, 0, 255]);
+    let plain = render(&asset, front_light);
+    assert!(
+        (i16::from(plain[0]) - i16::from(plain[1])).abs() <= 1,
+        "R=0 desliga o filme (cinza legado): {plain:?}"
     );
 }
