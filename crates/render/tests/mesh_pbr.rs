@@ -1611,3 +1611,50 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
         .unwrap_or_else(|_| std::process::abort());
     assert!(warned.warnings.iter().any(|w| w.contains("cast_shadow")));
 }
+
+#[test]
+fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
+    let receiver = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let occluder = quad_asset(material([1.0, 1.0, 1.0, 1.0]));
+    let draws = [
+        MeshDraw {
+            asset: &receiver,
+            transform: Transform {
+                position: [0.0, 0.0, -1.0],
+                scale: [2.0, 2.0, 1.0],
+                ..Transform::default()
+            }.into(),
+        },
+        MeshDraw {
+            asset: &occluder,
+            // Fora do frustum ortográfico da câmera; alinhado com o
+            // receiver ao longo da direção de emissão da luz.
+            transform: Transform {
+                position: [4.5, 4.5, 0.0],
+                scale: [0.5, 0.5, 1.0],
+                ..Transform::default()
+            }.into(),
+        },
+    ];
+    let light = MeshLight {
+        kind: MeshLightKind::Directional,
+        position: [0.0; 3],
+        direction: [-0.9, -0.9, -0.2],
+        color: [1.0; 3],
+        intensity: 2.0,
+        range: None,
+        angle_deg: None,
+        cast_shadow: false,
+    };
+    let lit = render_meshes_ortho_with_lights(&draws, view(), &[light])
+        .unwrap_or_else(|_| std::process::abort());
+    let shadowed = render_meshes_ortho_with_lights(
+        &draws, view(), &[MeshLight { cast_shadow: true, ..light }],
+    ).unwrap_or_else(|_| std::process::abort());
+    assert!(
+        u16::from(center_pixel(&lit.frame)[0]) > u16::from(center_pixel(&shadowed.frame)[0]) + 30,
+        "caster fora da câmera deve sombrear: lit={:?}, shadow={:?}",
+        center_pixel(&lit.frame), center_pixel(&shadowed.frame)
+    );
+    assert_eq!(lit.triangles_drawn, shadowed.triangles_drawn);
+}

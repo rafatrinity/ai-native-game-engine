@@ -715,36 +715,77 @@ impl ShadowMap {
         }
     }
 }
-/// Clip a caster against the spot light near plane before perspective projection.
-/// Intersections preserve the planar surface instead of dropping the whole
-/// triangle when only one vertex lies behind the light.
-fn clip_spot_triangle_near(points: [V3; 3], origin: V3, forward: V3) -> Vec<[V3; 3]> {
-    const NEAR: f64 = 1e-6;
-    let mut polygon = Vec::with_capacity(4);
-    for i in 0..3 {
-        let current = points[i];
-        let next = points[(i + 1) % 3];
-        let current_t = dot(sub(current, origin), forward);
-        let next_t = dot(sub(next, origin), forward);
-        let current_inside = current_t >= NEAR;
-        let next_inside = next_t >= NEAR;
-        if current_inside {
-            polygon.push(current);
-        }
-        if current_inside != next_inside {
-            let denominator = next_t - current_t;
+/// Clip a polygon against a linear half-space, preserving intersections.
+fn clip_shadow_polygon(
+    polygon: Vec<V3>,
+    signed_distance: impl Fn(V3) -> f64,
+) -> Vec<V3> {
+    if polygon.is_empty() {
+        return polygon;
+    }
+    let mut clipped = Vec::with_capacity(polygon.len() + 1);
+    for i in 0..polygon.len() {
+        let current = polygon[i];
+        let previous = polygon[(i + polygon.len() - 1) % polygon.len()];
+        let current_distance = signed_distance(current);
+        let previous_distance = signed_distance(previous);
+        let current_inside = current_distance >= 0.0;
+        let previous_inside = previous_distance >= 0.0;
+        if current_inside != previous_inside {
+            let denominator = previous_distance - current_distance;
             if denominator.is_finite() && denominator.abs() > f64::EPSILON {
-                let amount = ((NEAR - current_t) / denominator).clamp(0.0, 1.0);
-                polygon.push(add(current, scale(sub(next, current), amount)));
+                let amount = (previous_distance / denominator).clamp(0.0, 1.0);
+                clipped.push(add(previous, scale(sub(current, previous), amount)));
             }
         }
+        if current_inside {
+            clipped.push(current);
+        }
     }
+    clipped
+}
+
+/// Clip a caster to the spot light near/far and four cone planes.
+/// A triangle crossing a plane is clipped, not discarded wholesale.
+fn clip_spot_triangle_frustum(
+    points: [V3; 3],
+    origin: V3,
+    forward: V3,
+    right: V3,
+    up: V3,
+    tan_half: f64,
+    range: Option<f64>,
+) -> Vec<[V3; 3]> {
+    const NEAR: f64 = 1e-6;
+    let depth = |point: V3| dot(sub(point, origin), forward);
+    let mut polygon = points.to_vec();
+    polygon = clip_shadow_polygon(polygon, |point| depth(point) - NEAR);
+    if let Some(far) = range {
+        polygon = clip_shadow_polygon(polygon, |point| far - depth(point));
+    }
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half + dot(sub(point, origin), right)
+    });
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half - dot(sub(point, origin), right)
+    });
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half + dot(sub(point, origin), up)
+    });
+    polygon = clip_shadow_polygon(polygon, |point| {
+        depth(point) * tan_half - dot(sub(point, origin), up)
+    });
     if polygon.len() < 3 {
         return Vec::new();
     }
     (1..polygon.len() - 1)
         .map(|i| [polygon[0], polygon[i], polygon[i + 1]])
         .collect()
+}
+
+fn faces_light(points: [V3; 3], forward: V3) -> bool {
+    let face = cross(sub(points[1], points[0]), sub(points[2], points[0]));
+    dot(face, scale(forward, -1.0)) > 0.0
 }
 
 fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<ShadowMap> {
@@ -791,6 +832,9 @@ fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<Shado
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
         for tri in casters {
+            if !faces_light(tri.points, forward) {
+                continue;
+            }
             for point in tri.points {
                 let (uv, _) = map.project(point)?;
                 for axis in 0..2 {
@@ -810,8 +854,19 @@ fn build_shadow_map(light: &ResolvedLight, casters: &[Triangle]) -> Option<Shado
         map.bias = map.extent[0].max(map.extent[1]) / SHADOW_RESOLUTION as f64 * 2.0;
     }
     for tri in casters {
+        if !faces_light(tri.points, map.forward) {
+            continue;
+        }
         let clipped = if perspective {
-            clip_spot_triangle_near(tri.points, map.origin, map.forward)
+            clip_spot_triangle_frustum(
+                tri.points,
+                map.origin,
+                map.forward,
+                map.right,
+                map.up,
+                map.tan_half,
+                light.range,
+            )
         } else {
             vec![tri.points]
         };
@@ -1291,6 +1346,9 @@ fn render_meshes(
 
     let mut warnings = light_warnings;
     let mut opaque: Vec<Triangle> = Vec::new();
+    // Shadow casters are collected before camera backface/near/far clipping:
+    // an off-screen object may still occlude a visible receiver.
+    let mut shadow_casters: Vec<Triangle> = Vec::new();
     let mut blended: Vec<Triangle> = Vec::new();
     for (draw_index, draw) in draws.iter().enumerate() {
         let instances = resolve_instances(draw_index, draw)?;
@@ -1330,9 +1388,6 @@ fn render_meshes(
                         Projection::Ortho { .. } => face_normal[2],
                         Projection::Perspective { .. } => dot(face_normal, scale(centroid, -1.0)),
                     };
-                    if facing <= 0.0 && !material.double_sided {
-                        continue;
-                    }
                     let flip = facing < 0.0;
                     let normals = idx.map(|i| {
                         let n = prim.normals.as_ref().map_or(face_normal, |ns| {
@@ -1377,6 +1432,20 @@ fn render_meshes(
                         .tex_coords
                         .as_ref()
                         .map(|uvs| idx.map(|i| [f64::from(uvs[i][0]), f64::from(uvs[i][1])]));
+                    if material.alpha_mode != AlphaMode::Blend {
+                        shadow_casters.push(Triangle {
+                            points,
+                            normals,
+                            tangents,
+                            uvs,
+                            material: Rc::clone(&resolved),
+                            centroid_z: centroid[2],
+                        });
+                    }
+                    // Camera visibility must not decide whether geometry casts a shadow.
+                    if facing <= 0.0 && !material.double_sided {
+                        continue;
+                    }
                     // Perspectiva: clipa contra near/far antes de
                     // projetar (atributos interpolados no corte);
                     // polígono resultante vira fan de triângulos.
@@ -1418,7 +1487,7 @@ fn render_meshes(
     blended.sort_by(|a, b| a.centroid_z.total_cmp(&b.centroid_z));
     for light in &mut resolved_lights {
         if light.cast_shadow && light.kind != MeshLightKind::Point {
-            light.shadow = build_shadow_map(light, &opaque);
+            light.shadow = build_shadow_map(light, &shadow_casters);
         }
     }
 
@@ -1629,40 +1698,49 @@ fn render_meshes(
 
 #[cfg(test)]
 mod shadow_clip_tests {
-    use super::{clip_spot_triangle_near, dot, sub, V3};
+    use super::{
+        clip_spot_triangle_frustum, faces_light, dot, sub, V3,
+    };
 
     #[test]
-    fn spot_shadow_clips_crossing_triangle_instead_of_dropping_it() {
+    fn spot_shadow_clips_to_all_cone_planes_and_range() {
         let origin: V3 = [0.0; 3];
         let forward: V3 = [0.0, 0.0, 1.0];
-        let crossing = [[-1.0, 0.0, -1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]];
-        let clipped = clip_spot_triangle_near(crossing, origin, forward);
-        assert_eq!(clipped.len(), 2, "um vértice fora gera quad clipado/fan");
-        for triangle in &clipped {
-            for point in triangle {
-                assert!(dot(sub(*point, origin), forward) >= 1e-6 - 1e-12);
-            }
-        }
-        // O polígono recortado permanece no plano original (z = função linear de x).
-        for triangle in &clipped {
-            for point in triangle {
-                assert!((point[2] - (1.5 * point[0] + 1.5 * point[1] + 0.5)).abs() < 1e-9);
-            }
-        }
-        assert!(clip_spot_triangle_near(
-            [[0.0, 0.0, -3.0], [1.0, 0.0, -2.0], [0.0, 1.0, -1.0]],
-            origin,
-            forward,
-        )
-        .is_empty());
-        assert_eq!(
-            clip_spot_triangle_near(
-                [[0.0, 0.0, 1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 3.0]],
-                origin,
-                forward,
-            )
-            .len(),
-            1
+        let right: V3 = [1.0, 0.0, 0.0];
+        let up: V3 = [0.0, 1.0, 0.0];
+        let crossing = [[-2.0, 0.0, 1.0], [0.5, 0.0, 2.0], [0.0, 0.5, 2.0]];
+        let clipped = clip_spot_triangle_frustum(
+            crossing, origin, forward, right, up, 0.5, Some(3.0),
         );
+        assert!(!clipped.is_empty(), "triângulo cruza o cone");
+        for triangle in &clipped {
+            for point in triangle {
+                let depth = dot(sub(*point, origin), forward);
+                assert!(depth >= 1e-6 - 1e-10 && depth <= 3.0 + 1e-10);
+                assert!(dot(sub(*point, origin), right).abs() <= depth * 0.5 + 1e-10);
+                assert!(dot(sub(*point, origin), up).abs() <= depth * 0.5 + 1e-10);
+            }
+        }
+        assert!(clip_spot_triangle_frustum(
+            [[3.0, 0.0, 1.0], [4.0, 0.0, 2.0], [3.0, 1.0, 2.0]],
+            origin, forward, right, up, 0.5, Some(3.0),
+        ).is_empty(), "caster totalmente fora do cone lateral");
+        assert!(clip_spot_triangle_frustum(
+            [[0.0, 0.0, 4.0], [0.2, 0.0, 4.0], [0.0, 0.2, 4.0]],
+            origin, forward, right, up, 0.5, Some(3.0),
+        ).is_empty(), "caster além do far/range");
+        assert!(clip_spot_triangle_frustum(
+            [[0.0, 0.0, -3.0], [0.2, 0.0, -2.0], [0.0, 0.2, -1.0]],
+            origin, forward, right, up, 0.5, Some(3.0),
+        ).is_empty(), "caster atrás do near");
+    }
+
+    #[test]
+    fn shadow_map_culls_backfaces_independently_of_double_sided_material() {
+        let front: [V3; 3] = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let back = [front[0], front[2], front[1]];
+        let forward: V3 = [0.0, 0.0, -1.0];
+        assert!(faces_light(front, forward));
+        assert!(!faces_light(back, forward));
     }
 }
