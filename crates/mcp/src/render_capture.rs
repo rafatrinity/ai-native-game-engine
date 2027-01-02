@@ -2328,7 +2328,7 @@ mod tests {
             .unwrap_or_default()
             .replace(
                 r#""nodes":[{"mesh":0}]"#,
-                r#""nodes":[{"translation":[2.0,0.0,0.0],"rotation":[0.0,0.0,0.7071067811865475,0.7071067811865476],"scale":[2.0,1.0,1.0],"children":[1]},{"mesh":0}]"#,
+                r#""nodes":[{"translation":[0.75,0.0,0.0],"rotation":[0.0,0.0,0.7071067811865475,0.7071067811865476],"scale":[2.0,1.0,1.0],"children":[1]},{"mesh":0}]"#,
             );
         assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
         let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","transform":{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]},"components":[{"type":"mesh_renderer","mesh":{"path":"assets/hero.gltf"},"material":"materials/hero.material.json"}]}]}"#;
@@ -2346,7 +2346,7 @@ mod tests {
             &[16, 24, 40, 255],
             "centro livre: quad deslocado pelo nó"
         );
-        let rotated_and_scaled = ((10 * 128) + 112) * 4;
+        let rotated_and_scaled = ((10 * 128) + 100) * 4;
         let px = &frame.pixels[rotated_and_scaled..rotated_and_scaled + 4];
         assert!(
             px[0] > 100 && px[0] > px[1],
