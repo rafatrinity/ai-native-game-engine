@@ -319,13 +319,12 @@ fn canais_duplicados_para_mesmo_no_e_path_reprovam() {
     );
 }
 
-
 #[test]
 fn no_sem_skin_com_atributos_de_skinning_reprova() {
     let mut doc = document();
-    doc["nodes"][0]
-        .as_object_mut()
-        .map(|node| { node.remove("skin"); });
+    doc["nodes"][0].as_object_mut().map(|node| {
+        node.remove("skin");
+    });
     let diagnostics = import(&doc).err().unwrap_or_default();
     assert!(
         diagnostics.iter().any(|diagnostic| {
