@@ -1629,6 +1629,7 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                     .map(|spec| MeshDraw {
                         asset: &imported[&spec.path],
                         transform: spec.transform,
+                        animation: None,
                     })
                     .collect();
                 let projection = camera_component

@@ -56,9 +56,9 @@ pub mod vulkan;
 
 pub use mesh::{
     render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
-    render_meshes_perspective_with_lights, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView,
-    MeshRender, MeshRenderError, MeshView, MAX_MESH_LIGHTS, MAX_MESH_PIXELS, MAX_MESH_TRIANGLES,
-    MESH_LIGHT_DIR,
+    render_meshes_perspective_with_lights, MeshAnimation, MeshDraw, MeshLight, MeshLightKind,
+    MeshPerspectiveView, MeshRender, MeshRenderError, MeshView, MAX_MESH_LIGHTS, MAX_MESH_PIXELS,
+    MAX_MESH_TRIANGLES, MESH_LIGHT_DIR,
 };
 pub use png::{decode_png, decode_png_cancellable, encode_png, encode_png_cancellable, PngError};
 pub use raster::{

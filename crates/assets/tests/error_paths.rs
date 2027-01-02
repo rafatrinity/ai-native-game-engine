@@ -655,15 +655,11 @@ fn valid_variants_import_with_defaults() {
     let Ok(asset) = result else { return };
     assert_eq!(asset.dependencies[0].uri, "textures/hero.png");
 
-    // Skin/animação/câmera com referências válidas importam (dados fora).
+    // Câmera com referência válida importa. Skin/animação têm testes
+    // dedicados em skinning_animation.rs (fatia 12 da #155).
     let mut document = valid_document();
     document["cameras"] = json!([{"type": "perspective"}]);
-    document["nodes"] = json!([{"mesh": 0, "camera": 0, "skin": 0}]);
-    document["skins"] = json!([{"joints": [0], "skeleton": 0, "inverseBindMatrices": 3}]);
-    document["animations"] = json!([{
-        "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
-        "samplers": [{"input": 3, "output": 0}]
-    }]);
+    document["nodes"] = json!([{"mesh": 0, "camera": 0}]);
     let result = import(&document);
     assert!(result.is_ok(), "{result:?}");
 }

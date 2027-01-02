@@ -3,13 +3,14 @@
 
 use engine_artifact::{ArtifactIdentity, ArtifactInputFile, ArtifactProvenance, ArtifactToolchain};
 use engine_assets::{
-    AlphaMode, DecodedImage, FilterMode, ImportedAsset, Mesh, Node, PbrMaterial, Primitive,
-    Sampler, Texture, TextureImage, TextureRef, WrapMode,
+    AlphaMode, Animation, AnimationChannel, AnimationInterpolation, AnimationPath,
+    AnimationSampler, DecodedImage, FilterMode, ImportedAsset, Mesh, Node, PbrMaterial, Primitive,
+    Sampler, Skin, Texture, TextureImage, TextureRef, WrapMode,
 };
 use engine_render::{
     render_meshes_ortho, render_meshes_ortho_with_lights, render_meshes_perspective,
-    render_meshes_perspective_with_lights, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView,
-    MeshRenderError, MeshView, OrthoView,
+    render_meshes_perspective_with_lights, MeshAnimation, MeshDraw, MeshLight, MeshLightKind,
+    MeshPerspectiveView, MeshRenderError, MeshView, OrthoView,
 };
 use engine_scene::Transform;
 
@@ -66,6 +67,8 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
                 tangents: None,
                 indices: vec![0, 1, 2, 0, 2, 3],
                 material: Some(0),
+                joints: None,
+                weights: None,
             }],
         }],
         materials: vec![material],
@@ -73,6 +76,8 @@ fn quad_asset(material: PbrMaterial) -> ImportedAsset {
         textures: vec![],
         nodes: vec![],
         scene_roots: vec![],
+        skins: vec![],
+        animations: vec![],
     }
 }
 
@@ -102,6 +107,7 @@ fn quad_pbr_sombreado_e_deterministico() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
@@ -132,10 +138,12 @@ fn oclusao_por_depth_independe_da_ordem() {
         MeshDraw {
             asset: &green,
             transform: far.into(),
+            animation: None,
         },
         MeshDraw {
             asset: &red,
             transform: near.into(),
+            animation: None,
         },
     ];
     let a = render_meshes_ortho(&draws, view()).unwrap_or_else(|_| std::process::abort());
@@ -154,6 +162,7 @@ fn backface_e_cullado_e_double_sided_desenha() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let culled = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(culled.triangles_drawn, 0);
@@ -163,6 +172,7 @@ fn backface_e_cullado_e_double_sided_desenha() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let drawn = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(drawn.triangles_drawn, 2);
@@ -178,6 +188,7 @@ fn alpha_mask_descarta_e_blend_mistura() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -191,6 +202,7 @@ fn alpha_mask_descarta_e_blend_mistura() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -213,6 +225,7 @@ fn textura_declarada_gera_warning_explicito() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -254,7 +267,8 @@ fn invalidos_reprovam_sem_frame() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: bad_transform.into()
+                transform: bad_transform.into(),
+                animation: None,
             }],
             view()
         ),
@@ -266,7 +280,8 @@ fn invalidos_reprovam_sem_frame() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &broken,
-                transform: Transform::default().into()
+                transform: Transform::default().into(),
+                animation: None,
             }],
             view()
         ),
@@ -286,6 +301,7 @@ fn transform_move_e_escala_o_quad() {
         &[MeshDraw {
             asset: &asset,
             transform: moved.into(),
+            animation: None,
         }],
         view(),
     )
@@ -317,6 +333,7 @@ fn metalico_emissivo_sem_normais_e_rotacao() {
         &[MeshDraw {
             asset: &asset,
             transform: rotated.into(),
+            animation: None,
         }],
         view(),
     )
@@ -334,7 +351,8 @@ fn teto_de_triangulos_e_material_invalido() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: Transform::default().into()
+                transform: Transform::default().into(),
+                animation: None,
             }],
             view()
         ),
@@ -347,7 +365,8 @@ fn teto_de_triangulos_e_material_invalido() {
         render_meshes_ortho(
             &[MeshDraw {
                 asset: &asset,
-                transform: Transform::default().into()
+                transform: Transform::default().into(),
+                animation: None,
             }],
             view()
         ),
@@ -361,6 +380,7 @@ fn vista_e_draw_invalidos_sem_frame() {
     let draw = [MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     }];
     for bad_ortho in [
         OrthoView {
@@ -430,7 +450,8 @@ fn geometria_e_transform_invalidos() {
             render_meshes_ortho(
                 &[MeshDraw {
                     asset,
-                    transform: Transform::default().into()
+                    transform: Transform::default().into(),
+                    animation: None,
                 }],
                 view()
             ),
@@ -455,6 +476,7 @@ fn geometria_e_transform_invalidos() {
             &[MeshDraw {
                 asset: &base,
                 transform: transform.into(),
+                animation: None,
             }],
             view()
         )
@@ -472,6 +494,7 @@ fn sem_material_degenerado_e_fora_da_tela() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -485,6 +508,7 @@ fn sem_material_degenerado_e_fora_da_tela() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -500,6 +524,7 @@ fn sem_material_degenerado_e_fora_da_tela() {
                 ..Transform::default()
             }
             .into(),
+            animation: None,
         }],
         view(),
     )
@@ -523,6 +548,7 @@ fn normal_escala_nao_uniforme_usa_inversa_transposta() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -535,6 +561,7 @@ fn normal_escala_nao_uniforme_usa_inversa_transposta() {
                 ..Transform::default()
             }
             .into(),
+            animation: None,
         }],
         view(),
     )
@@ -560,6 +587,7 @@ fn camera_orientacao_gira_vista_e_culling() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         turned,
     )
@@ -576,6 +604,7 @@ fn camera_orientacao_gira_vista_e_culling() {
             ..Transform::default()
         }
         .into(),
+        animation: None,
     };
     let out = render_meshes_ortho(&[draw], turned).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 2);
@@ -654,6 +683,7 @@ fn base_color_texture_amostrada_com_uv_e_nearest() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -677,6 +707,7 @@ fn wrap_repeat_e_bilinear_sao_deterministicos() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
@@ -690,6 +721,7 @@ fn wrap_repeat_e_bilinear_sao_deterministicos() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -717,6 +749,7 @@ fn textura_ktx2_e_normal_geram_warning_explicito() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -751,6 +784,7 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -774,6 +808,7 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
         let draw = MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         };
         let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
         let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
@@ -789,6 +824,7 @@ fn slots_mr_emissive_occlusion_e_wraps_amostram() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -814,6 +850,7 @@ fn bilinear_srgb_interpola_em_linear() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -842,6 +879,7 @@ fn min_filter_respeitado_sob_minificacao() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -865,6 +903,7 @@ fn min_filter_respeitado_sob_minificacao() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         view(),
     )
@@ -905,6 +944,7 @@ fn normal_map_perturba_com_tbn_e_handedness() {
             &[MeshDraw {
                 asset,
                 transform: Transform::default().into(),
+                animation: None,
             }],
             view(),
         )
@@ -973,6 +1013,7 @@ fn normal_map_perturba_com_tbn_e_handedness() {
             &[MeshDraw {
                 asset: &asset,
                 transform: Transform::default().into(),
+                animation: None,
             }],
             view(),
         )
@@ -1010,6 +1051,7 @@ fn perspectiva_escala_com_distancia_e_clipa_near_far() {
                     ..Transform::default()
                 }
                 .into(),
+                animation: None,
             }],
             perspective_view(),
         )
@@ -1049,6 +1091,7 @@ fn perspectiva_escala_com_distancia_e_clipa_near_far() {
         &[MeshDraw {
             asset: &crossing,
             transform: Transform::default().into(),
+            animation: None,
         }],
         perspective_view(),
     )
@@ -1121,6 +1164,7 @@ fn perspectiva_interpola_uv_perspective_correct() {
         &[MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         }],
         perspective_view(),
     )
@@ -1136,6 +1180,7 @@ fn luzes_cena_directional_point_spot_e_invalidas() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let light = |kind, position, direction, color, range, angle_deg| MeshLight {
         kind,
@@ -1239,6 +1284,7 @@ fn luzes_invalidas_e_perspectiva() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let base = MeshLight {
         kind: MeshLightKind::Point,
@@ -1308,6 +1354,11 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
         ],
+        skin: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
     };
     // Pai desloca +0.5; filho mesh em -0.5 volta ao centro.
     asset.nodes = vec![node(None, vec![1], 0.5), node(Some(0), vec![], -0.5)];
@@ -1315,6 +1366,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 2);
@@ -1324,6 +1376,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 0);
@@ -1333,6 +1386,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 4);
@@ -1343,6 +1397,7 @@ fn nos_gltf_deslocam_repetem_e_filtram_cena() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     assert!(render_meshes_ortho(&[draw], view()).is_err());
 }
@@ -1359,6 +1414,11 @@ fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
         ],
+        skin: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
     };
     asset.nodes = vec![
         node(Some(0), vec![]),
@@ -1369,6 +1429,7 @@ fn ciclo_desconectado_da_cena_default_reprova_no_renderer() {
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     assert!(render_meshes_ortho(&[draw], view()).is_err());
 }
@@ -1380,6 +1441,11 @@ fn nos_gltf_invalidos_falham_isoladamente() {
         mesh,
         children,
         transform,
+        skin: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
     };
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
@@ -1421,6 +1487,7 @@ fn nos_gltf_invalidos_falham_isoladamente() {
         let draw = MeshDraw {
             asset: &asset,
             transform: Transform::default().into(),
+            animation: None,
         };
         assert!(render_meshes_ortho(&[draw], view()).is_err());
     }
@@ -1432,6 +1499,7 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
         let draw = MeshDraw {
             asset,
             transform: Transform::default().into(),
+            animation: None,
         };
         let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
         out.frame
@@ -1453,6 +1521,11 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
                 [0.0, factor, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
             ],
+            skin: None,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            has_matrix: false,
         }];
         asset.scene_roots = vec![0];
         asset
@@ -1471,6 +1544,11 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
             ],
+            skin: None,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            has_matrix: false,
         },
         Node {
             name: None,
@@ -1481,12 +1559,18 @@ fn nos_gltf_rotacao_e_escala_aplicadas_no_render() {
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
             ],
+            skin: None,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            has_matrix: false,
         },
     ];
     asset.scene_roots = vec![0];
     let draw = MeshDraw {
         asset: &asset,
         transform: Transform::default().into(),
+        animation: None,
     };
     let out = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(out.triangles_drawn, 2);
@@ -1508,6 +1592,7 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
                 ..Transform::default()
             }
             .into(),
+            animation: None,
         },
         MeshDraw {
             asset: &occluder,
@@ -1517,6 +1602,7 @@ fn sombras_cpu_direcional_spot_e_point_warning() {
                 ..Transform::default()
             }
             .into(),
+            animation: None,
         },
     ];
     let base = MeshLight {
@@ -1625,6 +1711,7 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
                 ..Transform::default()
             }
             .into(),
+            animation: None,
         },
         MeshDraw {
             asset: &occluder,
@@ -1636,6 +1723,7 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
                 ..Transform::default()
             }
             .into(),
+            animation: None,
         },
     ];
     let light = MeshLight {
@@ -1666,4 +1754,144 @@ fn sombra_direcional_usa_caster_fora_do_frustum_da_camera() {
         center_pixel(&shadowed.frame)
     );
     assert_eq!(lit.triangles_drawn, shadowed.triangles_drawn);
+}
+
+#[test]
+fn skinning_e_animacao_movimentam_frame() {
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.meshes[0].primitives[0].joints = Some(vec![[0, 0, 0, 0]; 4]);
+    asset.meshes[0].primitives[0].weights = Some(vec![[1.0, 0.0, 0.0, 0.0]; 4]);
+    let node = |mesh, skin, tx| Node {
+        name: None,
+        mesh,
+        children: vec![],
+        transform: [
+            [1.0, 0.0, 0.0, tx],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        skin,
+        translation: [tx, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+    };
+    asset.nodes = vec![node(Some(0), Some(0), 0.0), node(None, None, 0.5)];
+    asset.scene_roots = vec![0, 1];
+    asset.skins = vec![Skin {
+        name: None,
+        joints: vec![1],
+        skeleton: Some(1),
+        inverse_bind_matrices: vec![[
+            [1.0, 0.0, 0.0, -0.5],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]],
+    }];
+    let sampler = |interpolation, values| AnimationSampler {
+        times: vec![0.0, 1.0],
+        values,
+        components: 3,
+        interpolation,
+    };
+    asset.animations = vec![
+        Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 1,
+                path: AnimationPath::Translation,
+            }],
+            samplers: vec![sampler(
+                AnimationInterpolation::Linear,
+                vec![[0.5, 0.0, 0.0, 0.0], [2.5, 0.0, 0.0, 0.0]],
+            )],
+        },
+        Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 1,
+                path: AnimationPath::Translation,
+            }],
+            samplers: vec![sampler(
+                AnimationInterpolation::Step,
+                vec![[0.5, 0.0, 0.0, 0.0], [2.5, 0.0, 0.0, 0.0]],
+            )],
+        },
+        Animation {
+            name: None,
+            channels: vec![AnimationChannel {
+                sampler: 0,
+                node: 1,
+                path: AnimationPath::Translation,
+            }],
+            samplers: vec![sampler(
+                AnimationInterpolation::CubicSpline,
+                vec![
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.5, 0.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0, 0.0],
+                    [2.5, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            )],
+        },
+    ];
+    let render = |animation| {
+        let draw = MeshDraw {
+            asset: &asset,
+            transform: Transform::default().into(),
+            animation,
+        };
+        render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort())
+    };
+    // Repouso: junta +0.5 com inverse bind -0.5 => quad no centro.
+    assert!(center_pixel(&render(None).frame)[0] > 100);
+    // Linear t=0.5 e cubic t=0.5: desloca +0.5, centro vazio.
+    for index in [0, 2] {
+        let out = render(Some(MeshAnimation {
+            index,
+            time_seconds: 0.5,
+        }));
+        assert!(
+            center_pixel(&out.frame)[0] <= 100,
+            "animação {index} deveria deslocar"
+        );
+        assert_eq!(
+            out,
+            render(Some(MeshAnimation {
+                index,
+                time_seconds: 0.5
+            }))
+        );
+    }
+    // Step t=0.5 mantém keyframe inicial; t além do fim clampa no final.
+    assert!(
+        center_pixel(
+            &render(Some(MeshAnimation {
+                index: 1,
+                time_seconds: 0.5
+            }))
+            .frame
+        )[0] > 100
+    );
+    assert!(
+        center_pixel(
+            &render(Some(MeshAnimation {
+                index: 0,
+                time_seconds: 99.0
+            }))
+            .frame
+        )[0] <= 100
+    );
+    // Pesos inválidos construídos direto reprovam sem panic.
+    asset.meshes[0].primitives[0].weights = Some(vec![[0.5, 0.0, 0.0, 0.0]; 4]);
+    let draw = MeshDraw {
+        asset: &asset,
+        transform: Transform::default().into(),
+        animation: None,
+    };
+    assert!(render_meshes_ortho(&[draw], view()).is_err());
 }

@@ -1,0 +1,168 @@
+//! Fatia 12 da #155: importação de skins e animações glTF.
+use engine_artifact::ArtifactToolchain;
+use engine_assets::{AnimationInterpolation, AnimationPath, GltfImporter};
+use serde_json::{json, Value};
+
+fn base64(data: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let mut acc = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            acc |= u32::from(*b) << (16 - 8 * i);
+        }
+        out.push(A[(acc >> 18) as usize & 63] as char);
+        out.push(A[(acc >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            A[(acc >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            A[acc as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn document() -> Value {
+    let mut buffer = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut add = |bytes: &[u8], component: u64, count: usize, ty: &str, minmax: bool| {
+        let offset = buffer.len();
+        buffer.extend_from_slice(bytes);
+        while buffer.len() % 4 != 0 {
+            buffer.push(0);
+        }
+        views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":bytes.len()}));
+        let mut accessor =
+            json!({"bufferView":views.len()-1,"componentType":component,"count":count,"type":ty});
+        if minmax {
+            accessor["min"] = json!([-0.5, -0.5, 0.0]);
+            accessor["max"] = json!([0.5, 0.5, 0.0]);
+        }
+        accessors.push(accessor);
+        accessors.len() - 1
+    };
+    let f32s = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let positions = add(
+        &f32s(&[-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.0, 0.5, 0.0]),
+        5126,
+        3,
+        "VEC3",
+        true,
+    );
+    let joints = add(
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        5121,
+        3,
+        "VEC4",
+        false,
+    );
+    let weights = add(
+        &f32s(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        5126,
+        3,
+        "VEC4",
+        false,
+    );
+    let inverse = add(
+        &f32s(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.5, 0.0, 0.0, 1.0,
+        ]),
+        5126,
+        1,
+        "MAT4",
+        false,
+    );
+    let times = add(&f32s(&[0.0, 1.0]), 5126, 2, "SCALAR", false);
+    let translations = add(
+        &f32s(&[0.5, 0.0, 0.0, 1.5, 0.0, 0.0]),
+        5126,
+        2,
+        "VEC3",
+        false,
+    );
+    json!({
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1]}],
+        "nodes":[{"mesh":0,"skin":0},{"name":"joint","translation":[0.5,0.0,0.0]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":positions,"JOINTS_0":joints,"WEIGHTS_0":weights}}]}],
+        "skins":[{"name":"skin","joints":[1],"skeleton":1,"inverseBindMatrices":inverse}],
+        "animations":[{"name":"move","channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}],
+            "samplers":[{"input":times,"output":translations,"interpolation":"LINEAR"}]}],
+        "buffers":[{"byteLength":buffer.len(),"uri":format!("data:application/octet-stream;base64,{}",base64(&buffer))}],
+        "bufferViews":views, "accessors":accessors
+    })
+}
+
+fn import(document: &Value) -> Result<engine_assets::ImportedAsset, Vec<engine_ir::Diagnostic>> {
+    GltfImporter::new(
+        ArtifactToolchain {
+            name: "test".into(),
+            version: "0".into(),
+            checksum: format!("sha256:{}", "a".repeat(64)),
+        },
+        "test",
+    )
+    .import(
+        "hero.gltf",
+        &serde_json::to_vec(document).unwrap_or_default(),
+        &|_, _| None,
+    )
+}
+
+#[test]
+fn skin_e_animacao_importados() {
+    let asset = import(&document()).unwrap_or_else(|_| std::process::abort());
+    assert_eq!(asset.skins.len(), 1);
+    assert_eq!(asset.skins[0].joints, vec![1]);
+    assert_eq!(asset.skins[0].inverse_bind_matrices[0][0][3], -0.5);
+    assert_eq!(asset.nodes[0].skin, Some(0));
+    assert_eq!(asset.nodes[1].translation, [0.5, 0.0, 0.0]);
+    let prim = &asset.meshes[0].primitives[0];
+    assert_eq!(prim.joints.as_ref().map(|j| j[0]), Some([0, 0, 0, 0]));
+    assert_eq!(
+        prim.weights.as_ref().map(|w| w[0]),
+        Some([1.0, 0.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        asset.animations[0].channels[0].path,
+        AnimationPath::Translation
+    );
+    assert_eq!(
+        asset.animations[0].samplers[0].interpolation,
+        AnimationInterpolation::Linear
+    );
+    assert_eq!(asset.animations[0].samplers[0].times, vec![0.0, 1.0]);
+}
+
+#[test]
+fn skin_animacao_invalidos_reprovam() {
+    // Canal morph weights: explícito, nunca ignorado.
+    let mut doc = document();
+    doc["animations"][0]["channels"][0]["target"]["path"] = json!("weights");
+    assert!(import(&doc).is_err());
+    // Joint fora da skin.
+    let mut doc = document();
+    doc["skins"][0]["joints"] = json!([9]);
+    assert!(import(&doc).is_err());
+    // Sampler output contagem errada (aponta p/ times SCALAR).
+    let mut doc = document();
+    let input = doc["animations"][0]["samplers"][0]["input"].clone();
+    doc["animations"][0]["samplers"][0]["output"] = input;
+    assert!(import(&doc).is_err());
+    // JOINTS sem WEIGHTS.
+    let mut doc = document();
+    doc["meshes"][0]["primitives"][0]["attributes"]
+        .as_object_mut()
+        .map(|a| a.remove("WEIGHTS_0"));
+    assert!(import(&doc).is_err());
+}
