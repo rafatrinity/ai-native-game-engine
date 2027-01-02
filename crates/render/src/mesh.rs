@@ -8,7 +8,7 @@
 //! câmera em `+z` olhando `-z`), backface culling respeitando
 //! `doubleSided`, normais interpoladas com inversa-transposta sob
 //! escala não-uniforme (fallback: normal da face) e sombreamento PBR por
-//! fatores e texturas PNG amostradas (fatia 2 da #135: baseColor,
+//! fatores e texturas PNG/JPEG amostradas (fatia 2 da #135, JPEG na fatia 10 da #151: baseColor,
 //! metallicRoughness, emissive e occlusion com UV0 interpolado,
 //! nearest/bilinear e wrap do sampler; difuso Lambert escalado por
 //! `1 - metallic`, especular GGX simplificado, `alphaMode`
@@ -17,7 +17,7 @@
 //!
 //! Normal mapping tangente-espaço (fatia 3 da #137): TBN por vértice
 //! com handedness, `scale` do slot, RGB linear. Fora desta fatia
-//! (explícito, nunca silencioso): `texCoord != 0`, JPEG/KTX2,
+//! (explícito, nunca silencioso): `texCoord != 0`, KTX2,
 //! normal map sem TANGENT/UV0 — geram warning em
 //! [`MeshRender::warnings`] e sombreiam só pelos fatores nesses
 //! slots —, mipmaps, sombras e nós do

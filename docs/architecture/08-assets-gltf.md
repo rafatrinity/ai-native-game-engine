@@ -156,7 +156,7 @@ consumidor executa com o decodificador da plataforma.
   glTF por path (+ `sha256` opcional conferido pelo player); export e
   MCP empacotam mesh + dependências externas declaradas
   (`declared_dependency_paths`, relativas ao mesh, sem escapar do
-  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler — `magFilter`/`minFilter` pelo footprint UV por pixel (sem mipmaps: minificação amostra o nível base), baseColor/emissive convertidos sRGB→linear por texel antes de interpolar; PNG de qualquer variante (grayscale, grayscale-alpha, RGB, indexed, RGBA) normalizado para RGBA8 no `engine-assets` com tetos de pixels, JPEG/KTX2 geram warning explícito; normal mapping tangente-espaço na fatia 3 da #137: atributo TANGENT somente FLOAT VEC4 — quantizado exige `KHR_mesh_quantization`, não suportada — validado (handedness w exatamente ±1, na importação e no renderer), TBN com handedness e scale (backface `doubleSided`: normal invertida, handedness original mantido), RGB linear, sem TANGENT/UV0 warning + normal geométrica)
+  projeto) e o player importa do `.pak` e renderiza PBR por fatores e texturas PNG amostradas (fatia 2 da #135: baseColor/metallicRoughness/emissive/occlusion com UV0, nearest/bilinear e wrap do sampler — `magFilter`/`minFilter` pelo footprint UV por pixel (sem mipmaps: minificação amostra o nível base), baseColor/emissive convertidos sRGB→linear por texel antes de interpolar; PNG de qualquer variante (grayscale, grayscale-alpha, RGB, indexed, RGBA) e JPEG (baseline/progressive, grayscale/YCbCr/CMYK; fatia 10 da #151, `zune-jpeg` puro Rust MIT/Apache-2.0/Zlib sem features SIMD, saída determinística cross-arch) normalizados para RGBA8 no `engine-assets` com tetos de pixels conferidos no header antes de alocar (por imagem e budget somado do asset; inválido/acima do teto reprova fail-closed com `ASSET_INVALID_IMAGE`, altura DNL e codificação aritmética SOF9/10 inclusos), KTX2 gera warning explícito; normal mapping tangente-espaço na fatia 3 da #137: atributo TANGENT somente FLOAT VEC4 — quantizado exige `KHR_mesh_quantization`, não suportada — validado (handedness w exatamente ±1, na importação e no renderer), TBN com handedness e scale (backface `doubleSided`: normal invertida, handedness original mantido), RGB linear, sem TANGENT/UV0 warning + normal geométrica)
   no tier CPU (`engine-render::render_meshes_ortho` e, para câmera
   perspectiva da cena, `render_meshes_perspective` — fatia 4 da #139:
   FOV vertical/`near`/`far` reais, clipping near/far com atributos
@@ -166,7 +166,7 @@ consumidor executa com o decodificador da plataforma.
   `frame_hash` e PNG via `--frame`. Normais sob escala não-uniforme
   usam a inversa-transposta (`R·S⁻¹`) e a pose da câmera da cena
   (posição + orientação) gira o mundo para o espaço de câmera
-  (`MeshView`). JPEG, Basis/KTX2 decodificado,
+  (`MeshView`). Basis/KTX2 decodificado,
   mipmaps e sombras são fatias seguintes.
   Render no MCP: fatia 5 da #141 — `render_capture color` importa o
   glTF contido no projeto e desenha o mesmo frame PBR (debug segue
@@ -182,7 +182,7 @@ consumidor executa com o decodificador da plataforma.
   fixa declarada preserva o frame anterior; `cast_shadow` gera
   warning (sombras fora da fatia). Nós: fatia 8 da #147 —
   `nodes[]`/`scenes[]` importados (TRS ou `matrix` column-major,
-  pai único, ciclo/transform inválido reprova, `IMPORTER_VERSION` 5);
+  pai único, ciclo/transform inválido reprova, `IMPORTER_VERSION` 5; JPEG decodificado na fatia 10 da #151, `IMPORTER_VERSION` 6);
   render compõe entidade × cadeia de nós e desenha só meshes
   alcançáveis da cena default (repetidas se referenciadas 2x);
   sem nós, legado desenha todas as meshes.
