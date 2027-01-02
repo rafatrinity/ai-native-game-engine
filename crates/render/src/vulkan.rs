@@ -2869,22 +2869,19 @@ fn pbr_texture_view(
     )
 }
 
-/// Executor Vulkan do PBR por fragmento: um descriptor set (cena +
-/// material), bind group por batch, pipelines opaco/blend com o
-/// mesmo depth/blend da fatia 17, readback da cor.
-#[allow(clippy::too_many_lines)]
-fn render_meshes_pbr_with_device(
+/// Buffers de cena do PBR por fragmento (bindings 0–3).
+struct PbrSceneBuffers {
+    scene_params: wgpu::Buffer,
+    lights_buffer: wgpu::Buffer,
+    shadows_buffer: wgpu::Buffer,
+    shadow_depths_buffer: wgpu::Buffer,
+}
+
+fn pbr_scene_buffers(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    width: u32,
-    height: u32,
     scene: &MeshPbrScene,
-    vertex_words: Vec<u32>,
-    fragment_words: Vec<u32>,
-) -> Result<Rgba8Frame, VulkanError> {
-    let vertex_module = shader_module(device, vertex_words, "vertex")?;
-    let fragment_module = shader_module(device, fragment_words, "fragment")?;
-
+) -> PbrSceneBuffers {
     // Cena: contagens, luzes, parâmetros e depth dos shadow maps.
     let scene_params = gpu_buffer(
         device,
@@ -2966,6 +2963,15 @@ fn render_meshes_pbr_with_device(
         wgpu::BufferUsages::STORAGE,
     );
 
+    PbrSceneBuffers {
+        scene_params,
+        lights_buffer,
+        shadows_buffer,
+        shadow_depths_buffer,
+    }
+}
+
+fn pbr_bind_layout(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     // Layout único: 0 cena, 1 luzes, 2 sombras, 3 shadow maps,
     // 4 material, 5–14 textura+sampler dos cinco slots.
     let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -3033,57 +3039,62 @@ fn render_meshes_pbr_with_device(
         immediate_size: 0,
     });
 
-    // Texturas por material (upload uma vez); bind group por batch
-    // porque as flags use_textures/use_normal_map são do batch.
-    let material_textures: Vec<Vec<(wgpu::TextureView, wgpu::Sampler)>> = scene
-        .materials
-        .iter()
-        .map(|material| {
-            (0..5)
-                .map(|slot| pbr_texture_view(device, queue, material, slot))
-                .collect()
-        })
-        .collect();
+    (bind_layout, pipeline_layout)
+}
+
+/// Uniform do material+batch (fatores, flags de slot e de modo).
+fn pbr_material_values(material: &MeshPbrMaterial, batch: &crate::mesh::MeshPbrBatch) -> [f32; 20] {
+    let alpha_mode = match material.alpha_mode {
+        AlphaMode::Opaque => 0.0,
+        AlphaMode::Mask => 1.0,
+        AlphaMode::Blend => 2.0,
+    };
+    let slot_flag = |slot: usize| {
+        if batch.use_textures && material.textures[slot].is_some() {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    // slotFlags: x baseColor, y metallicRoughness, z occlusion,
+    // w emissive (normal entra via modeFlags.z = use_normal_map).
+    [
+        material.base_color_factor[0],
+        material.base_color_factor[1],
+        material.base_color_factor[2],
+        material.base_color_factor[3],
+        material.emissive_factor[0],
+        material.emissive_factor[1],
+        material.emissive_factor[2],
+        material.metallic_factor,
+        material.roughness_factor,
+        material.alpha_cutoff,
+        material.normal_scale,
+        material.occlusion_strength,
+        slot_flag(0),
+        slot_flag(1),
+        slot_flag(3),
+        slot_flag(4),
+        alpha_mode,
+        if batch.use_textures { 1.0 } else { 0.0 },
+        if batch.use_normal_map { 1.0 } else { 0.0 },
+        0.0,
+    ]
+}
+
+fn pbr_bind_groups(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &MeshPbrScene,
+    bind_layout: &wgpu::BindGroupLayout,
+    scene_buffers: &PbrSceneBuffers,
+    material_textures: &[Vec<(wgpu::TextureView, wgpu::Sampler)>],
+) -> (Vec<wgpu::BindGroup>, Vec<wgpu::Buffer>) {
     let mut material_buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
     for batch in &scene.batches {
         let material = &scene.materials[batch.material_index];
-        let alpha_mode = match material.alpha_mode {
-            AlphaMode::Opaque => 0.0,
-            AlphaMode::Mask => 1.0,
-            AlphaMode::Blend => 2.0,
-        };
-        let slot_flag = |slot: usize| {
-            if batch.use_textures && material.textures[slot].is_some() {
-                1.0
-            } else {
-                0.0
-            }
-        };
-        // slotFlags: x baseColor, y metallicRoughness, z occlusion,
-        // w emissive (normal entra via modeFlags.z = use_normal_map).
-        let material_values = [
-            material.base_color_factor[0],
-            material.base_color_factor[1],
-            material.base_color_factor[2],
-            material.base_color_factor[3],
-            material.emissive_factor[0],
-            material.emissive_factor[1],
-            material.emissive_factor[2],
-            material.metallic_factor,
-            material.roughness_factor,
-            material.alpha_cutoff,
-            material.normal_scale,
-            material.occlusion_strength,
-            slot_flag(0),
-            slot_flag(1),
-            slot_flag(3),
-            slot_flag(4),
-            alpha_mode,
-            if batch.use_textures { 1.0 } else { 0.0 },
-            if batch.use_normal_map { 1.0 } else { 0.0 },
-            0.0,
-        ];
+        let material_values = pbr_material_values(material, batch);
         let material_buffer = gpu_buffer(
             device,
             queue,
@@ -3095,19 +3106,19 @@ fn render_meshes_pbr_with_device(
         let mut entries = vec![
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: scene_params.as_entire_binding(),
+                resource: scene_buffers.scene_params.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: lights_buffer.as_entire_binding(),
+                resource: scene_buffers.lights_buffer.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: shadows_buffer.as_entire_binding(),
+                resource: scene_buffers.shadows_buffer.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: shadow_depths_buffer.as_entire_binding(),
+                resource: scene_buffers.shadow_depths_buffer.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
@@ -3126,12 +3137,21 @@ fn render_meshes_pbr_with_device(
         }
         bind_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pbr bind group"),
-            layout: &bind_layout,
+            layout: bind_layout,
             entries: &entries,
         }));
         material_buffers.push(material_buffer);
     }
 
+    (bind_groups, material_buffers)
+}
+
+fn pbr_pipelines(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    vertex_module: &wgpu::ShaderModule,
+    fragment_module: &wgpu::ShaderModule,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let vertex_layouts = [Some(wgpu::VertexBufferLayout {
         array_stride: 60,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -3140,9 +3160,9 @@ fn render_meshes_pbr_with_device(
     let pipeline = |label: &'static str, blend: Option<wgpu::BlendState>, depth_write: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
-            layout: Some(&pipeline_layout),
+            layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &vertex_module,
+                module: vertex_module,
                 entry_point: Some("main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &vertex_layouts,
@@ -3160,7 +3180,7 @@ fn render_meshes_pbr_with_device(
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &fragment_module,
+                module: fragment_module,
                 entry_point: Some("main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -3190,6 +3210,69 @@ fn render_meshes_pbr_with_device(
         }),
         false,
     );
+    (opaque_pipeline, blend_pipeline)
+}
+
+fn pbr_vertex_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &MeshPbrScene,
+) -> wgpu::Buffer {
+    let mut vertex_values: Vec<f32> = Vec::with_capacity(scene.vertices.len() * 15);
+    for vertex in &scene.vertices {
+        vertex_values.extend_from_slice(&vertex.position_ndc);
+        vertex_values.extend_from_slice(&vertex.camera_position);
+        vertex_values.extend_from_slice(&vertex.normal);
+        vertex_values.extend_from_slice(&vertex.tangent);
+        vertex_values.extend_from_slice(&vertex.uv);
+    }
+    gpu_buffer(
+        device,
+        queue,
+        "pbr vertices",
+        &f32_bytes(&vertex_values),
+        wgpu::BufferUsages::VERTEX,
+    )
+}
+
+/// Executor Vulkan do PBR por fragmento: um descriptor set (cena +
+/// material), bind group por batch, pipelines opaco/blend com o
+/// mesmo depth/blend da fatia 17, readback da cor.
+fn render_meshes_pbr_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    scene: &MeshPbrScene,
+    vertex_words: Vec<u32>,
+    fragment_words: Vec<u32>,
+) -> Result<Rgba8Frame, VulkanError> {
+    let vertex_module = shader_module(device, vertex_words, "vertex")?;
+    let fragment_module = shader_module(device, fragment_words, "fragment")?;
+    let scene_buffers = pbr_scene_buffers(device, queue, scene);
+    let (bind_layout, pipeline_layout) = pbr_bind_layout(device);
+
+    // Texturas por material (upload uma vez); bind group por batch
+    // porque as flags use_textures/use_normal_map são do batch.
+    let material_textures: Vec<Vec<(wgpu::TextureView, wgpu::Sampler)>> = scene
+        .materials
+        .iter()
+        .map(|material| {
+            (0..5)
+                .map(|slot| pbr_texture_view(device, queue, material, slot))
+                .collect()
+        })
+        .collect();
+    let (bind_groups, _material_buffers) = pbr_bind_groups(
+        device,
+        queue,
+        scene,
+        &bind_layout,
+        &scene_buffers,
+        &material_textures,
+    );
+    let (opaque_pipeline, blend_pipeline) =
+        pbr_pipelines(device, &pipeline_layout, &vertex_module, &fragment_module);
     let size = wgpu::Extent3d {
         width,
         height,
@@ -3212,21 +3295,7 @@ fn render_meshes_pbr_with_device(
     let depth_texture = texture("pbr depth", wgpu::TextureFormat::Depth32Float);
     let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut vertex_values: Vec<f32> = Vec::with_capacity(scene.vertices.len() * 15);
-    for vertex in &scene.vertices {
-        vertex_values.extend_from_slice(&vertex.position_ndc);
-        vertex_values.extend_from_slice(&vertex.camera_position);
-        vertex_values.extend_from_slice(&vertex.normal);
-        vertex_values.extend_from_slice(&vertex.tangent);
-        vertex_values.extend_from_slice(&vertex.uv);
-    }
-    let vertex_buffer = gpu_buffer(
-        device,
-        queue,
-        "pbr vertices",
-        &f32_bytes(&vertex_values),
-        wgpu::BufferUsages::VERTEX,
-    );
+    let vertex_buffer = pbr_vertex_buffer(device, queue, scene);
     let padded_row = padded_bytes_per_row(width);
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pbr staging"),
