@@ -379,21 +379,6 @@ fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
     ]
 }
 
-fn normalize_quaternion(q: [f64; 4]) -> Option<[f64; 4]> {
-    if !q.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    // Escala pelo maior componente antes de elevar ao quadrado: asset
-    // construído direto pode trazer magnitude extrema sem overflow.
-    let scale = q.iter().map(|v| v.abs()).fold(0.0, f64::max);
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    let scaled = q.map(|v| v / scale);
-    let len = scaled.iter().map(|v| v * v).sum::<f64>().sqrt();
-    (len.is_finite() && len > 0.0).then(|| scaled.map(|v| v / len))
-}
-
 /// Amostra um sampler no tempo (clamp nas pontas). `None` = dados inválidos.
 fn sample_sampler(
     sampler: &engine_assets::AnimationSampler,
@@ -936,6 +921,21 @@ fn camera_pose(transform: AffineTransform) -> Option<([f64; 3], [f64; 4])> {
     };
     let quaternion = normalize_quaternion(quaternion)?;
     Some((transform.transform_point([0.0, 0.0, 0.0]), quaternion))
+}
+
+fn normalize_quaternion(q: [f64; 4]) -> Option<[f64; 4]> {
+    if !q.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Escala pelo maior componente antes de elevar ao quadrado: asset
+    // construído direto pode trazer magnitude extrema sem overflow.
+    let scale = q.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let scaled = q.map(|v| v / scale);
+    let len = scaled.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (len.is_finite() && len > 0.0).then(|| scaled.map(|v| v / len))
 }
 
 fn scale_vec(v: V3, factor: f64) -> V3 {
