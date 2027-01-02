@@ -2906,7 +2906,7 @@ fn camera_gltf_ignora_escala_na_matriz_de_visualizacao_e_projecao() {
                     assert_eq!(camera_position, [0.0, 0.0, 8.0]);
                     assert_eq!(camera_rotation, [0.0, 0.0, 0.0, 1.0]);
                 }
-                _ => panic!("tipo de projeção mudou ao resolver câmera"),
+                _ => std::process::abort(),
             }
         }
     }
