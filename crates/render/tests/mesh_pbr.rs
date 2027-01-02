@@ -3695,8 +3695,7 @@ fn cena_pbr_gpu_preparada_sem_driver() -> Result<(), Box<dyn std::error::Error>>
         transform: Transform::default().into(),
         animation: None,
     };
-    let scene = build_mesh_pbr_scene_perspective(&[blend_draw, draw], view, &[])
-        .expect("fixture PBR deve ser válido");
+    let scene = build_mesh_pbr_scene_perspective(&[blend_draw, draw], view, &[])?;
     assert_eq!(scene.triangles, 4);
     assert!(!scene.batches[0].blended);
     assert!(scene.batches.last().is_some_and(|batch| batch.blended));
