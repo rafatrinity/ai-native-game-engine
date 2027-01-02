@@ -368,7 +368,6 @@ fn mesh_skinned_sem_skin_node_reprova_mesmo_compartilhado() {
     );
 }
 
-
 #[test]
 fn conjuntos_de_influencia_adicionais_reprovam_explicitamente() {
     for attribute in ["JOINTS_1", "WEIGHTS_1"] {
