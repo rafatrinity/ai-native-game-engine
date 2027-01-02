@@ -84,8 +84,11 @@ Entidades saem ordenadas por id, independente da ordem no arquivo.
   v1 materializados) e componentes como declarados, `extensions`,
   diagnósticos não-erro, `revision` global, `ir_hash` (identidade de
   bytes do projeto, ADR 0010) e `scene_revision_hash` (hash semântico
-  canônico das entidades de `engine-scene`; não inclui `environment`
-  nem `extensions`).
+  canônico das entidades de `engine-scene`, incluindo as
+  `extensions` de cada entidade em forma canônica independente da
+  ordem de chaves — fatia 13 da #157; `extensions` vazia equivale a
+  ausente e o hash legado não muda; não inclui `environment` nem as
+  `extensions` de nível de cena).
 - **`entity_list`** devolve o mesmo cabeçalho de revisão/hashes e um
   resumo por entidade: `entity_id`, `name` quando declarado, `parent`
   e `component_types` únicos ordenados alfabeticamente.
@@ -240,6 +243,19 @@ ele não expressa são estas:
   aceita e não altera o raster estático determinístico. `budget` é
   trivialmente atendido: custo e minutos de GPU do caminho CPU são
   zero.
+- **Animação declarativa (fatia 13 da #157):** entidade com
+  `mesh_renderer` e `extensions["engine:animation"] = {"index":
+  <u64>, "time_seconds": <finito >= 0, opcional, default 0>}` amostra
+  essa animação do asset em `time_seconds` no frame 0 (schema v1
+  inalterado; é a superfície namespaced de `extensions` da
+  entidade). Sem a extensão, pose de repouso legada byte a byte.
+  Seleção malformada (forma, chave desconhecida, tempo
+  negativo/não-finito), sem `mesh_renderer` ou com índice fora do
+  asset é erro de ferramenta `RENDER_INVALID_ANIMATION` com pointer
+  `/entities/<i>/extensions/engine:animation`, antes de publicar
+  qualquer PNG — inclusive em pedido só de passes de debug, que
+  importa o asset para conferir o índice. Blend/loop/morph/IK e
+  frame > 0 ficam fora.
 - **Artefato:** um PNG por pass produzido em
   `artifacts/render/<scene_id>-<pass>-<hash16>.png`, onde `hash16` são
   os 16 primeiros hex do sha256 dos bytes do PNG — caminho
@@ -459,6 +475,14 @@ são estas:
   `--seed`; `dt = 1/tick_rate_hz`; gravidade/substeps do
   `.physics.json` empacotado), imprimindo `state_hash` — o mesmo
   `world_state_hash` do `physics_step` para cena/seed/dt/ticks iguais.
+  O frame gráfico amostra a animação selecionada por
+  `extensions["engine:animation"]` (fatia 13 da #157) no tempo
+  determinístico da simulação, `ticks / tick_rate_hz` — mesma
+  entrada/ticks/seed ⇒ mesmo `frame_hash`; o `time_seconds`
+  declarado não define o instante do frame final do player (vale
+  para o `render_capture` MCP, frame 0). Seleção
+  malformada/sem `mesh_renderer`/índice fora do asset é
+  `EXPORT_PLAYER_INVALID_ANIMATION`, sem frame parcial.
 - **Idempotência/deadline:** o registro compartilhado com o
   `scene_patch` (mesma chave+payload devolve a resposta original sem
   reexportar) e checkpoints do deadline no scan, nos assets e entre

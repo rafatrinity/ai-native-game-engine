@@ -13,7 +13,11 @@
 //! Seed e dt vêm do manifesto empacotado
 //! (`determinism.default_seed`, default 0; `dt = 1/tick_rate_hz`) e a
 //! seed pode ser sobrescrita por argumento. Nenhum relógio de parede
-//! entra na simulação.
+//! entra na simulação. Animação selecionada por
+//! `extensions["engine:animation"]` (fatia 13 da #157) é amostrada
+//! no frame final em `ticks / tick_rate_hz`; o `time_seconds`
+//! declarado não define esse instante (vale p/ o `render_capture`
+//! MCP, frame 0).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,8 +27,8 @@ use engine_ir::pak::{read_pak, sha256_prefixed, Pak, PakError};
 use engine_ir::{parse_document, DocumentKind};
 use engine_physics::{Vec3, WorldConfig};
 use engine_render::{
-    encode_png, render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, MeshDraw,
-    MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView,
+    encode_png, render_meshes_ortho_with_lights, render_meshes_perspective_with_lights,
+    MeshAnimation, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView,
 };
 use engine_runtime::{Runtime, RuntimeError};
 use engine_scene::{AffineTransform, Component, Entity, LightKind, Projection, Scene};
@@ -265,9 +269,19 @@ fn join_pak_path(dir: &str, uri: &str) -> Option<String> {
 /// parcial. Vista: câmera principal da cena (ortográfica ou
 /// perspectiva, fatia 4 da #139); sem câmera, vista ortográfica
 /// default declarada com warning.
+///
+/// Animação (fatia 13 da #157): entidade com `mesh_renderer` e
+/// `extensions["engine:animation"]` amostra a animação selecionada
+/// em `animation_time_seconds` — o tempo determinístico da
+/// simulação (`ticks / tick_rate_hz`), **não** o `time_seconds`
+/// declarado, que só define o instante da captura MCP (frame 0).
+/// Sem a extensão, pose de repouso legada. Seleção malformada, sem
+/// `mesh_renderer` ou com índice fora do asset é
+/// `EXPORT_PLAYER_INVALID_ANIMATION`, sem frame parcial.
 fn render_scene_frame(
     pak: &Pak,
     entities: &[Entity],
+    animation_time_seconds: f64,
 ) -> Result<(String, usize, Vec<u8>, Vec<String>), PlayerError> {
     let mut warnings = Vec::new();
     // Hierarquia resolvida por dependente (malha/câmera): inválida
@@ -280,6 +294,38 @@ fn render_scene_frame(
             format!("Hierarquia de pais da entidade '{id}' inválida (ciclo, pai ausente ou transform inválido)."),
         )
     };
+    // Seleção de animação por entidade, validada antes do frame:
+    // malformada ou sem mesh_renderer reprova fail-closed.
+    let mut selections: Vec<Option<MeshAnimation>> = Vec::with_capacity(entities.len());
+    for (entity_index, entity) in entities.iter().enumerate() {
+        let selection = entity.animation_selection().map_err(|error| {
+            PlayerError::invalid(
+                "EXPORT_PLAYER_INVALID_ANIMATION",
+                format!(
+                    "Entidade '{}' (/entities/{entity_index}/extensions/engine:animation): {error}.",
+                    entity.id.as_str()
+                ),
+            )
+        })?;
+        if selection.is_some()
+            && !entity
+                .components
+                .iter()
+                .any(|c| matches!(c, Component::MeshRenderer { .. }))
+        {
+            return Err(PlayerError::invalid(
+                "EXPORT_PLAYER_INVALID_ANIMATION",
+                format!(
+                    "Entidade '{}' (/entities/{entity_index}/extensions/engine:animation) declara engine:animation sem mesh_renderer; não há asset para amostrar.",
+                    entity.id.as_str()
+                ),
+            ));
+        }
+        selections.push(selection.map(|selection| MeshAnimation {
+            index: usize::try_from(selection.index).unwrap_or(usize::MAX),
+            time_seconds: animation_time_seconds,
+        }));
+    }
     // Vista a partir da câmera principal (ou primeira câmera).
     let mut camera_position = [0.0, 0.0, 0.0];
     let mut camera_rotation = [0.0, 0.0, 0.0, 1.0];
@@ -386,8 +432,8 @@ fn render_scene_frame(
     // Importa cada mesh distinto uma vez, contido no pacote.
     let importer = GltfImporter::new(importer_toolchain()?, "standalone-player");
     let mut imported: BTreeMap<String, ImportedAsset> = BTreeMap::new();
-    let mut draws: Vec<(String, AffineTransform)> = Vec::new();
-    for entity in entities {
+    let mut draws: Vec<(String, AffineTransform, Option<MeshAnimation>)> = Vec::new();
+    for (entity_index, entity) in entities.iter().enumerate() {
         for component in &entity.components {
             let Component::MeshRenderer { mesh, material, .. } = component else {
                 continue;
@@ -446,20 +492,38 @@ fn render_scene_frame(
                         })?;
                 imported.insert(mesh.path.clone(), asset);
             }
+            // Índice conferido contra o asset importado (cada
+            // mesh_renderer da entidade), antes de qualquer frame.
+            if let Some(animation) = selections[entity_index] {
+                let asset = &imported[&mesh.path];
+                if animation.index >= asset.animations.len() || asset.nodes.is_empty() {
+                    return Err(PlayerError::invalid(
+                        "EXPORT_PLAYER_INVALID_ANIMATION",
+                        format!(
+                            "Entidade '{}' (/entities/{entity_index}/extensions/engine:animation): index {} fora do asset '{}' ({} animações).",
+                            entity.id.as_str(),
+                            animation.index,
+                            mesh.path,
+                            asset.animations.len()
+                        ),
+                    ));
+                }
+            }
             draws.push((
                 mesh.path.clone(),
                 scene_model
                     .world_transform(entity.id.as_str())
                     .ok_or_else(|| hierarchy_error(entity.id.as_str()))?,
+                selections[entity_index],
             ));
         }
     }
     let mesh_draws: Vec<MeshDraw<'_>> = draws
         .iter()
-        .map(|(path, transform)| MeshDraw {
+        .map(|(path, transform, animation)| MeshDraw {
             asset: &imported[path],
             transform: *transform,
-            animation: None,
+            animation: *animation,
         })
         .collect();
     let rendered = match perspective {
@@ -638,8 +702,11 @@ pub fn run_pak(
     }
     let mut warnings = runtime.warnings().to_vec();
     runtime.run(ticks)?;
+    // Instante da animação no frame final: tempo determinístico da
+    // simulação, não o time_seconds declarado (fatia 13 da #157).
+    let animation_time_seconds = ticks as f64 / tick_rate_hz as f64;
     let (frame_hash, rendered_meshes, frame_png, frame_warnings) =
-        render_scene_frame(&pak, &frame_entities)?;
+        render_scene_frame(&pak, &frame_entities, animation_time_seconds)?;
     warnings.extend(frame_warnings);
     Ok(PlayerReport {
         scene_id: entry_scene.to_owned(),
