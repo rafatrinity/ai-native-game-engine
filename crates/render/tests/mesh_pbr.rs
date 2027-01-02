@@ -116,7 +116,7 @@ fn quad_pbr_sombreado_e_deterministico() {
         transform: Transform::default().into(),
         animation: None,
     };
-    let a = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
+    let a = render_meshes_ortho(&[draw], view()).expect("artefato PBR de teste deve ser válido");
     let b = render_meshes_ortho(&[draw], view()).unwrap_or_else(|_| std::process::abort());
     assert_eq!(a, b);
     assert_eq!(a.triangles_drawn, 2);
@@ -1025,7 +1025,7 @@ fn normal_map_perturba_com_tbn_e_handedness() {
             view(),
         )
         .err()
-        .unwrap_or_else(|| std::process::abort());
+        .expect("textura PBR de teste deve existir");
         assert!(
             matches!(err, MeshRenderError::InvalidDraw { .. }),
             "w={w}: {err:?}"
