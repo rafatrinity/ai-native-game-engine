@@ -200,9 +200,24 @@ consumidor executa com o decodificador da plataforma.
   seleciona animação+tempo opcionalmente (slerp p/ rotação, Hermite
   p/ cubic spline, clamp nas pontas; quaternion validado/normalizado
   também no clamp e no STEP, inverse bind e matriz de junta
-  fail-closed). Player/MCP ainda não selecionam
-  animação (pose de repouso com skinning); ligar o tempo do
-  IR/player/MCP é fatia própria.
+  fail-closed). Seleção declarativa: fatia 13 da #157 — entidade com
+  `mesh_renderer` declara
+  `extensions["engine:animation"] = {"index": <u64>, "time_seconds":
+  <finito >= 0, opcional, default 0>}` na superfície namespaced já
+  prevista do IR v1 (schema IR/MCP v1 inalterado; chave
+  desconhecida/tipo inválido reprova fail-closed). Sem a extensão,
+  pose de repouso legada byte a byte. O `render_capture` MCP
+  (frame 0) amostra em `time_seconds`; o player standalone amostra
+  no tempo determinístico da simulação (`ticks / tick_rate_hz`) —
+  `time_seconds` **não** define o instante do frame final do player.
+  Seleção malformada, sem `mesh_renderer` ou com índice fora do
+  asset é erro estruturado (`RENDER_INVALID_ANIMATION` com pointer
+  da entidade no MCP, `EXPORT_PLAYER_INVALID_ANIMATION` no player),
+  sem PNG/frame parcial nem fallback silencioso. `engine-scene`
+  preserva as `extensions` da entidade e as inclui no
+  `revision_hash` canônico (ordem de chaves não altera o hash;
+  vazia equivale a ausente, hash legado intacto). Fora da fatia:
+  blend, loop/playback state, morph, `JOINTS_1`, IK, frame MCP > 0.
   Frame CPU limitado a `MAX_MESH_PIXELS` (8_388_608) com
   `checked_mul` antes de alocar frame+depth.
 - Cache persistente em disco (sobreviver ao processo) não é desta fatia;

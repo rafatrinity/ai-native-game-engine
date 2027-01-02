@@ -371,6 +371,91 @@ pub enum Component {
     },
 }
 
+fn extensions_is_empty(extensions: &serde_json::Map<String, serde_json::Value>) -> bool {
+    extensions.is_empty()
+}
+
+/// Chave namespaced da seleção declarativa de animação (fatia 13 da
+/// #157): `extensions["engine:animation"] = {"index": u64,
+/// "time_seconds": número finito >= 0 (opcional, default 0)}`, sem
+/// mudar o schema IR/MCP v1 congelado.
+pub const ANIMATION_EXTENSION_KEY: &str = "engine:animation";
+
+/// Seleção de animação declarada na entidade.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimationSelection {
+    /// Índice em `animations[]` do asset da entidade.
+    pub index: u64,
+    /// Instante de amostragem declarado, em segundos (finito, >= 0).
+    /// O player usa o tempo da simulação no frame final; o
+    /// `render_capture` do MCP amostra neste instante.
+    pub time_seconds: f64,
+}
+
+/// Seleção `engine:animation` malformada (fail-closed, sem fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationSelectionError {
+    message: String,
+}
+
+impl std::fmt::Display for AnimationSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for AnimationSelectionError {}
+
+/// Lê a seleção `engine:animation` das `extensions` declaradas.
+/// Ausente (sem extensions, vazia ou sem a chave) é `Ok(None)` —
+/// comportamento legado. Presente e malformada (não-objeto, chave
+/// desconhecida, `index` ausente/não-u64, `time_seconds`
+/// não-numérico/não-finito/negativo) é erro, nunca pose de repouso
+/// silenciosa. Índice fora do asset é conferido por quem importa o
+/// asset (MCP/player), que conhece `animations[]`.
+pub fn parse_animation_selection(
+    extensions: Option<&serde_json::Value>,
+) -> Result<Option<AnimationSelection>, AnimationSelectionError> {
+    let invalid = |reason: &str| AnimationSelectionError {
+        message: format!("{ANIMATION_EXTENSION_KEY} {reason}"),
+    };
+    let Some(extensions) = extensions else {
+        return Ok(None);
+    };
+    let extensions = extensions
+        .as_object()
+        .ok_or_else(|| invalid("requires extensions to be an object"))?;
+    let Some(selection) = extensions.get(ANIMATION_EXTENSION_KEY) else {
+        return Ok(None);
+    };
+    let selection = selection
+        .as_object()
+        .ok_or_else(|| invalid("must be an object {index, time_seconds?}"))?;
+    let mut unknown: Vec<&str> = selection
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "index" && *key != "time_seconds")
+        .collect();
+    unknown.sort_unstable();
+    if let Some(key) = unknown.first() {
+        return Err(invalid(&format!("has unknown key '{key}'")));
+    }
+    let index = selection
+        .get("index")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| invalid("index must be an unsigned integer"))?;
+    let time_seconds = match selection.get("time_seconds") {
+        None => 0.0,
+        Some(value) => value
+            .as_f64()
+            .filter(|time| time.is_finite() && *time >= 0.0)
+            .ok_or_else(|| invalid("time_seconds must be a finite number >= 0"))?,
+    };
+    Ok(Some(AnimationSelection {
+        index,
+        time_seconds,
+    }))
+}
+
 /// Entidade de cena (IR v1: `id` e `components` obrigatórios).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entity {
@@ -387,6 +472,11 @@ pub struct Entity {
     pub transform: Transform,
     /// Componentes anexados, em ordem significativa.
     pub components: Vec<Component>,
+    /// Extensões namespaced declaradas (IR v1), preservadas na
+    /// desserialização/serialização e no `revision_hash` canônico.
+    /// Vazia equivale a ausente (não serializa, hash legado intacto).
+    #[serde(default, skip_serializing_if = "extensions_is_empty")]
+    pub extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Entity {
@@ -398,7 +488,19 @@ impl Entity {
             parent: None,
             transform: Transform::default(),
             components: Vec::new(),
+            extensions: serde_json::Map::new(),
         }
+    }
+
+    /// Seleção `engine:animation` declarada, se houver (ver
+    /// [`parse_animation_selection`]).
+    pub fn animation_selection(
+        &self,
+    ) -> Result<Option<AnimationSelection>, AnimationSelectionError> {
+        if self.extensions.is_empty() {
+            return Ok(None);
+        }
+        parse_animation_selection(Some(&serde_json::Value::Object(self.extensions.clone())))
     }
 }
 
@@ -668,6 +770,13 @@ impl Scene {
             for c in &e.components {
                 write_component(&mut h, c);
             }
+            // Extensions entram no hash canônico (chaves ordenadas,
+            // recursivo); vazia não escreve nada — hash legado
+            // byte a byte para cenas sem extensão.
+            if !e.extensions.is_empty() {
+                h.update(b"extensions\0");
+                write_json_object(&mut h, &e.extensions);
+            }
         }
         let digest = h.finalize();
         let mut hex = String::with_capacity(71);
@@ -925,6 +1034,64 @@ fn wopt_bool(h: &mut Sha256, v: &Option<bool>) {
         Some(false) => 1,
         Some(true) => 2,
     }]);
+}
+
+/// Valor JSON canônico p/ o hash: tags por tipo, strings com prefixo
+/// de comprimento, objeto com chaves ordenadas (ordem declarada não
+/// altera o hash) e número integral normalizado (`1` == `1.0` ==
+/// `1e2`, `-0.0` == `0`); float não-integral pelos bits canônicos.
+fn write_json_value(h: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => h.update([0u8]),
+        serde_json::Value::Bool(flag) => h.update([1u8, u8::from(*flag)]),
+        serde_json::Value::Number(number) => {
+            h.update([2u8]);
+            if let Some(unsigned) = number.as_u64() {
+                h.update([0u8]);
+                wu64(h, unsigned);
+            } else if let Some(signed) = number.as_i64() {
+                h.update([1u8]);
+                h.update(signed.to_be_bytes());
+            } else {
+                let float = number.as_f64().unwrap_or(f64::NAN);
+                if float.fract() == 0.0 && (0.0..u64::MAX as f64).contains(&float) {
+                    h.update([0u8]);
+                    wu64(h, float as u64);
+                } else if float.fract() == 0.0 && float < 0.0 && float >= i64::MIN as f64 {
+                    h.update([1u8]);
+                    h.update((float as i64).to_be_bytes());
+                } else {
+                    h.update([2u8]);
+                    wf64(h, float);
+                }
+            }
+        }
+        serde_json::Value::String(text) => {
+            h.update([3u8]);
+            wstr(h, text);
+        }
+        serde_json::Value::Array(items) => {
+            h.update([4u8]);
+            wu64(h, items.len() as u64);
+            for item in items {
+                write_json_value(h, item);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            h.update([5u8]);
+            write_json_object(h, object);
+        }
+    }
+}
+
+fn write_json_object(h: &mut Sha256, object: &serde_json::Map<String, serde_json::Value>) {
+    let mut keys: Vec<&String> = object.keys().collect();
+    keys.sort_unstable();
+    wu64(h, keys.len() as u64);
+    for key in keys {
+        wstr(h, key);
+        write_json_value(h, &object[key]);
+    }
 }
 
 fn write_component(h: &mut Sha256, c: &Component) {
@@ -1396,5 +1563,123 @@ mod tests {
         assert!(scene.world_rotation("solo").is_some());
         assert!(scene.world_transform("orphan").is_none());
         assert!(scene.world_transforms().is_none());
+    }
+
+    #[test]
+    fn extensions_preserved_and_animation_selection_parsed() {
+        // Fatia 13 da #157: extensions da entidade sobrevivem ao
+        // round-trip e a seleção engine:animation é estrita.
+        let parsed: Entity = serde_json::from_str(
+            r#"{"id":"hero","components":[],"extensions":{"test:tag":{"b":1,"a":[true,null,-2,1.5,"x"]},"engine:animation":{"index":2}}}"#,
+        )
+        .unwrap_or_else(|_| entity("fallback"));
+        assert_eq!(
+            parsed.animation_selection().ok().flatten(),
+            Some(AnimationSelection {
+                index: 2,
+                time_seconds: 0.0
+            })
+        );
+        let round_trip: Entity =
+            serde_json::from_value(serde_json::to_value(&parsed).unwrap_or_default())
+                .unwrap_or_else(|_| entity("fallback"));
+        assert_eq!(round_trip, parsed);
+        // Sem extensão / vazia / outra chave: nenhuma seleção.
+        for raw in [
+            r#"{"id":"e","components":[]}"#,
+            r#"{"id":"e","components":[],"extensions":{}}"#,
+            r#"{"id":"e","components":[],"extensions":{"test:tag":1}}"#,
+        ] {
+            let e: Entity = serde_json::from_str(raw).unwrap_or_else(|_| entity("fallback"));
+            assert_eq!(e.animation_selection().ok(), Some(None), "{raw}");
+        }
+        // Tempo inteiro é número válido; -0.0 é >= 0.
+        for raw in [
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":2}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":-0.0}}}"#,
+        ] {
+            let e: Entity = serde_json::from_str(raw).unwrap_or_else(|_| entity("fallback"));
+            assert!(e.animation_selection().is_ok(), "{raw}");
+        }
+        // Forma/tipos/chaves inválidos reprovam, sem fallback.
+        for raw in [
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":0}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":-1}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":1.0}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":"0"}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":-0.5}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":"1"}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":null}}}"#,
+            r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"loop":true}}}"#,
+        ] {
+            let e: Entity = serde_json::from_str(raw).unwrap_or_else(|_| entity("fallback"));
+            let error = e.animation_selection().err();
+            assert!(
+                error
+                    .as_ref()
+                    .is_some_and(|err| err.to_string().contains("engine:animation")),
+                "{raw}: {error:?}"
+            );
+        }
+        // extensions não-objeto também reprova no parse compartilhado.
+        assert!(parse_animation_selection(Some(&serde_json::json!([]))).is_err());
+        assert_eq!(parse_animation_selection(None).ok(), Some(None));
+    }
+
+    #[test]
+    fn revision_hash_includes_extensions_canonically() {
+        let hash_of = |raw: &str| {
+            let e: Entity = serde_json::from_str(raw).unwrap_or_else(|_| entity("fallback"));
+            Scene::from_entities(vec![e]).revision_hash()
+        };
+        let legacy = hash_of(r#"{"id":"e","components":[]}"#);
+        // Vazia equivale a ausente (hash legado intacto).
+        assert_eq!(
+            hash_of(r#"{"id":"e","components":[],"extensions":{}}"#),
+            legacy
+        );
+        // Ordem de chaves (topo e aninhada) não altera o hash; todos
+        // os tipos JSON entram na forma canônica.
+        let a = hash_of(
+            r#"{"id":"e","components":[],"extensions":{"b:two":{"y":[1,true,null],"x":-2},"a:one":"s","c:three":1.5}}"#,
+        );
+        let b = hash_of(
+            r#"{"id":"e","components":[],"extensions":{"c:three":1.5,"a:one":"s","b:two":{"x":-2,"y":[1,true,null]}}}"#,
+        );
+        assert_eq!(a, b);
+        assert_ne!(a, legacy);
+        // Número integral: 1 == 1.0 == 1e2 semanticamente; valor
+        // diferente muda o hash, inclusive u64 grande.
+        assert_eq!(
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":1}}"#),
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":1.0}}"#)
+        );
+        assert_eq!(
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":-2}}"#),
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":-2.0}}"#)
+        );
+        assert_ne!(
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":18446744073709551615}}"#),
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":18446744073709551614}}"#)
+        );
+        // Float integral gigante não colide por saturação de cast.
+        assert_ne!(
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":9223372036854775807}}"#),
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":1e30}}"#)
+        );
+        // 2^64 (float) não colide com u64::MAX por saturação.
+        assert_ne!(
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":18446744073709551615}}"#),
+            hash_of(r#"{"id":"e","components":[],"extensions":{"a:n":18446744073709551616}}"#)
+        );
+        assert_ne!(
+            hash_of(
+                r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":0}}}"#
+            ),
+            hash_of(
+                r#"{"id":"e","components":[],"extensions":{"engine:animation":{"index":0,"time_seconds":1}}}"#
+            )
+        );
     }
 }

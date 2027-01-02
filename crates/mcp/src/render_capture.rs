@@ -31,7 +31,14 @@
 //! nem descarte silencioso; os demais passes no mesmo pedido capturam
 //! normalmente (parcialidade espelhando os targets do `shader_check`).
 //! `frame > 0` é `RENDER_FRAME_NOT_SUPPORTED` sem captura (não há
-//! simulação nesta ferramenta); `seed` não altera o raster estático
+//! simulação nesta ferramenta). Seleção declarativa de animação
+//! (fatia 13 da #157): entidade com `mesh_renderer` e
+//! `extensions["engine:animation"] = {"index": u64, "time_seconds":
+//! finito >= 0 (default 0)}` amostra essa animação em `time_seconds`
+//! no frame 0; sem a extensão, pose de repouso legada byte a byte.
+//! Seleção malformada, sem `mesh_renderer` ou com índice fora do
+//! asset é `RENDER_INVALID_ANIMATION` com pointer da entidade, antes
+//! de publicar qualquer PNG (inclusive debug-only). `seed` não altera o raster estático
 //! determinístico e `budget` é trivialmente atendido (custo e GPU são
 //! zero no caminho CPU). Sem frame `color` nem `albedo` produzido,
 //! `black_frame` é `true` — nenhum dos dois finge sucesso; com um
@@ -95,11 +102,14 @@ use engine_ir::pak::is_valid_pak_path;
 use engine_physics::sha256_prefixed;
 use engine_render::{
     encode_png_cancellable, rasterize_debug_ortho_cancellable, rasterize_ortho_cancellable,
-    render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, CpuDebugView, MeshDraw,
-    MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView, PngError, RasterError,
-    SnapshotBody, SnapshotBodyKind,
+    render_meshes_ortho_with_lights, render_meshes_perspective_with_lights, CpuDebugView,
+    MeshAnimation, MeshDraw, MeshLight, MeshLightKind, MeshPerspectiveView, MeshView, OrthoView,
+    PngError, RasterError, SnapshotBody, SnapshotBodyKind,
 };
-use engine_scene::{AffineTransform, Component as SceneComponent, Entity, LightKind, Scene};
+use engine_scene::{
+    parse_animation_selection, AffineTransform, Component as SceneComponent, Entity, LightKind,
+    Scene,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -957,6 +967,26 @@ struct MeshSpec {
     sha256: Option<String>,
     transform: AffineTransform,
     pointer: String,
+    /// Seleção `engine:animation` da entidade (fatia 13 da #157);
+    /// `None` = pose de repouso legada.
+    animation: Option<MeshAnimation>,
+    /// Índice da entidade na cena, p/ pointer do erro de seleção.
+    entity_index: usize,
+}
+
+/// Erro estruturado de seleção de animação, com pointer da entidade.
+fn animation_error(scene_path: &str, entity_index: usize, message: String) -> ToolError {
+    ToolError::new(
+        "RENDER_INVALID_ANIMATION",
+        message,
+        Some(
+            "Declare extensions[\"engine:animation\"] = {\"index\": <u64>, \"time_seconds\": <finito >= 0>} numa entidade com mesh_renderer, com índice dentro das animations do asset.",
+        ),
+    )
+    .file(scene_path.to_owned())
+    .pointer(format!(
+        "/entities/{entity_index}/extensions/engine:animation"
+    ))
 }
 
 /// Quaternion `[x,y,z,w]` declarado, default identidade.
@@ -1471,6 +1501,34 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                 .get("components")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
+            // Fatia 13 da #157: seleção declarativa validada antes de
+            // qualquer PNG; malformada ou sem mesh_renderer reprova
+            // fail-closed (nunca pose de repouso silenciosa).
+            let animation = parse_animation_selection(entity.get("extensions"))
+                .map_err(|error| {
+                    animation_error(
+                        &scene_path,
+                        entity_index,
+                        format!("Entidade '{id}': {error}."),
+                    )
+                })?
+                .map(|selection| MeshAnimation {
+                    index: usize::try_from(selection.index).unwrap_or(usize::MAX),
+                    time_seconds: selection.time_seconds,
+                });
+            if animation.is_some()
+                && !components
+                    .iter()
+                    .any(|c| c.get("type").and_then(Value::as_str) == Some("mesh_renderer"))
+            {
+                return Err(animation_error(
+                    &scene_path,
+                    entity_index,
+                    format!(
+                        "Entidade '{id}' declara engine:animation sem mesh_renderer; não há asset para amostrar."
+                    ),
+                ));
+            }
             for (component_index, component) in components.iter().enumerate() {
                 if component.get("type").and_then(Value::as_str) != Some("mesh_renderer") {
                     continue;
@@ -1494,6 +1552,8 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         .map(str::to_owned),
                     transform: scene_model.world_transform(id).ok_or_else(|| ToolError::new("RENDER_HIERARCHY_INVALID", format!("Hierarquia da entidade '{id}' inválida (ciclo, pai ausente ou transform inválido)."), Some("Corrija parent/transform dos ancestrais.")).file(scene_path.clone()).pointer(format!("/entities/{entity_index}/parent")))?,
                     pointer,
+                    animation,
+                    entity_index,
                 });
             }
             for (component_index, component) in components.iter().enumerate() {
@@ -1610,6 +1670,34 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                     None,
                 ));
             }
+            // Com seleção de animação declarada, o asset é importado
+            // e o índice conferido mesmo em debug-only: índice fora
+            // reprova antes de publicar qualquer PNG (fatia 13).
+            let has_animation = mesh_specs.iter().any(|spec| spec.animation.is_some());
+            let imported = if wants_color || has_animation {
+                let imported = import_meshes(&loaded.root, &mesh_specs, deadline)?;
+                deadline.check()?;
+                for spec in &mesh_specs {
+                    if let Some(animation) = spec.animation {
+                        let asset = &imported[&spec.path];
+                        if animation.index >= asset.animations.len() || asset.nodes.is_empty() {
+                            return Err(animation_error(
+                                &scene_path,
+                                spec.entity_index,
+                                format!(
+                                    "engine:animation index {} fora do asset '{}' ({} animações).",
+                                    animation.index,
+                                    spec.path,
+                                    asset.animations.len()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Some(imported)
+            } else {
+                None
+            };
             if wants_color {
                 if !collected.is_empty() {
                     diagnostics.push(diagnostic(
@@ -1622,14 +1710,14 @@ pub(super) fn render_capture(request: &Value, deadline: &Deadline) -> Result<Val
                         None,
                     ));
                 }
-                let imported = import_meshes(&loaded.root, &mesh_specs, deadline)?;
-                deadline.check()?;
+                // wants_color sempre importa acima.
+                let imported = imported.unwrap_or_default();
                 let draws: Vec<MeshDraw<'_>> = mesh_specs
                     .iter()
                     .map(|spec| MeshDraw {
                         asset: &imported[&spec.path],
                         transform: spec.transform,
-                        animation: None,
+                        animation: spec.animation,
                     })
                     .collect();
                 let projection = camera_component
@@ -2359,6 +2447,26 @@ mod tests {
         assert!(fs::write(fixture.root.join("assets/hero.bin"), bin).is_ok());
     }
 
+    /// Quad skinned da fatia 12 + animação 0: junta (nó 1) translada
+    /// x de +0.75 (t=0, igual ao repouso) até -0.75 (t=1), LINEAR.
+    fn write_animated_skinned_quad_mesh(fixture: &Fixture) {
+        write_skinned_quad_mesh(fixture);
+        let mut bin = fs::read(fixture.root.join("assets/hero.bin")).unwrap_or_default();
+        // offsets: tempos 252/8, translações 260/24 (bin skinned = 252).
+        for component in [0.0f32, 1.0] {
+            bin.extend_from_slice(&component.to_le_bytes());
+        }
+        for component in [0.75f32, 0.0, 0.0, -0.75, 0.0, 0.0] {
+            bin.extend_from_slice(&component.to_le_bytes());
+        }
+        let gltf = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1]}}],"nodes":[{{"mesh":0,"skin":0}},{{"translation":[0.75,0.0,0.0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":3,"WEIGHTS_0":4}},"indices":2,"material":0}}]}}],"skins":[{{"joints":[1],"skeleton":1,"inverseBindMatrices":5}}],"animations":[{{"channels":[{{"sampler":0,"target":{{"node":1,"path":"translation"}}}}],"samplers":[{{"input":6,"output":7,"interpolation":"LINEAR"}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1.0,0.0,0.0,1.0],"metallicFactor":0.0,"roughnessFactor":0.9}}}}],"buffers":[{{"byteLength":{},"uri":"hero.bin"}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":12}},{{"buffer":0,"byteOffset":108,"byteLength":16}},{{"buffer":0,"byteOffset":124,"byteLength":64}},{{"buffer":0,"byteOffset":188,"byteLength":64}},{{"buffer":0,"byteOffset":252,"byteLength":8}},{{"buffer":0,"byteOffset":260,"byteLength":24}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.5,-0.5,0.0],"max":[0.5,0.5,0.0]}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5123,"count":6,"type":"SCALAR"}},{{"bufferView":3,"componentType":5121,"count":4,"type":"VEC4"}},{{"bufferView":4,"componentType":5126,"count":4,"type":"VEC4"}},{{"bufferView":5,"componentType":5126,"count":1,"type":"MAT4"}},{{"bufferView":6,"componentType":5126,"count":2,"type":"SCALAR"}},{{"bufferView":7,"componentType":5126,"count":2,"type":"VEC3"}}]}}"#,
+            bin.len()
+        );
+        assert!(fs::write(fixture.root.join("assets/hero.gltf"), gltf).is_ok());
+        assert!(fs::write(fixture.root.join("assets/hero.bin"), bin).is_ok());
+    }
+
     #[test]
     fn mesh_renderer_color_draws_gltf_deterministically() {
         // Fatia 5 da #141: color é o frame PBR da malha real.
@@ -2446,6 +2554,139 @@ mod tests {
             px[0] > 100 && px[0] > px[1],
             "quad vermelho deslocado pela junta: {px:?}"
         );
+    }
+
+    #[test]
+    fn animation_extension_samples_time_and_legacy_is_untouched() {
+        // Fatia 13 da #157: sem extensão, pose de repouso legada;
+        // engine:animation amostra em time_seconds no frame 0.
+        let fixture = Fixture::new();
+        write_animated_skinned_quad_mesh(&fixture);
+        let scene_with = |extensions: &str| {
+            format!(
+                r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"main_camera","transform":{{"position":[0.0,0.0,8.0]}},"components":[{{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}}]}},{{"id":"hero","transform":{{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf"}},"material":"materials/hero.material.json"}}]{extensions}}}]}}"#
+            )
+        };
+        let capture_hash = |extensions: &str| {
+            assert!(fs::write(
+                fixture.root.join("scenes/main.scene.json"),
+                scene_with(extensions)
+            )
+            .is_ok());
+            let value = fixture.capture(json!({})).unwrap_or(Value::Null);
+            assert_eq!(value["black_frame"], false, "{value}");
+            value["images"][0]["sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let legacy = capture_hash("");
+        // Outra extensão e extensions vazia: frame legado byte a byte.
+        assert_eq!(capture_hash(r#","extensions":{"test:tag":1}"#), legacy);
+        assert_eq!(capture_hash(r#","extensions":{}"#), legacy);
+        // Default time_seconds=0: pose de t=0, igual ao repouso aqui.
+        assert_eq!(
+            capture_hash(r#","extensions":{"engine:animation":{"index":0}}"#),
+            legacy
+        );
+        // t=1 desloca a junta para o outro lado: frame diferente,
+        // repetição idêntica e quad vermelho à esquerda.
+        let animated =
+            capture_hash(r#","extensions":{"engine:animation":{"index":0,"time_seconds":1.0}}"#);
+        assert_ne!(animated, legacy);
+        assert_eq!(
+            capture_hash(r#","extensions":{"engine:animation":{"index":0,"time_seconds":1.0}}"#),
+            animated
+        );
+        let bytes =
+            fs::read(fixture.root.join("artifacts/render/main_hall-color.png")).unwrap_or_default();
+        let frame = engine_render::decode_png(&bytes).unwrap_or_else(|_| std::process::abort());
+        let left = ((48 * 128) + 28) * 4;
+        let px = &frame.pixels[left..left + 4];
+        assert!(
+            px[0] > 100 && px[0] > px[1],
+            "quad vermelho deslocado pela animação: {px:?}"
+        );
+        let right = ((48 * 128) + 100) * 4;
+        assert_eq!(
+            &frame.pixels[right..right + 4],
+            &[16, 24, 40, 255],
+            "lado do repouso livre em t=1"
+        );
+    }
+
+    #[test]
+    fn invalid_animation_extension_fails_closed_without_publishing() {
+        let fixture = Fixture::new();
+        write_animated_skinned_quad_mesh(&fixture);
+        let scene_with = |extensions: &str| {
+            format!(
+                r#"{{"schema_version":1,"scene":{{"id":"main_hall","name":"Main Hall"}},"entities":[{{"id":"main_camera","transform":{{"position":[0.0,0.0,8.0]}},"components":[{{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}}]}},{{"id":"hero","transform":{{"position":[0.0,0.0,0.0],"scale":[2.0,2.0,1.0]}},"components":[{{"type":"mesh_renderer","mesh":{{"path":"assets/hero.gltf"}},"material":"materials/hero.material.json"}}],"extensions":{{"engine:animation":{extensions}}}}}]}}"#
+            )
+        };
+        for invalid in [
+            "0",
+            "{}",
+            r#"{"index":-1}"#,
+            r#"{"index":1.0}"#,
+            r#"{"index":0,"time_seconds":-1.0}"#,
+            r#"{"index":0,"time_seconds":"1"}"#,
+            r#"{"index":0,"loop":true}"#,
+            // Índice fora do asset (só há a animação 0).
+            r#"{"index":1}"#,
+            r#"{"index":18446744073709551615}"#,
+        ] {
+            assert!(fs::write(
+                fixture.root.join("scenes/main.scene.json"),
+                scene_with(invalid)
+            )
+            .is_ok());
+            let error = fixture.capture(json!({})).err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code.as_ref()),
+                Some("RENDER_INVALID_ANIMATION"),
+                "{invalid}"
+            );
+            assert_eq!(
+                error.as_ref().and_then(|e| e.json_pointer.as_deref()),
+                Some("/entities/1/extensions/engine:animation"),
+                "{invalid}"
+            );
+            assert!(
+                !fixture
+                    .root
+                    .join("artifacts/render/main_hall-color.png")
+                    .exists(),
+                "sem PNG parcial: {invalid}"
+            );
+        }
+        // Seleção em entidade sem mesh_renderer também reprova.
+        let scene = r#"{"schema_version":1,"scene":{"id":"main_hall","name":"Main Hall"},"entities":[{"id":"main_camera","transform":{"position":[0.0,0.0,8.0]},"components":[{"type":"camera","projection":"orthographic","ortho_size":4.0,"near":0.1,"far":100.0}]},{"id":"hero","components":[],"extensions":{"engine:animation":{"index":0}}}]}"#;
+        assert!(fs::write(fixture.root.join("scenes/main.scene.json"), scene).is_ok());
+        let error = fixture.capture(json!({})).err();
+        assert_eq!(
+            error.as_ref().map(|e| e.code.as_ref()),
+            Some("RENDER_INVALID_ANIMATION")
+        );
+        assert_eq!(
+            error.as_ref().and_then(|e| e.json_pointer.as_deref()),
+            Some("/entities/1/extensions/engine:animation")
+        );
+        // Debug-only com índice fora também reprova (sem PNG debug).
+        assert!(fs::write(
+            fixture.root.join("scenes/main.scene.json"),
+            scene_with(r#"{"index":9}"#)
+        )
+        .is_ok());
+        let error = fixture.capture(json!({ "passes": ["albedo"] })).err();
+        assert_eq!(
+            error.map(|e| e.code.to_string()),
+            Some("RENDER_INVALID_ANIMATION".to_owned())
+        );
+        assert!(!fixture
+            .root
+            .join("artifacts/render/main_hall-albedo.png")
+            .exists());
     }
 
     #[test]
