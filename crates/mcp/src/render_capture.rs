@@ -2296,9 +2296,9 @@ mod tests {
     #[test]
     fn vulkan_shader_temp_dirs_are_unique_under_concurrency_and_cleaned() {
         let workers: Vec<_> = (0..16)
-            .map(|_| std::thread::spawn(|| VulkanShaderTempDir::create("engine-mcp-test").unwrap()))
+            .map(|_| std::thread::spawn(|| VulkanShaderTempDir::create("engine-mcp-test").unwrap_or_else(|_| std::process::abort())))
             .collect();
-        let dirs: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        let dirs: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap_or_else(|_| std::process::abort())).collect();
         let paths: std::collections::HashSet<_> =
             dirs.iter().map(|dir| dir.path().to_path_buf()).collect();
         assert_eq!(paths.len(), dirs.len(), "cada captura precisa de diretório próprio");
