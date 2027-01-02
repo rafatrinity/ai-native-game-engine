@@ -2516,6 +2516,11 @@ struct FSIn { float3 cameraPos : TEXCOORD0; float3 normal : NORMAL; float4 tange
 
 bool shadowOccluded(int shadowIndex, float3 fragment)
 {
+    // Defense in depth: validate both the shadow-parameter layer and
+    // the exact linear-buffer range before any StructuredBuffer read.
+    if (shadowIndex < 0 || shadowIndex >= int(sceneParams.counts.y)) {
+        return false;
+    }
     Shadow shadow = shadows[shadowIndex];
     float3 rel = fragment - shadow.originPad.xyz;
     float t = dot(rel, shadow.forwardTanHalf.xyz);
@@ -2534,7 +2539,14 @@ bool shadowOccluded(int shadowIndex, float3 fragment)
     if (texel.x < 0.0 || texel.x >= 256.0 || texel.y < 0.0 || texel.y >= 256.0) {
         return false;
     }
-    float stored = shadowMaps[shadowIndex * 65536 + int(texel.y) * 256 + int(texel.x)];
+    int texelIndex = int(texel.y) * 256 + int(texel.x);
+    int baseIndex = shadowIndex * 65536;
+    int linearIndex = baseIndex + texelIndex;
+    if (texelIndex < 0 || baseIndex < 0 || linearIndex < baseIndex
+        || linearIndex >= int(sceneParams.counts.z)) {
+        return false;
+    }
+    float stored = shadowMaps[linearIndex];
     if (shadow.upPerspective.w > 0.5) {
         return stored == stored && abs(stored) <= 3.4028234e38
             && depth < stored - shadow.rightBias.w * stored;
@@ -2897,7 +2909,7 @@ fn pbr_scene_buffers(
         &f32_bytes(&[
             scene.lights.len() as f32,
             scene.shadows.len() as f32,
-            0.0,
+            (scene.shadows.len() * 256 * 256) as f32,
             0.0,
         ]),
         wgpu::BufferUsages::UNIFORM,
