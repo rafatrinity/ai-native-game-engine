@@ -2159,3 +2159,96 @@ fn skinning_blend_duas_juntas_e_cubic_rotacao() {
     };
     assert!(render_meshes_ortho(&[draw], view()).is_ok());
 }
+
+#[test]
+fn amostragem_ramos_restantes() {
+    // STEP scale, LINEAR rotação com quaternion oposto, CUBIC scale,
+    // animação no próprio nó da mesh e tangente skinned.
+    let mut asset = quad_asset(material([1.0, 0.0, 0.0, 1.0]));
+    asset.meshes[0].primitives[0].tangents = Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+    asset.meshes[0].primitives[0].tex_coords = Some(vec![[0.0, 0.0]; 4]);
+    asset.meshes[0].primitives[0].joints = Some(vec![[0, 0, 0, 0]; 4]);
+    asset.meshes[0].primitives[0].weights = Some(vec![[1.0, 0.0, 0.0, 0.0]; 4]);
+    let node = |mesh, skin| Node {
+        name: None,
+        mesh,
+        children: vec![],
+        transform: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        skin,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+        has_matrix: false,
+    };
+    asset.nodes = vec![node(Some(0), Some(0)), node(None, None)];
+    asset.scene_roots = vec![0, 1];
+    asset.skins = vec![Skin {
+        name: None,
+        joints: vec![1],
+        skeleton: Some(1),
+        inverse_bind_matrices: vec![[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]],
+    }];
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let anim = |path, components, interpolation, values| Animation {
+        name: None,
+        channels: vec![AnimationChannel {
+            sampler: 0,
+            node: 1,
+            path,
+        }],
+        samplers: vec![AnimationSampler {
+            times: vec![0.0, 1.0],
+            components,
+            interpolation,
+            values,
+        }],
+    };
+    asset.animations = vec![
+        anim(
+            AnimationPath::Scale,
+            3,
+            AnimationInterpolation::Step,
+            vec![[1.0, 1.0, 1.0, 0.0], [2.0, 2.0, 1.0, 0.0]],
+        ),
+        anim(
+            AnimationPath::Rotation,
+            4,
+            AnimationInterpolation::Linear,
+            vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -half, -half]],
+        ),
+        anim(
+            AnimationPath::Scale,
+            3,
+            AnimationInterpolation::CubicSpline,
+            vec![
+                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [2.0, 2.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+        ),
+    ];
+    for index in 0..3 {
+        for time_seconds in [0.0, 0.25, 0.5, 1.0] {
+            let draw = MeshDraw {
+                asset: &asset,
+                transform: Transform::default().into(),
+                animation: Some(MeshAnimation {
+                    index,
+                    time_seconds,
+                }),
+            };
+            assert!(render_meshes_ortho(&[draw], view()).is_ok());
+        }
+    }
+}
