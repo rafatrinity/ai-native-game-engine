@@ -373,6 +373,10 @@ pub struct PbrMaterial {
     /// colorFactor), se declarada.
     #[serde(default)]
     pub diffuse_transmission_color_texture: Option<TextureRef>,
+    /// Presença de `KHR_materials_dispersion` na origem, inclusive
+    /// quando o fator é zero; preserva a dependência normativa.
+    #[serde(default)]
+    pub dispersion_extension_present: bool,
     /// `KHR_materials_dispersion.dispersion` (default 0, finito e
     /// não-negativo; 20/número de Abbe, sem textura): separação
     /// cromática do volume transmissivo. 0 = sem dispersão.
@@ -4727,6 +4731,10 @@ fn decode_materials(document: &Value) -> Vec<PbrMaterial> {
                         .and_then(|e| e.get("diffuseTransmissionColorTexture")),
                     None,
                 ),
+                dispersion_extension_present: material
+                    .get("extensions")
+                    .and_then(|e| e.get("KHR_materials_dispersion"))
+                    .is_some(),
                 dispersion_factor: material
                     .get("extensions")
                     .and_then(|e| e.get("KHR_materials_dispersion"))
